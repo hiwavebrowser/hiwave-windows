@@ -544,6 +544,10 @@ impl Map {
                 }
 
                 let Some((k, v)) = map.get_index(index) else {
+                    // HIWAVE PATCH (map-delete): step past an empty entry.
+                    // Upstream continued without advancing, which spins
+                    // forever on one; deletes now leave them in place.
+                    index += 1;
                     continue;
                 };
 

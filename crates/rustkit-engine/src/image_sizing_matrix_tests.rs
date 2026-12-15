@@ -140,3 +140,41 @@ fn width_and_height_attributes_against_author_css_are_as_in_chrome() {
         include_str!("../../../docs/diagnostics/2026-11-11/img1/img1_attrs.chrome148.txt"),
     );
 }
+
+/// IMG-ATTR-UNITS: `width` and `height` on `<img>` are HTML dimension
+/// values (HTML §2.3.4.4): `245px` is 245 and `7xyz` is 7 (the text after
+/// the number is dropped), `50%` a percentage of the containing block,
+/// leading spaces are skipped, and `+20` is no number (so the height
+/// follows the image's ratio). Only a plain number was read: `245px` and
+/// `50%` were dropped and the image took its natural 1x1. Border boxes
+/// (`id:WxH`) from Chrome for Testing 148.0.7778.216, 800 x 600.
+#[test]
+fn img_width_and_height_attributes_take_units_and_percentages() {
+    const GIF: &str = "data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACwAAAAAAQABAAACAkQBADs=";
+    let html = format!(
+        "<!doctype html><body style='margin:0'><div style='width:400px;height:300px'>\
+         <img id=a src='{GIF}' width=245px height=75px><img id=b src='{GIF}' width=50% height=10%></div>\
+         <div style='width:400px'><img id=c src='{GIF}' width=' 120.5px' height='+20'>\
+         <img id=d src='{GIF}' width=60 height=40><img id=e src='{GIF}' width=10em height=7xyz>\
+         <img id=f src='{GIF}' style='width:30px' width=200px height=200px></div></body>"
+    );
+    let mut engine = Engine::new(EngineConfig::default()).expect("engine");
+    let view = engine
+        .create_headless_view(Bounds::new(0, 0, 800, 600))
+        .expect("view");
+    engine.load_html(view, &html).expect("load_html");
+    let value = engine
+        .execute_script(
+            view,
+            "Array.prototype.map.call(document.querySelectorAll('img'), function (e) {\
+             var r = e.getBoundingClientRect();\
+             return e.id + ':' + Math.round(r.width * 100) / 100 + 'x' + Math.round(r.height * 100) / 100;\
+             }).join(' ')",
+        )
+        .expect("script");
+    let got = value
+        .strip_prefix("String(\"")
+        .and_then(|v| v.strip_suffix("\")"))
+        .unwrap_or(&value);
+    assert_eq!(got, "a:245x75 b:200x30 c:120.5x120.5 d:60x40 e:10x7 f:30x200");
+}

@@ -407,6 +407,16 @@ impl JsObject {
         Gc::is::<VTableObject<T>>(&self.inner)
     }
 
+    /// HIWAVE PATCH (chain-guard): for tests: this object's shape address, and its unique shape's
+    /// in-place change count (`None` for a shared shape).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn diag_shape(&self) -> (usize, Option<u64>) {
+        let object = self.borrow();
+        let shape = object.shape();
+        (shape.to_addr_usize(), shape.unique_version())
+    }
+
     /// Checks if it's an ordinary object.
     ///
     /// # Panics

@@ -82,6 +82,7 @@
         'ease-out': bezier(0, 0, 0.58, 1),
         'ease-in-out': bezier(0.42, 0, 0.58, 1)
     };
+    Object.setPrototypeOf(NAMED, null);
     function parseEasing(s) {
         if (s == null) return linear;
         var str = String(s).trim().toLowerCase();
@@ -537,7 +538,7 @@
         this._idle = true;
         this._rate = 1;
         this._finishedState = false;
-        this._listeners = {};
+        this._listeners = Object.create(null);
         this.onfinish = null;
         this.oncancel = null;
         this.onremove = null;
@@ -837,7 +838,7 @@
             var target = layer.byId(info.node);
             if (!target) return null;
             w = Object.create(info.kind === 'transition' ? CSSTransition.prototype : CSSAnimation.prototype);
-            w._css = info; w._listeners = {}; w.id = ''; w.onfinish = null; w.oncancel = null; w.onremove = null;
+            w._css = info; w._listeners = Object.create(null); w.id = ''; w.onfinish = null; w.oncancel = null; w.onremove = null;
             w.replaceState = 'active'; w.timeline = timeline; w._idle = false; w._pending = null; w._rate = 1;
             w._effect = new KeyframeEffect(target, null, cssTiming(info));
             // A `::before`/`::after`'s: the element is the target (CH2.E16).

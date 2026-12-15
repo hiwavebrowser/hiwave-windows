@@ -59,6 +59,7 @@ fn counting_forced(calls: Rc<Cell<u64>>) -> ForcedLayout {
         calls.set(calls.get() + 1);
         Some(ForcedGeometry {
             source: Box::new(|| (HashMap::new(), HashMap::new())),
+            offset_size: None,
             hit_tester: None,
             text_rects: None,
             computed_lines: None,

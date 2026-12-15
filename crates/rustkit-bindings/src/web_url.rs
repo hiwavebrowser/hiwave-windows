@@ -128,5 +128,5 @@ pub(crate) fn install(runtime: &mut JsRuntime) -> Result<(), JsError> {
     )?;
     // Blob URLs are named from the OS random source.
     runtime.set_blob_random(crate::web_crypto::random_bytes);
-    runtime.evaluate_with_host(include_str!("web_url.js")).map(|_| ())
+    runtime.install_with_host(include_str!("web_url.js")).map(|_| ())
 }

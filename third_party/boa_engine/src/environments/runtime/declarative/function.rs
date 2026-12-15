@@ -7,15 +7,51 @@ use crate::{JsNativeError, JsObject, JsResult, JsValue, builtins::function::Ordi
 #[derive(Debug, Trace, Finalize)]
 pub(crate) struct FunctionEnvironment {
     bindings: GcRefCell<Vec<Option<JsValue>>>,
+    /// HIWAVE PATCH (func-env-alloc): which slots a direct eval added (deletable) and which of them
+    /// were deleted. `None` while no slot is eval-added (the usual call: every slot is one the
+    /// function was compiled with): no allocation, and 16 bytes of the environment instead of 64.
     #[unsafe_ignore_trace]
-    deletable_bindings: RefCell<Vec<bool>>,
-    #[unsafe_ignore_trace]
-    deleted_bindings: RefCell<Vec<bool>>,
+    eval_added: RefCell<Option<Box<EvalAdded>>>,
     slots: Box<FunctionSlots>,
 
     // Safety: Nothing in `Scope` needs tracing.
     #[unsafe_ignore_trace]
     scope: Scope,
+}
+
+/// The eval-added (deletable) and deleted flags of a function environment's slots, equal in length.
+/// A slot past either list's end is neither.
+#[derive(Debug)]
+struct EvalAdded {
+    deletable: Vec<bool>,
+    deleted: Vec<bool>,
+}
+
+thread_local! {
+    /// HIWAVE PATCH (func-env-alloc): the eval-added lists made on this thread (tests pin that a call
+    /// with no eval makes none).
+    static EVAL_LISTS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The eval-added lists function environments made on this thread so far (`func-env-alloc`).
+#[doc(hidden)]
+#[must_use]
+pub fn eval_lists_made() -> u64 {
+    EVAL_LISTS_MADE.with(std::cell::Cell::get)
+}
+
+impl EvalAdded {
+    fn new() -> Box<Self> {
+        EVAL_LISTS_MADE.with(|n| n.set(n.get() + 1));
+        Box::new(Self { deletable: Vec::new(), deleted: Vec::new() })
+    }
+
+    /// Both lists `len` long, the slots from `from` on deletable.
+    fn resize(&mut self, len: usize, from: usize) {
+        self.deletable.resize(len, false);
+        self.deletable[from.min(len)..].fill(true);
+        self.deleted.resize(len, false);
+    }
 }
 
 impl FunctionEnvironment {
@@ -26,12 +62,14 @@ impl FunctionEnvironment {
     /// `extend_from_compile` marks them, so `holds_binding` does not take them for this call's.
     pub(crate) fn new(bindings_count: u32, compiled_count: u32, slots: FunctionSlots, scope: Scope) -> Self {
         let compiled = (compiled_count as usize).min(bindings_count as usize);
-        let mut deletable = vec![false; bindings_count as usize];
-        deletable[compiled..].fill(true);
+        let eval_added = (compiled < bindings_count as usize).then(|| {
+            let mut added = EvalAdded::new();
+            added.resize(bindings_count as usize, compiled);
+            added
+        });
         Self {
             bindings: GcRefCell::new(vec![None; bindings_count as usize]),
-            deletable_bindings: RefCell::new(deletable),
-            deleted_bindings: RefCell::new(vec![false; bindings_count as usize]),
+            eval_added: RefCell::new(eval_added),
             slots: Box::new(slots),
             scope,
         }
@@ -66,10 +104,7 @@ impl FunctionEnvironment {
         if i >= bindings.len() {
             let old_len = bindings.len();
             bindings.resize(i + 1, None);
-            let mut deletable = self.deletable_bindings.borrow_mut();
-            deletable.resize(i + 1, false);
-            deletable[old_len..].fill(true);
-            self.deleted_bindings.borrow_mut().resize(i + 1, false);
+            self.eval_added.borrow_mut().get_or_insert_with(EvalAdded::new).resize(i + 1, old_len);
         }
         bindings[i] = Some(value);
     }
@@ -85,13 +120,10 @@ impl FunctionEnvironment {
 
         bindings.resize(compile_bindings_len, None);
 
-        let mut deletable_bindings = self.deletable_bindings.borrow_mut();
-        deletable_bindings.resize(compile_bindings_len, false);
-        deletable_bindings[bindings_len..].fill(true);
-
-        self.deleted_bindings
+        self.eval_added
             .borrow_mut()
-            .resize(compile_bindings_len, false);
+            .get_or_insert_with(EvalAdded::new)
+            .resize(compile_bindings_len, bindings_len);
     }
 
     /// HIWAVE PATCH (eval-var-per-call): whether this call's environment holds the binding at `index` of
@@ -105,22 +137,27 @@ impl FunctionEnvironment {
         let Some(slot) = bindings.get(i) else {
             return false;
         };
-        let added = self.deletable_bindings.borrow().get(i).copied().unwrap_or(false);
+        let added = self
+            .eval_added
+            .borrow()
+            .as_ref()
+            .is_some_and(|added| added.deletable.get(i).copied().unwrap_or(false));
         !added || slot.is_some()
     }
 
     pub(crate) fn is_deleted_binding(&self, index: u32) -> bool {
-        self.deleted_bindings
+        self.eval_added
             .borrow()
-            .get(index as usize)
-            .copied()
-            .unwrap_or_default()
+            .as_ref()
+            .is_some_and(|added| added.deleted.get(index as usize).copied().unwrap_or_default())
     }
 
     #[track_caller]
     pub(crate) fn restore_deleted_binding(&self, index: u32) {
         let index = index as usize;
-        if let Some(deleted) = self.deleted_bindings.borrow_mut().get_mut(index) {
+        if let Some(added) = self.eval_added.borrow_mut().as_mut()
+            && let Some(deleted) = added.deleted.get_mut(index)
+        {
             *deleted = false;
         }
     }
@@ -129,28 +166,19 @@ impl FunctionEnvironment {
     pub(crate) fn delete_binding(&self, index: u32) -> bool {
         let index = index as usize;
 
-        if self
-            .deleted_bindings
-            .borrow()
-            .get(index)
-            .copied()
-            .unwrap_or_default()
-        {
+        let mut eval_added = self.eval_added.borrow_mut();
+        let Some(added) = eval_added.as_mut() else {
+            return false;
+        };
+        if added.deleted.get(index).copied().unwrap_or_default() {
             return true;
         }
-
-        if !self
-            .deletable_bindings
-            .borrow()
-            .get(index)
-            .copied()
-            .unwrap_or_default()
-        {
+        if !added.deletable.get(index).copied().unwrap_or_default() {
             return false;
         }
 
         self.bindings.borrow_mut()[index] = None;
-        self.deleted_bindings.borrow_mut()[index] = true;
+        added.deleted[index] = true;
         true
     }
 

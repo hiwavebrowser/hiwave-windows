@@ -334,7 +334,7 @@ window.addEventListener('load', function onLoad() {
 fn an_unsupported_api_is_recorded_once_per_page_with_its_count() {
     let page = "<html><body><script>
 for (var i = 0; i < 3; i++) {
-  try { new XMLHttpRequest().open('GET', '/x', false); } catch (e) {}
+  try { new ReadableStream().getReader({ mode: 'byob' }); } catch (e) {}
 }
 try { new DOMParser().parseFromString('<a/>', 'text/xml'); } catch (e) {}
 </script></body></html>";
@@ -342,7 +342,7 @@ try { new DOMParser().parseFromString('<a/>', 'text/xml'); } catch (e) {}
     assert_eq!(
         only(&described(&engine, view, server.port), &["unsupported_api"]),
         vec![
-            "unsupported_api XMLHttpRequest.open(async=false) @inline#1:3:34",
+            "unsupported_api ReadableStream.getReader(byob) @inline#1:3:39",
             "unsupported_api DOMParser.parseFromString(XML) @inline#1:5:38",
         ]
     );
@@ -356,7 +356,7 @@ try { new DOMParser().parseFromString('<a/>', 'text/xml'); } catch (e) {}
     assert_eq!(
         counts,
         vec![
-            ("XMLHttpRequest.open(async=false)".to_string(), 3),
+            ("ReadableStream.getReader(byob)".to_string(), 3),
             ("DOMParser.parseFromString(XML)".to_string(), 1)
         ]
     );
@@ -1214,7 +1214,7 @@ fn the_script_log_counts_are_the_same_with_the_inspector_on_or_off() {
 null.x;
 </script><script>
 Promise.reject(new Error('r'));
-try { new XMLHttpRequest().open('GET', '/x', false); } catch (e) {}
+try { new ReadableStream().getReader({ mode: 'byob' }); } catch (e) {}
 </script><script src=\"/ext.js\"></script></body></html>";
     let mut logs = Vec::new();
     let server = serve(vec![Route::html("/", page), Route::ok("/ext.js", "text/javascript", "undefined.boom;")]);
@@ -1520,15 +1520,15 @@ fn page_script_cannot_forge_unsupported_api_events() {
 document.cookie = 'sid=COOKIE_LOG';
 if (window.__rustkit_unsupported) window.__rustkit_unsupported(document.cookie, 'FORGED');
 for (var i = 0; i < 2000; i++) { try { window.__rustkit_unsupported('X' + i, 'm'); } catch (e) {} }
-try { new XMLHttpRequest().open('GET', '/x', false); } catch (e) {}
+try { new ReadableStream().getReader({ mode: 'byob' }); } catch (e) {}
 </script></body></html>";
     let (engine, view, _server) = load_page(EngineConfig::default(), vec![Route::html("/", page)]);
     let records = records(&engine, view);
     let apis = engine.inspector(view).unwrap().unsupported_apis();
     let names: Vec<String> = apis.iter().map(|u| format!("{}.{}", u.interface, u.member)).collect();
-    assert_eq!(names, vec!["XMLHttpRequest.open(async=false)"]);
+    assert_eq!(names, vec!["ReadableStream.getReader(byob)"]);
     let summary = InspectorSummary::from_records(&records, &apis);
-    assert_eq!(summary.unsupported_apis.keys().collect::<Vec<_>>(), vec!["XMLHttpRequest.open(async=false)"]);
+    assert_eq!(summary.unsupported_apis.keys().collect::<Vec<_>>(), vec!["ReadableStream.getReader(byob)"]);
     let all = serde_json::to_string(&records).unwrap();
     assert!(!all.contains("COOKIE_LOG") && !all.contains("FORGED"), "{all}");
 }
@@ -1669,7 +1669,7 @@ JSON.stringify = realStringify; String = realString;
 delete Error.prototype.toString; delete Error.prototype.toJSON;
 delete Error.prototype.message; delete Error.prototype.name;
 delete Object.prototype.msg; delete Object.prototype.args; delete Object.prototype[Symbol.toPrimitive];
-try { new XMLHttpRequest().open('GET', '/x', false); } catch (e) {}
+try { new ReadableStream().getReader({ mode: 'byob' }); } catch (e) {}
 </script><script type=module>throw 'import map: ' + document.cookie;
 </script><script type=module>throw 'JS engine panic';
 </script><script type=module>await 0; throw 'import map: x';
@@ -1718,7 +1718,7 @@ try { new XMLHttpRequest().open('GET', '/x', false); } catch (e) {}
         .iter()
         .map(|u| format!("{}.{} x{}", u.interface, u.member, u.count))
         .collect();
-    assert_eq!(apis, vec!["XMLHttpRequest.open(async=false) x1"]);
+    assert_eq!(apis, vec!["ReadableStream.getReader(byob) x1"]);
 }
 
 /// The engine's own failures (a panic inside the JS engine, an import map

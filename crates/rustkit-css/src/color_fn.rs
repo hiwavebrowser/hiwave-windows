@@ -300,7 +300,11 @@ fn parse_arg(s: &str) -> Option<Arg> {
         return Some(Arg::None);
     }
     if s.contains('(') {
-        // calc(), min(), clamp(), ...
+        // calc(), min(), clamp(), ...: nested at most as deep as math functions anywhere (Chrome
+        // 148 counts a channel's calc() as it counts a length's).
+        if crate::nesting_depth(s) > crate::MATH_MAX_NESTING {
+            return None;
+        }
         return calc::eval(s);
     }
     dimension(s)

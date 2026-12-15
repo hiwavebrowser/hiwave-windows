@@ -11,8 +11,8 @@
 // exists, so order matters more than breadth here.
 //
 // Stated limits: same-window only. There are no other windows, iframes or
-// workers, so cross-window and cross-frame messaging, and BroadcastChannel,
-// are not here. A transferred port stays usable on the sending side (there
+// workers, so cross-window and cross-frame messaging are not here
+// (BroadcastChannel is: web_broadcast.js and its process-wide hub). A transferred port stays usable on the sending side (there
 // is no other realm to move it to) and a transferred ArrayBuffer is not
 // detached. A MessagePort nested inside the message (rather than the
 // message itself) is not detected as uncloneable. As with timers, promise

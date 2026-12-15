@@ -1,0 +1,157 @@
+{
+ "cases": [
+  {
+   "name": "confirm accepted",
+   "html": "<!doctype html><html><body style=\"margin:0\"><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onload=function(){L(confirm('sure?'))}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept"
+   ],
+   "chrome": "dialogs=confirm:sure? log=true"
+  },
+  {
+   "name": "confirm dismissed",
+   "html": "<!doctype html><html><body style=\"margin:0\"><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onload=function(){L(confirm('sure?'))}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "dismiss"
+   ],
+   "chrome": "dialogs=confirm:sure? log=false"
+  },
+  {
+   "name": "prompt accepted with text",
+   "html": "<!doctype html><html><body style=\"margin:0\"><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onload=function(){L(JSON.stringify(prompt('name?','d')))}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept:hi"
+   ],
+   "chrome": "dialogs=prompt:name?=d log=\"hi\""
+  },
+  {
+   "name": "prompt accepted with no text (Playwright submits empty)",
+   "html": "<!doctype html><html><body style=\"margin:0\"><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onload=function(){L(JSON.stringify(prompt('name?','d')))}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept"
+   ],
+   "chrome": "dialogs=prompt:name?=d log=\"\""
+  },
+  {
+   "name": "prompt dismissed",
+   "html": "<!doctype html><html><body style=\"margin:0\"><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onload=function(){L(JSON.stringify(prompt('name?','d')))}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "dismiss"
+   ],
+   "chrome": "dialogs=prompt:name?=d log=null"
+  },
+  {
+   "name": "prompt with no default, accepted",
+   "html": "<!doctype html><html><body style=\"margin:0\"><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onload=function(){L(JSON.stringify(prompt('name?')))}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept"
+   ],
+   "chrome": "dialogs=prompt:name?= log=\"\""
+  },
+  {
+   "name": "alert returns undefined",
+   "html": "<!doctype html><html><body style=\"margin:0\"><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onload=function(){L(typeof alert('hi'))}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept"
+   ],
+   "chrome": "dialogs=alert:hi log=undefined"
+  },
+  {
+   "name": "messages are strings",
+   "html": "<!doctype html><html><body style=\"margin:0\"><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onload=function(){alert(123);alert({});confirm();prompt(undefined, undefined);alert(null);L('done')}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept",
+    "accept",
+    "accept",
+    "accept",
+    "accept"
+   ],
+   "chrome": "dialogs=alert:123|alert:[object Object]|confirm:|prompt:=|alert:null log=done"
+  },
+  {
+   "name": "a dialog blocks script and timers",
+   "html": "<!doctype html><html><body style=\"margin:0\"><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onload=function(){setTimeout(function(){L('timer')},0);L('before');L(confirm('wait'));L('after')}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept@300"
+   ],
+   "chrome": "dialogs=confirm:wait log=before,true,after,timer"
+  },
+  {
+   "name": "a dialog from a click handler",
+   "html": "<!doctype html><html><body style=\"margin:0\"><button id=b style=\"width:100px;height:30px\">x</button><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}document.getElementById('b').onclick=function(){L(confirm('delete?'))}</script></body></html>",
+   "act": "click:b",
+   "answers": [
+    "accept"
+   ],
+   "chrome": "dialogs=confirm:delete? log=true"
+  },
+  {
+   "name": "a same-origin iframe's confirm",
+   "html": "<!doctype html><html><body style=\"margin:0\"><iframe src=\"/f/same\"></iframe><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onmessage=function(e){L(e.data)}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept"
+   ],
+   "chrome": "dialogs=confirm:from frame log=frame:true",
+   "frames": {
+    "/f/same": "<!doctype html><script>onload=function(){parent.postMessage('frame:'+confirm('from frame'),'*')}</script>"
+   }
+  },
+  {
+   "name": "a cross-origin iframe's alert",
+   "html": "<!doctype html><html><body style=\"margin:0\"><iframe src=\"{XO}/f/cross\"></iframe><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onmessage=function(e){L(e.data)}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept"
+   ],
+   "chrome": "dialogs=alert:from cross log=frame:undefined",
+   "frames": {
+    "/f/cross": "<!doctype html><script>onload=function(){parent.postMessage('frame:'+typeof alert('from cross'),'*')}</script>"
+   }
+  },
+  {
+   "name": "a sandboxed iframe without allow-modals",
+   "html": "<!doctype html><html><body style=\"margin:0\"><iframe sandbox=\"allow-scripts\" src=\"/f/sandbox\"></iframe><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onmessage=function(e){L(e.data)}</script></body></html>",
+   "act": "load",
+   "answers": [],
+   "chrome": "dialogs=none log=frame:false,null",
+   "frames": {
+    "/f/sandbox": "<!doctype html><script>onload=function(){parent.postMessage('frame:'+confirm('sandboxed')+','+JSON.stringify(prompt('p','d')),'*')}</script>"
+   }
+  },
+  {
+   "name": "a sandboxed iframe with allow-modals",
+   "html": "<!doctype html><html><body style=\"margin:0\"><iframe sandbox=\"allow-scripts allow-modals\" src=\"/f/modals\"></iframe><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}onmessage=function(e){L(e.data)}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept"
+   ],
+   "chrome": "dialogs=confirm:modals log=frame:true",
+   "frames": {
+    "/f/modals": "<!doctype html><script>onload=function(){parent.postMessage('frame:'+confirm('modals'),'*')}</script>"
+   }
+  },
+  {
+   "name": "dialogs in beforeunload, pagehide and unload",
+   "html": "<!doctype html><html><body style=\"margin:0\"><script>window.__log=window.__log||[];function L(x){__log.push(String(x))}function S(x){var l=JSON.parse(localStorage.getItem('log')||'[]');l.push(String(x));localStorage.setItem('log',JSON.stringify(l))};addEventListener('beforeunload',function(){S('bu:'+confirm('bu'))});addEventListener('pagehide',function(){S('ph:'+JSON.stringify(prompt('ph','d')))});addEventListener('unload',function(){alert('un');S('un')});onload=function(){setTimeout(function(){location.href='/landed'},50)}</script></body></html>",
+   "act": "load",
+   "answers": [
+    "accept",
+    "accept",
+    "accept"
+   ],
+   "chrome": "dialogs=none log=bu:false,ph:null,un",
+   "wait": 1200
+  }
+ ],
+ "chrome_version": "Chrome for Testing 148.0.7778.216"
+}

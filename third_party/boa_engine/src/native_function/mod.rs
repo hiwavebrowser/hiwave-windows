@@ -139,6 +139,15 @@ pub struct NativeFunction {
     inner: Inner,
 }
 
+impl NativeFunction {
+    /// HIWAVE PATCH (regex-match-fast): whether this is the plain function pointer `f` (how a
+    /// built-in recognises that a property still holds its own original function).
+    #[must_use]
+    pub(crate) fn is_fn_ptr(&self, f: NativeFunctionPointer) -> bool {
+        matches!(&self.inner, Inner::PointerFn(g) if std::ptr::fn_addr_eq(*g, f))
+    }
+}
+
 #[derive(Clone)]
 enum Inner {
     PointerFn(NativeFunctionPointer),

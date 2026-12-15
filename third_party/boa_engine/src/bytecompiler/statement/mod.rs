@@ -77,6 +77,14 @@ impl ByteCompiler<'_> {
                         self.register_allocator.dealloc(resume_kind);
                         self.push_from_register(&value);
                         self.register_allocator.dealloc(value);
+                    } else if !self.is_async() && !self.is_generator() && self.return_jump_record_actions().is_empty() {
+                        // HIWAVE PATCH (call-path): nothing runs on the way out, so return the
+                        // value from its register: one opcode instead of push, pop,
+                        // `SetAccumulator`, `CheckReturn` and `Return`.
+                        self.compile_expr_operand(expr, |this, op| {
+                            this.bytecode.emit_return_register(op);
+                        });
+                        return;
                     } else {
                         self.compile_expr_to_stack(expr);
                     }
@@ -114,7 +122,7 @@ impl ByteCompiler<'_> {
         .perform_actions(Self::DUMMY_ADDRESS, self);
     }
 
-    fn return_jump_record_actions(&self) -> Vec<JumpRecordAction> {
+    pub(crate) fn return_jump_record_actions(&self) -> Vec<JumpRecordAction> {
         let mut actions = Vec::default();
         for (i, info) in self.jump_info.iter().enumerate().rev() {
             let count = self.jump_info_open_environment_count(i);

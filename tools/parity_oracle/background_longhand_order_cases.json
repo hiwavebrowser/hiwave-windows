@@ -1,0 +1,206 @@
+{
+ "oracle": "148.0.7778.216",
+ "source": "YT-POSTER-TILED: background-size, -repeat, -position and -origin apply to the layers background-image makes, wherever the image declaration falls in the cascade. Pages are synthetic; chrome is written by declaration_list_log.mjs --write.",
+ "cases": [
+  {
+   "name": "player poster: longhands in the class rule, image inline (image late)",
+   "group": "player poster: longhands in the class rule, image inline",
+   "order": "late",
+   "decls": [
+    "background-position:50%",
+    "background-repeat:no-repeat",
+    "background-size:cover",
+    "background-image:url(a.png)"
+   ],
+   "html": "<!doctype html><style>.t{background-position:50%;background-repeat:no-repeat;background-size:cover}</style><body><div id=t class=t style=\"background-image:url(a.png)\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "1|cover|no-repeat|50% 50%|padding-box"
+  },
+  {
+   "name": "player poster: longhands in the class rule, image inline (image early)",
+   "group": "player poster: longhands in the class rule, image inline",
+   "order": "early",
+   "decls": [
+    "background-image:url(a.png)",
+    "background-position:50%",
+    "background-repeat:no-repeat",
+    "background-size:cover"
+   ],
+   "html": "<!doctype html><body><div id=t style=\"background-image:url(a.png);background-position:50%;background-repeat:no-repeat;background-size:cover\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "1|cover|no-repeat|50% 50%|padding-box"
+  },
+  {
+   "name": "two images under two-value longhands (image late)",
+   "group": "two images under two-value longhands",
+   "order": "late",
+   "decls": [
+    "background-size:10px 20px, contain",
+    "background-repeat:repeat-x, no-repeat",
+    "background-position:right 5px top, 25% 75%",
+    "background-origin:content-box, padding-box",
+    "background-image:url(a.png), url(b.png)"
+   ],
+   "html": "<!doctype html><style>.t{background-size:10px 20px, contain;background-repeat:repeat-x, no-repeat;background-position:right 5px top, 25% 75%;background-origin:content-box, padding-box}</style><body><div id=t class=t style=\"background-image:url(a.png), url(b.png)\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "2|10px 20px, contain|repeat-x, no-repeat|calc(100% - 5px) 0%, 25% 75%|content-box, padding-box"
+  },
+  {
+   "name": "two images under two-value longhands (image early)",
+   "group": "two images under two-value longhands",
+   "order": "early",
+   "decls": [
+    "background-image:url(a.png), url(b.png)",
+    "background-size:10px 20px, contain",
+    "background-repeat:repeat-x, no-repeat",
+    "background-position:right 5px top, 25% 75%",
+    "background-origin:content-box, padding-box"
+   ],
+   "html": "<!doctype html><body><div id=t style=\"background-image:url(a.png), url(b.png);background-size:10px 20px, contain;background-repeat:repeat-x, no-repeat;background-position:right 5px top, 25% 75%;background-origin:content-box, padding-box\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "2|10px 20px, contain|repeat-x, no-repeat|calc(100% - 5px) 0%, 25% 75%|content-box, padding-box"
+  },
+  {
+   "name": "one value repeats over two images (image late)",
+   "group": "one value repeats over two images",
+   "order": "late",
+   "decls": [
+    "background-size:cover",
+    "background-repeat:no-repeat",
+    "background-position:50% 50%",
+    "background-image:url(a.png), url(b.png)"
+   ],
+   "html": "<!doctype html><style>.t{background-size:cover;background-repeat:no-repeat;background-position:50% 50%}</style><body><div id=t class=t style=\"background-image:url(a.png), url(b.png)\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "2|cover, cover|no-repeat, no-repeat|50% 50%, 50% 50%|padding-box, padding-box"
+  },
+  {
+   "name": "one value repeats over two images (image early)",
+   "group": "one value repeats over two images",
+   "order": "early",
+   "decls": [
+    "background-image:url(a.png), url(b.png)",
+    "background-size:cover",
+    "background-repeat:no-repeat",
+    "background-position:50% 50%"
+   ],
+   "html": "<!doctype html><body><div id=t style=\"background-image:url(a.png), url(b.png);background-size:cover;background-repeat:no-repeat;background-position:50% 50%\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "2|cover, cover|no-repeat, no-repeat|50% 50%, 50% 50%|padding-box, padding-box"
+  },
+  {
+   "name": "the shorthand after the longhands resets them (image late)",
+   "group": "the shorthand after the longhands resets them",
+   "order": "late",
+   "decls": [
+    "background-size:cover",
+    "background-repeat:no-repeat",
+    "background-position:50%",
+    "background:url(a.png)"
+   ],
+   "html": "<!doctype html><style>.t{background-size:cover;background-repeat:no-repeat;background-position:50%}</style><body><div id=t class=t style=\"background:url(a.png)\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "1|auto|repeat|0% 0%|padding-box"
+  },
+  {
+   "name": "the shorthand after the longhands resets them (image early)",
+   "group": "the shorthand after the longhands resets them",
+   "order": "early",
+   "decls": [
+    "background:url(a.png)",
+    "background-size:cover",
+    "background-repeat:no-repeat",
+    "background-position:50%"
+   ],
+   "html": "<!doctype html><body><div id=t style=\"background:url(a.png);background-size:cover;background-repeat:no-repeat;background-position:50%\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "1|cover|no-repeat|50% 50%|padding-box"
+  },
+  {
+   "name": "the image alone",
+   "group": "the image alone",
+   "order": "only",
+   "decls": [
+    "background-image:url(a.png)"
+   ],
+   "html": "<!doctype html><body><div id=t style=\"background-image:url(a.png)\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "1|auto|repeat|0% 0%|padding-box"
+  },
+  {
+   "name": "lazy-load hero: the shorthand with no image, then the image from script (image late)",
+   "group": "lazy-load hero: the shorthand with no image, then the image from script",
+   "order": "late",
+   "decls": [
+    "background:#111 center / cover no-repeat",
+    "background-image:url(a.png)"
+   ],
+   "html": "<!doctype html><style>.t{background:#111 center / cover no-repeat}</style><body><div id=t class=t style=\"background-image:url(a.png)\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "1|cover|no-repeat|50% 50%|padding-box"
+  },
+  {
+   "name": "the shorthand's own image replaced from script (image late)",
+   "group": "the shorthand's own image replaced from script",
+   "order": "late",
+   "decls": [
+    "background:url(b.png) center / cover no-repeat",
+    "background-image:url(a.png)"
+   ],
+   "html": "<!doctype html><style>.t{background:url(b.png) center / cover no-repeat}</style><body><div id=t class=t style=\"background-image:url(a.png)\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "1|cover|no-repeat|50% 50%|padding-box"
+  },
+  {
+   "name": "the longhands set to initial after cover / no-repeat / 50%, then the image (image late)",
+   "group": "the longhands set to initial after cover / no-repeat / 50%, then the image",
+   "order": "late",
+   "decls": [
+    "background-size:cover",
+    "background-repeat:no-repeat",
+    "background-position:50%",
+    "background-size:initial",
+    "background-repeat:initial",
+    "background-position:initial",
+    "background-image:url(a.png)"
+   ],
+   "html": "<!doctype html><style>.t{background-size:cover;background-repeat:no-repeat;background-position:50%;background-size:initial;background-repeat:initial;background-position:initial}</style><body><div id=t class=t style=\"background-image:url(a.png)\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "1|auto|repeat|0% 0%|padding-box"
+  },
+  {
+   "name": "the longhands set to unset after cover / no-repeat / 50%, then the image (image late)",
+   "group": "the longhands set to unset after cover / no-repeat / 50%, then the image",
+   "order": "late",
+   "decls": [
+    "background-size:cover",
+    "background-repeat:no-repeat",
+    "background-position:50%",
+    "background-size:unset",
+    "background-repeat:unset",
+    "background-position:unset",
+    "background-image:url(a.png)"
+   ],
+   "html": "<!doctype html><style>.t{background-size:cover;background-repeat:no-repeat;background-position:50%;background-size:unset;background-repeat:unset;background-position:unset}</style><body><div id=t class=t style=\"background-image:url(a.png)\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "1|auto|repeat|0% 0%|padding-box"
+  },
+  {
+   "name": "the longhands set to inherit after cover / no-repeat / 50%, then the image (image late)",
+   "group": "the longhands set to inherit after cover / no-repeat / 50%, then the image",
+   "order": "late",
+   "decls": [
+    "background-size:cover",
+    "background-repeat:no-repeat",
+    "background-position:50%",
+    "background-size:inherit",
+    "background-repeat:inherit",
+    "background-position:inherit",
+    "background-image:url(a.png)"
+   ],
+   "html": "<!doctype html><style>.t{background-size:cover;background-repeat:no-repeat;background-position:50%;background-size:inherit;background-repeat:inherit;background-position:inherit}</style><body><div id=t class=t style=\"background-image:url(a.png)\"></div>",
+   "expr": "(s=>[s.backgroundImage.split('url(').length-1,s.backgroundSize,s.backgroundRepeat,s.backgroundPosition,s.backgroundOrigin].join('|'))(getComputedStyle(document.getElementById('t')))",
+   "chrome": "1|auto|repeat|0% 0%|padding-box"
+  }
+ ]
+}

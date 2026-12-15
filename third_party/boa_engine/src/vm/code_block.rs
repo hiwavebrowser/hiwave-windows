@@ -8,11 +8,12 @@ use crate::{
         OrdinaryObject,
         function::{OrdinaryFunction, ThisMode},
     },
-    object::JsObject,
+    object::{JsObject, shape::shared_shape::template::ObjectTemplate},
+    property::PropertyKey,
 };
 use bitflags::bitflags;
 use boa_ast::scope::{BindingLocator, Scope};
-use boa_gc::{Finalize, Gc, Trace, empty_trace};
+use boa_gc::{Finalize, Gc, GcRefCell, Trace, empty_trace};
 use itertools::Itertools;
 use std::{cell::Cell, fmt::Display, fmt::Write as _};
 use thin_vec::ThinVec;
@@ -203,6 +204,40 @@ pub(crate) struct GlobalFunctionBinding {
 
 /// The internal representation of a JavaScript function.
 ///
+/// HIWAVE PATCH (obj-literal): an object literal whose properties are all
+/// plain `name: value` (or shorthand) data properties with string keys.
+/// `StoreObjectLiteral` creates it in one allocation from a template of its
+/// final shape: the realm's ordinary object template plus `keys` in order,
+/// each writable, enumerable and configurable, the shape the per-property
+/// defines reach. The template is built the first time the site runs in a
+/// realm and kept with the realm's base shape (held through the template's
+/// shape chain, so its address cannot be reused while cached).
+#[derive(Debug, Trace, Finalize)]
+pub(crate) struct LiteralSite {
+    // SAFETY: a `PropertyKey` holds no `Gc` pointer.
+    #[unsafe_ignore_trace]
+    pub(crate) keys: Box<[PropertyKey]>,
+    pub(crate) template: GcRefCell<Option<ObjectTemplate>>,
+    #[unsafe_ignore_trace]
+    pub(crate) base: Cell<usize>,
+}
+
+impl LiteralSite {
+    pub(crate) fn new(keys: Box<[PropertyKey]>) -> Self {
+        Self {
+            keys,
+            template: GcRefCell::new(None),
+            base: Cell::new(0),
+        }
+    }
+}
+
+impl Clone for LiteralSite {
+    fn clone(&self) -> Self {
+        Self::new(self.keys.clone())
+    }
+}
+
 /// A `CodeBlock` is generated for each function compiled by the
 /// [`ByteCompiler`](crate::bytecompiler::ByteCompiler). It stores the bytecode and the other
 /// attributes of the function.
@@ -241,6 +276,10 @@ pub struct CodeBlock {
 
     /// inline caching
     pub(crate) ic: Box<[InlineCache]>,
+
+    /// HIWAVE PATCH (obj-literal): one entry per object literal compiled to
+    /// `StoreObjectLiteral`.
+    pub(crate) literal_sites: Box<[LiteralSite]>,
 
     /// Bytecode to source code mapping.
     pub(crate) source_info: SourceInfo,
@@ -296,6 +335,7 @@ impl CodeBlock {
             parameter_length: 0,
             handlers: ThinVec::default(),
             ic: Box::default(),
+            literal_sites: Box::default(),
             source_info: SourceInfo::new(
                 SourceMap::new(Box::default(), SourcePath::None),
                 name,
@@ -897,6 +937,7 @@ impl CodeBlock {
                 format!("has_exception:{has_exception}, exception:{exception}")
             }
             Instruction::SetAccumulator { src }
+            | Instruction::ReturnRegister { src }
             | Instruction::PushFromRegister { src }
             | Instruction::Throw { src }
             | Instruction::SetNameByLocator { src }
@@ -924,6 +965,9 @@ impl CodeBlock {
             | Instruction::IteratorStackEmpty { dst }
             | Instruction::StoreEmptyObject { dst } => {
                 format!("dst:{dst}")
+            }
+            Instruction::StoreObjectLiteral { dst, site, values } => {
+                format!("dst:{dst}, site:{site}, values:{values:?}")
             }
             Instruction::IteratorFinishAsyncNext { resume_kind, value } => {
                 format!("resume_kind:{resume_kind}, value:{value}")
@@ -979,8 +1023,7 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved1
-            | Instruction::Reserved2
+            Instruction::Reserved2
             | Instruction::Reserved3
             | Instruction::Reserved4
             | Instruction::Reserved5
@@ -1036,8 +1079,7 @@ impl CodeBlock {
             | Instruction::Reserved55
             | Instruction::Reserved56
             | Instruction::Reserved57
-            | Instruction::Reserved58
-            | Instruction::Reserved59 => unreachable!("Reserved opcodes are unreachable"),
+            | Instruction::Reserved58 => unreachable!("Reserved opcodes are unreachable"),
         }
     }
 }

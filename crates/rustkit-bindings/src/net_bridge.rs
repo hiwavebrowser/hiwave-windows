@@ -26,6 +26,14 @@ pub struct NetRequest {
     pub redirect: String,
     /// `fetch` or `xhr`.
     pub destination: String,
+    /// The timers' virtual clock, in whole ms, when the page made it: where in the load's timer
+    /// horizon a timer's request started (LOAD-WAITS-ON-TIMER-BEACONS). 0 outside the timers.
+    #[serde(default)]
+    pub at_ms: u64,
+    /// `navigator.sendBeacon`'s request: fire-and-forget (Beacon §3.2). The load never waits
+    /// for it, and it is not cancelled when the document goes away.
+    #[serde(default)]
+    pub beacon: bool,
 }
 
 /// The outcome of one request, as the engine hands it back.
@@ -51,14 +59,14 @@ impl DomBindings {
     pub fn enable_net_bridge(&self) -> Result<(), BindingError> {
         self.runtime
             .borrow_mut()
-            .evaluate_with_host(include_str!("web_net_bridge.js"))?;
+            .install_with_host(include_str!("web_net_bridge.js"))?;
         // The surfaces built on the bridge exist only where the bridge does.
         self.runtime
             .borrow_mut()
-            .evaluate_with_host(include_str!("web_xhr.js"))?;
+            .install_with_host(include_str!("web_xhr.js"))?;
         self.runtime
             .borrow_mut()
-            .evaluate_with_host(include_str!("web_fetch.js"))?;
+            .install_with_host(include_str!("web_fetch.js"))?;
         Ok(())
     }
 
@@ -77,15 +85,23 @@ impl DomBindings {
     pub fn take_net_requests(&self) -> Vec<NetRequest> {
         let taken = self.runtime.borrow_mut().evaluate_host_bookkeeping(
             "return __rk.net ? __rk.net.take() : '[]'");
-        match taken {
+        let requests: Vec<NetRequest> = match taken {
             Ok(JsValue::String(json)) => serde_json::from_str(&json).unwrap_or_default(),
             _ => Vec::new(),
+        };
+        for r in &requests {
+            rustkit_flight::fr_event!(RequestStart, r.id, 0u64, flight_destination(&r.destination));
         }
+        requests
     }
 
     /// Hand a request's outcome to the callback that waits for it. `false`
     /// when nothing waits (the page aborted it, or the bridge is off).
     pub fn deliver_net_response(&self, id: u64, outcome: NetDelivery) -> Result<bool, BindingError> {
+        match &outcome {
+            NetDelivery::Response { status, .. } => rustkit_flight::fr_event!(RequestResponse, id, *status),
+            NetDelivery::Error(_) => rustkit_flight::fr_event!(RequestEnd, id, 0u64, "error"),
+        }
         let payload = match outcome {
             NetDelivery::Response {
                 url,
@@ -131,6 +147,39 @@ impl DomBindings {
         // Nobody was waiting (aborted, navigated away): the body goes too.
         self.runtime.borrow_mut().drop_stashed_bytes(id);
         Ok(matches!(delivered?, JsValue::Boolean(true)))
+    }
+
+    /// SYNC-XHR: answer synchronous requests (`__rk.net.requestSync`) with `handler`, in this
+    /// page and every frame sharing its runtime. The handler runs while page script is running
+    /// and blocks it until it returns: it gets the request (its `id` is 0) and returns the
+    /// outcome; it must not use these bindings. The body travels inline as base64 (the byte
+    /// stash would need the runtime script is using). `None` removes it; a sync request then
+    /// fails as a network error.
+    pub fn set_sync_net_handler(&self, handler: Option<std::rc::Rc<dyn Fn(NetRequest) -> NetDelivery>>) {
+        let wrapped = handler.map(|handler| {
+            std::rc::Rc::new(move |json: &str| -> String {
+                let outcome = match serde_json::from_str::<NetRequest>(json) {
+                    Ok(request) => handler(request),
+                    Err(_) => NetDelivery::Error("malformed request".into()),
+                };
+                let payload = match outcome {
+                    NetDelivery::Response { url, status, status_text, headers, body_b64, kind, redirected } => serde_json::json!({
+                        "id": 0,
+                        "ok": true,
+                        "url": url,
+                        "status": status,
+                        "status_text": status_text,
+                        "headers": headers,
+                        "kind": kind,
+                        "redirected": redirected,
+                        "body_b64": body_b64,
+                    }),
+                    NetDelivery::Error(reason) => serde_json::json!({ "id": 0, "ok": false, "error": reason }),
+                };
+                payload.to_string()
+            }) as std::rc::Rc<dyn Fn(&str) -> String>
+        });
+        self.runtime.borrow_mut().set_sync_net_handler(wrapped);
     }
 
     /// Set `id`'s callback aside so a later [`Self::fail_pending_net_requests`]
@@ -180,5 +229,21 @@ impl DomBindings {
             Ok(JsValue::Number(n)) => n as usize,
             _ => 0,
         }
+    }
+}
+
+/// A request's destination as one of a few static names (FLIGHT-RECORDER events carry no page
+/// strings).
+fn flight_destination(destination: &str) -> &'static str {
+    match destination {
+        "fetch" => "fetch",
+        "xhr" => "xhr",
+        "beacon" => "beacon",
+        "script" => "script",
+        "style" => "style",
+        "image" => "image",
+        "document" | "iframe" => "document",
+        "" => "",
+        _ => "other",
     }
 }

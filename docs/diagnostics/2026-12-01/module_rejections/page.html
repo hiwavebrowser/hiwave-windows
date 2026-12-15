@@ -1,0 +1,15 @@
+<!doctype html><html><head><title>module rejections</title></head><body>
+<script>
+window.__log = [];
+window.addEventListener("unhandledrejection", function (e) {
+  __log.push("unhandledrejection:" + (e.reason && e.reason.name));
+});
+window.addEventListener("error", function (e) {
+  __log.push("error:" + (e.error && e.error.message));
+});
+// (a) the promise import() hands to script is the page's: no catch, so it is unhandled.
+import("./missing.js");
+</script>
+<script type="module">throw new Error("top-level throw");</script>
+<script type="module">await Promise.reject(new Error("top-level await"));</script>
+</body></html>

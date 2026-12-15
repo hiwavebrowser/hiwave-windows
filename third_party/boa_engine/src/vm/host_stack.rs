@@ -6,6 +6,11 @@
 //! crosses 256, 512, and 1000, the hook receives a histogram of those names
 //! and the innermost 20 in order. A null hook or a disarmed flag does nothing
 //! on the hot path.
+//!
+//! HOST-STACK-LAZY: a re-entry records the function object, not its name.
+//! Names are formatted only when a mark is crossed. Formatting every entered
+//! function's name (an escaped copy and an allocation per call) cost 5% of
+//! JetStream raytrace whenever the console log was on.
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
@@ -30,6 +35,27 @@ const NAME_CHARS: usize = 80;
 const HISTOGRAM_NAMES: usize = 40;
 const FRAME_WINDOW: usize = 20;
 
+thread_local! {
+    /// Names this thread has formatted (see [`names_formatted`]).
+    static NAMES_FORMATTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many function names this thread has formatted for the recorder. For
+/// tests: shallow calls must not format any (HOST-STACK-LAZY).
+#[doc(hidden)]
+#[must_use]
+pub fn names_formatted() -> usize {
+    NAMES_FORMATTED.with(std::cell::Cell::get)
+}
+
+/// The recorder's frame count and the host re-entry count of `context`. For
+/// tests: a panic caught around a host call must leave both where they were.
+#[doc(hidden)]
+#[must_use]
+pub fn host_stack_depths(context: &Context) -> (usize, usize) {
+    (context.vm.host_frames.len(), context.vm.host_call_depth)
+}
+
 /// Install the log hook. `None` clears it.
 pub fn set_host_stack_diag(hook: Option<HostStackDiag>) {
     let ptr = match hook {
@@ -49,22 +75,66 @@ pub fn set_host_stack_first_mark(mark: Option<usize>) {
     FIRST_MARK.store(mark.unwrap_or(256), Ordering::Relaxed);
 }
 
-pub(crate) fn enter(context: &mut Context, func: &JsObject) -> bool {
-    if !ARMED.load(Ordering::Relaxed) {
-        return false;
-    }
-    context.vm.host_frames.push(function_name(func));
-    note(context);
-    true
+/// One host re-entry (`JsObject::call`/`construct` nesting `Context::run`):
+/// counts it in `host_call_depth` and, while armed, records `func`. Run the
+/// nested `Context::run` through the guard (it derefs to the context). Its
+/// `Drop` restores the count and truncates the recorder to its depth before
+/// the push, on return and while a panic unwinds, with no `catch_unwind`
+/// and no extra frame on the call path. A truncate, not a pop, so an entry a
+/// nested call left behind goes too.
+pub(crate) struct HostFrame<'a> {
+    context: &'a mut Context,
+    call_depth: usize,
+    recorded: Option<usize>,
 }
 
-pub(crate) fn leave(context: &mut Context, pushed: bool) {
-    if !pushed {
-        return;
+impl<'a> HostFrame<'a> {
+    #[inline]
+    pub(crate) fn enter(context: &'a mut Context, func: &JsObject) -> Self {
+        let call_depth = context.vm.host_call_depth;
+        context.vm.host_call_depth = call_depth + 1;
+        let recorded = if ARMED.load(Ordering::Relaxed) {
+            let depth = context.vm.host_frames.len();
+            context.vm.host_frames.push(func.clone());
+            note(context);
+            Some(depth)
+        } else {
+            None
+        };
+        Self {
+            context,
+            call_depth,
+            recorded,
+        }
     }
-    context.vm.host_frames.pop();
-    if context.vm.host_call_depth <= 1 {
-        context.vm.host_stack_logged = 0;
+}
+
+impl std::ops::Deref for HostFrame<'_> {
+    type Target = Context;
+
+    #[inline]
+    fn deref(&self) -> &Context {
+        self.context
+    }
+}
+
+impl std::ops::DerefMut for HostFrame<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Context {
+        self.context
+    }
+}
+
+impl Drop for HostFrame<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(depth) = self.recorded {
+            self.context.vm.host_frames.truncate(depth);
+            if self.call_depth == 0 {
+                self.context.vm.host_stack_logged = 0;
+            }
+        }
+        self.context.vm.host_call_depth = self.call_depth;
     }
 }
 
@@ -94,9 +164,10 @@ fn note(context: &mut Context) {
     hook(context.vm.host_call_depth, &histogram, &frames);
 }
 
-fn snapshot(stack: &[String]) -> (String, String) {
+fn snapshot(stack: &[JsObject]) -> (String, String) {
+    let stack: Vec<String> = stack.iter().map(function_name).collect();
     let mut counts: Vec<(&str, usize)> = Vec::new();
-    for name in stack {
+    for name in &stack {
         if let Some(slot) = counts.iter_mut().find(|(n, _)| *n == name.as_str()) {
             slot.1 += 1;
         } else {
@@ -132,6 +203,7 @@ fn snapshot(stack: &[String]) -> (String, String) {
 }
 
 fn function_name(func: &JsObject) -> String {
+    NAMES_FORMATTED.with(|n| n.set(n.get() + 1));
     if let Some(fun) = func.downcast_ref::<OrdinaryFunction>() {
         return named(&fun.code.name().to_std_string_escaped());
     }

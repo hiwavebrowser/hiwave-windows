@@ -24,18 +24,14 @@ const BOXES: &str = "Array.prototype.map.call(document.querySelectorAll('[id]'),
 /// Shapes that do not match Chrome yet, each with its reason. A shape listed
 /// here that starts to match fails the test, so the list cannot go stale.
 ///
-/// `a-static-item-in-a-relative-grid`, `a-static-centred-item-in-a-relative-grid`:
-/// the containing block is the grid, two boxes up. Layout anchors an abspos
-/// box to its parent only, so a static item's abspos child keeps the flow
-/// position (not a grid fault: the same in a block).
+/// The two `a-static-*-in-a-relative-grid` shapes (the containing block is
+/// the grid, two boxes up) match since ABSPOS-STATIC-BLOCK-CB re-anchors an
+/// abspos box through its non-positioned ancestors.
 ///
 /// The two `issue-560-*-whole-card-link*` pages (an empty absolutely
 /// positioned `<a>` overlay) match since box construction blockifies an
 /// absolutely positioned inline (CSS 2.1 section 9.7).
-const GAPS: &[&str] = &[
-    "a-static-item-in-a-relative-grid",
-    "a-static-centred-item-in-a-relative-grid",
-];
+const GAPS: &[&str] = &[];
 
 #[test]
 #[cfg(all(target_os = "macos", feature = "headless"))]

@@ -115,6 +115,21 @@ fn a_script_that_writes_the_page_reports_once_as_the_script() {
     assert_eq!(entry, "script");
 }
 
+#[test]
+fn the_hold_counts_actual_rebuilds_and_excludes_background_patches() {
+    let mut engine = Engine::new(EngineConfig::default()).unwrap();
+    let view = engine.create_headless_view(Bounds { x: 0, y: 0, width: 400, height: 200 }).unwrap();
+    engine.load_html(view, PAGE).unwrap();
+    // Format the measured stages at the reporting threshold without a sleep.
+    let line = || wgate::hold_line("Content", "script", 50.0, &wgate::last_stages()).unwrap();
+    assert!(line().contains("list_builds=layout:1"), "{}", line());
+    engine.execute_script(view, "var t=document.getElementById('a'); t.style.backgroundColor='red'").unwrap();
+    assert_eq!(engine.relayout_stats(view).unwrap().background_patches, 1);
+    assert!(!line().contains("list_builds"), "{}", line());
+    engine.execute_script(view, "t.style.width='200px'").unwrap();
+    assert!(line().contains("list_builds=layout:1"), "{}", line());
+}
+
 /// A draw the app asks for by view is an entry too (the chrome's render
 /// path and the capture tool call it); it is short here, so it is
 /// recorded and not reported.

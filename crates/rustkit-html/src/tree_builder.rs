@@ -996,12 +996,17 @@ impl<S: TreeSink> TreeBuilder<S> {
             Token::StartTag {
                 name, attrs, self_closing: _
             } if matches!(name.as_str(), "base" | "basefont" | "bgsound" | "link" | "meta") => {
+                // Whitespace before it is a head text node where it stands (§13.2.6.4.4).
+                self.flush_text();
                 let _node_id = self.sink.start_element(name.clone(), attrs.into_iter().collect(), true);
                 // Void element, no end tag needed
             }
             Token::StartTag {
                 name, attrs, self_closing: _
             } if matches!(name.as_str(), "title" | "style" | "script" | "noframes") => {
+                // Flush first: buffered whitespace otherwise becomes the
+                // first characters of this element's text.
+                self.flush_text();
                 let node_id = self.sink.start_element(name.clone(), attrs.into_iter().collect(), false);
                 self.open_elements.push((name, node_id));
                 // No "text" mode here: `process_token` sends this element's
@@ -1277,6 +1282,29 @@ impl<S: TreeSink> TreeBuilder<S> {
                     self.open_elements.push((name.clone(), node_id.clone()));
                     self.push_formatting_element(name, attrs_vec, node_id);
                     return Ok(());
+                }
+
+                // HTML "in body", start tag "option" or "optgroup" (the select parser
+                // Chrome 148 has; a select no longer switches the insertion mode): with
+                // a select in scope, the implied end tags are generated (an open option,
+                // and for an optgroup an open optgroup too); otherwise an option that is
+                // the current node is closed. They used to nest: `<option>A<option>B`
+                // made B a child of A, so a select had one option (NAV-FORMS).
+                if name == "option" || name == "optgroup" {
+                    if self.has_element_in_scope("select") {
+                        while let Some(current) = self.current_node_name() {
+                            let implied = matches!(current, "option" | "p" | "li" | "dd" | "dt" | "rb" | "rp" | "rt" | "rtc")
+                                || (current == "optgroup" && name == "optgroup");
+                            if !implied {
+                                break;
+                            }
+                            let (tag, _) = self.open_elements.pop().expect("a current node");
+                            self.sink.end_element(tag);
+                        }
+                    } else if self.current_node_name() == Some("option") {
+                        let (tag, _) = self.open_elements.pop().expect("a current node");
+                        self.sink.end_element(tag);
+                    }
                 }
 
                 // Close p element if necessary

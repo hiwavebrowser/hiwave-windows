@@ -435,7 +435,7 @@ fn a_forced_reads_line_carries_the_builds_cost_and_its_element_count() {
                 .execute_script(
                     view,
                     "var a = document.getElementById('a'); a.style.width = '70px'; a.offsetWidth;\
-                     a.className = 'k2'; a.getBoundingClientRect();",
+                     a.className = 'x'; a.getBoundingClientRect();",
                 )
                 .unwrap();
         });

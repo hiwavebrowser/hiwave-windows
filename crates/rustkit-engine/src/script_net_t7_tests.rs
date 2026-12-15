@@ -49,6 +49,8 @@ impl Rig {
             credentials: "same-origin".into(),
             redirect: "follow".into(),
             destination: "fetch".into(),
+            at_ms: 0,
+            beacon: false,
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         start_live(Arc::clone(&self.policy), Arc::clone(&self.loader), request, deadline, Arc::clone(&self.inspector), out)
@@ -129,7 +131,7 @@ fn the_slot_ticket_is_taken_on_the_page_thread_before_any_worker_runs() {
     rig.policy = Arc::new(FetchPolicy::with_limits(
         Url::parse(&format!("http://127.0.0.1:{}/", rig.port)).unwrap(),
         None,
-        rustkit_net::policy::FetchLimits { max_total_requests: 1, ..Default::default() },
+        rustkit_net::policy::FetchLimits { max_request_burst: 1, request_refill_per_sec: 0, ..Default::default() },
     ));
     let first = rig.start(1, "/hello", 0);
     let mut second = rig.start(2, "/hello", 0);
@@ -250,6 +252,8 @@ fn mirror_lines_from_the_network_runtime_carry_the_pages_nav_and_no_query() {
         credentials: "same-origin".into(),
         redirect: "follow".into(),
         destination: "fetch".into(),
+        at_ms: 0,
+        beacon: false,
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let live = start_live(
@@ -359,6 +363,8 @@ fn leaving_request(rig: &Rig, id: u64, path: &str) -> NetRequest {
         credentials: "same-origin".into(),
         redirect: "follow".into(),
         destination: "fetch".into(),
+        at_ms: 0,
+        beacon: false,
     }
 }
 
@@ -392,4 +398,36 @@ fn a_leaving_page_past_the_task_cap_records_every_request() {
     let terminals = rig.terminals();
     assert!(all, "{} of {n} requests have a record", terminals.len());
     assert!(terminals.iter().all(|(_, k)| *k == 1), "a request has two terminal records");
+}
+
+/// REQUEST-CAP: the page budget refills. Over budget, a request is refused on the page thread as
+/// before; once the refill has had time, the page's next request starts. The cap it replaces held
+/// for the page's whole life.
+#[test]
+fn an_over_budget_page_gets_requests_again_after_the_refill() {
+    let mut rig = rig();
+    rig.policy = Arc::new(FetchPolicy::with_limits(
+        Url::parse(&format!("http://127.0.0.1:{}/", rig.port)).unwrap(),
+        None,
+        rustkit_net::policy::FetchLimits { max_request_burst: 2, request_refill_per_sec: 2, ..Default::default() },
+    ));
+    let refused = |rig: &Rig| -> Vec<u64> {
+        rig.records()
+            .iter()
+            .filter_map(|r| match r.event {
+                InspectorEvent::Failure { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect()
+    };
+    let _a = rig.start(1, "/hello", 0);
+    let _b = rig.start(2, "/hello", 0);
+    let _c = rig.start(3, "/hello", 0);
+    // At 2/s a token takes 500 ms, so the three starts have half a second to land together even
+    // on a loaded machine, and the 1 s wait gives two tokens where one is needed (#1641 R1: the
+    // old 20/s and 150 ms left 50 ms either way).
+    assert_eq!(refused(&rig), vec![3], "the third at once is over the burst");
+    std::thread::sleep(Duration::from_millis(1000));
+    let _d = rig.start(4, "/hello", 0);
+    assert_eq!(refused(&rig), vec![3], "a second later (two refills at 2/s) the page may ask again");
 }

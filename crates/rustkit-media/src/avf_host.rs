@@ -9,7 +9,9 @@
 //!
 //! There is no KVO and no callback into engine state: the host reads properties
 //! (`status`, `timeControlStatus`, `currentTime`, `duration`, `presentationSize`,
-//! `loadedTimeRanges`) and the engine decides what they mean.
+//! `loadedTimeRanges`) and the engine decides what they mean. Step 4: play, pause, rate,
+//! volume and zero-tolerance seeks; the host keeps reading a playing player (and one
+//! with a seek out) on the same timer, and counts the seeks that completed.
 //!
 //! Frames (§3.3, step 1a): each player has an `AVPlayerItemVideoOutput` whose buffers are
 //! IOSurface-backed BGRA. The output is `Send + Sync`, so it is handed to the player's
@@ -94,6 +96,12 @@ struct HostPlayer {
     answered: u64,
     /// A timer read is queued.
     polling: bool,
+    /// Seeks sent, and those completed.
+    seeks_sent: u64,
+    seeks: u64,
+    /// `playbackRate` and whether script asked to play.
+    rate: f32,
+    playing: bool,
 }
 
 thread_local! {
@@ -145,6 +153,10 @@ fn run(command: Command, outbox: &Outbox, mtm: MainThreadMarker) {
                         feed: None,
                         answered: 0,
                         polling: false,
+                        seeks_sent: 0,
+                        seeks: 0,
+                        rate: 1.0,
+                        playing: false,
                     },
                 )
             });
@@ -176,6 +188,70 @@ fn run(command: Command, outbox: &Outbox, mtm: MainThreadMarker) {
             outbox.lock().unwrap().remove(&id);
             return;
         }
+        Command::Play { .. } | Command::Pause { .. } | Command::Rate { .. } => {
+            PLAYERS.with(|p| {
+                let mut players = p.borrow_mut();
+                let Some(host) = players.get_mut(&id) else {
+                    return;
+                };
+                match command {
+                    Command::Play { .. } => host.playing = true,
+                    Command::Pause { .. } => host.playing = false,
+                    Command::Rate { rate, .. } => host.rate = rate as f32,
+                    _ => {}
+                }
+                unsafe {
+                    // Playing again after the end starts over only through a seek the
+                    // engine sends: the item stays at its end otherwise.
+                    host.player.setDefaultRate(host.rate);
+                    if host.playing {
+                        host.player.setRate(host.rate);
+                    } else {
+                        host.player.pause();
+                    }
+                }
+            });
+        }
+        Command::Volume { volume, .. } => {
+            PLAYERS.with(|p| {
+                if let Some(host) = p.borrow().get(&id) {
+                    unsafe { host.player.setVolume(volume.clamp(0.0, 1.0) as f32) };
+                }
+            });
+        }
+        Command::Seek { time, .. } => {
+            PLAYERS.with(|p| {
+                let mut players = p.borrow_mut();
+                let Some(host) = players.get_mut(&id) else {
+                    return;
+                };
+                host.seeks_sent += 1;
+                let outbox = outbox.clone();
+                // AVFoundation calls the handler on a queue of its own: the count moves
+                // on the main queue, where the players live.
+                let done = block2::RcBlock::new(move |_finished: objc2::runtime::Bool| {
+                    let outbox = outbox.clone();
+                    DispatchQueue::main().exec_async(move || {
+                        PLAYERS.with(|p| {
+                            if let Some(host) = p.borrow_mut().get_mut(&id) {
+                                host.seeks += 1;
+                            }
+                        });
+                        report(id, &outbox);
+                    });
+                });
+                unsafe {
+                    let zero = objc2_core_media::kCMTimeZero;
+                    host.player
+                        .seekToTime_toleranceBefore_toleranceAfter_completionHandler(
+                            objc2_core_media::CMTime::with_seconds(time.max(0.0), 600),
+                            zero,
+                            zero,
+                            &done,
+                        );
+                }
+            });
+        }
     }
     PLAYERS.with(|p| {
         if let Some(host) = p.borrow_mut().get_mut(&id) {
@@ -191,7 +267,11 @@ fn report(id: PlayerId, outbox: &Outbox) {
         let mut players = p.borrow_mut();
         let host = players.get_mut(&id)?;
         let snapshot = read(id, host);
-        let again = snapshot.status == ItemStatus::Loading && !host.polling;
+        // Read again soon while the item loads, plays, or a seek is out.
+        let live = snapshot.status == ItemStatus::Loading
+            || (host.playing && !snapshot.ended)
+            || host.seeks < host.seeks_sent;
+        let again = live && !host.polling;
         if again {
             host.polling = true;
         }
@@ -221,10 +301,13 @@ fn finite(seconds: f64) -> Option<f64> {
 
 /// The player's properties now. Main thread.
 fn read(id: PlayerId, host: &HostPlayer) -> Snapshot {
+    let control = unsafe { host.player.timeControlStatus() };
     let mut snapshot = Snapshot {
         player: id,
         answered: host.answered,
-        paused: unsafe { host.player.timeControlStatus() } == AVPlayerTimeControlStatus::Paused,
+        paused: control == AVPlayerTimeControlStatus::Paused,
+        waiting: control == AVPlayerTimeControlStatus::WaitingToPlayAtSpecifiedRate,
+        seeks: host.seeks,
         ..Snapshot::default()
     };
     let Some(item) = &host.item else {
@@ -238,6 +321,12 @@ fn read(id: PlayerId, host: &HostPlayer) -> Snapshot {
         };
         snapshot.current_time = finite(item.currentTime().seconds()).unwrap_or(0.0);
         snapshot.duration = finite(item.duration().seconds());
+        // Stopped at its end (the player pauses there: `actionAtItemEnd` is `pause`).
+        snapshot.ended = snapshot.paused
+            && host.playing
+            && snapshot
+                .duration
+                .is_some_and(|d| d > 0.0 && snapshot.current_time >= d - 1e-3);
         let size = item.presentationSize();
         if size.width > 0.0 && size.height > 0.0 {
             snapshot.natural_size = Some((size.width, size.height));

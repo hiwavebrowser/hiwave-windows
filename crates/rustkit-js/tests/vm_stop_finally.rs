@@ -37,8 +37,13 @@ fn run_stopped(context: &mut Context, word: &Arc<AtomicU64>, value: u64, source:
         let word = word.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
+            // Read the clock BEFORE the store: the engine's grace starts when it sees the word, which is
+            // at or after the store, so `ended - set_at` can only overstate the time past the stop. Taken
+            // after the store, a pause of this thread between the two made it understate by microseconds
+            // and fail `late >= GRACE` (develop-compile on a busy runner, 2026-12-04, 49.989 ms).
+            let set_at = Instant::now();
             word.fetch_max(value, Ordering::Relaxed);
-            Instant::now()
+            set_at
         })
     };
     let result = context.eval(Source::from_bytes(source));

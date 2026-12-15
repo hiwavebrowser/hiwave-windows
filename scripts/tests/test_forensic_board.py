@@ -429,7 +429,7 @@ def test_the_holdout_scope_is_not_charted_by_default():
         gating = build_board(Path(tmp), None)
         with_holdout = build_board(Path(tmp), None, include_non_gating=True)
     assert gating["summary"]["total_cases"] == 26
-    assert with_holdout["summary"]["total_cases"] == 32
+    assert with_holdout["summary"]["total_cases"] == 35
 
 
 # ---------------------------------------------------------------------------

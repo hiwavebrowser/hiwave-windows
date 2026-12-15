@@ -26,6 +26,8 @@
 
 mod runtime;
 
+pub use runtime::eval_lists_made;
+
 pub(crate) use runtime::{
     DeclarativeEnvironment, Environment, EnvironmentStack, FunctionSlots, PrivateEnvironment,
     SavedEnvironments, ThisBindingStatus,

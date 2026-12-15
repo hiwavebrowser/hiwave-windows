@@ -188,7 +188,7 @@ fn a_scroll_with_no_write_lays_nothing_out() {
 fn an_observer_callback_write_is_counted_under_its_trigger() {
     let (mut engine, view, _server, _rt) = load(tall(
         "new IntersectionObserver(function (es) { es.forEach(function (e) { \
-           if (e.isIntersecting) document.getElementById('t').setAttribute('data-seen', '1'); \
+           if (e.isIntersecting) document.getElementById('t').style.width = '73px'; \
          }); }).observe(document.getElementById('below'));",
     ));
     let before = stats(&engine, view).by_cause.get("observer_callback");
@@ -201,6 +201,53 @@ fn an_observer_callback_write_is_counted_under_its_trigger() {
         Some(RelayoutCause::Scroll),
         "the scroll ran the observer"
     );
+}
+
+#[test]
+fn observer_metadata_on_scroll_does_not_redraw_or_leak_a_pending_cause() {
+    let (mut engine, view, _server, _rt) = load(tall(
+        "new IntersectionObserver(function (es) { if (es[0].isIntersecting) { \
+            var t = document.getElementById('t'); t.dataset.seen = '1'; t.setAttribute('aria-label','seen'); \
+         }}).observe(document.getElementById('below'));",
+    ));
+    let before = stats(&engine, view).relayouts;
+    let generation = engine.views[&view].frame_generation;
+    assert!(engine.scroll_view(view, 0.0, -900.0).unwrap());
+    assert_eq!(stats(&engine, view).relayouts, before);
+    assert_eq!(engine.views[&view].frame_generation, generation);
+    assert!(engine.views[&view].relayout_pending.is_empty());
+    let got = engine.execute_script(view, "document.getElementById('t').getAttribute('aria-label')").unwrap();
+    assert_eq!(got, "String(\"seen\")");
+}
+
+#[test]
+fn a_scroll_listener_reuses_a_forced_layout_and_keeps_further_scroll_guarded() {
+    let (mut engine, view, _server, _rt) = load(tall(
+        "window.addEventListener('scroll', function () { var t = document.getElementById('t'); \
+            t.style.width = scrollY + 'px'; window.readWidth = t.offsetWidth; \
+            if (scrollY === 100) window.scrollTo(0, 115); });",
+    ));
+    let before = engine.views[&view].lay.forced_reuses.get();
+    assert!(engine.scroll_view(view, 0.0, -50.0).unwrap());
+    assert_eq!(engine.views[&view].lay.forced_reuses.get(), before + 1);
+    assert_eq!(engine.execute_script(view, "String(readWidth)").unwrap(), "String(\"50\")");
+    assert!(engine.scroll_view(view, 0.0, -50.0).unwrap());
+    assert_eq!(engine.views[&view].lay.forced_reuses.get(), before + 1);
+    assert_eq!(engine.get_scroll_offset(view).unwrap().1, 115.0);
+}
+
+#[test]
+fn a_scroll_listener_can_repaint_after_the_first_write() {
+    let (mut engine, view, _server, _rt) = load(tall(
+        "window.addEventListener('scroll', function () { document.getElementById('t').style.backgroundColor = \
+            scrollY < 80 ? 'red' : 'blue'; });",
+    ));
+    assert!(engine.scroll_view(view, 0.0, -50.0).unwrap());
+    let before = stats(&engine, view).layouts_skipped;
+    assert!(engine.scroll_view(view, 0.0, -50.0).unwrap());
+    assert_eq!(stats(&engine, view).layouts_skipped, before + 1);
+    assert_eq!(engine.execute_script(view, "getComputedStyle(document.getElementById('t')).backgroundColor").unwrap(),
+        "String(\"rgb(0, 0, 255)\")");
 }
 
 #[test]
@@ -351,8 +398,48 @@ impl std::io::Write for Captured {
     }
 }
 
+/// FLK-FST: a process-wide subscriber that records nothing and says "sometimes" to every
+/// callsite at INFO and above, installed once. tracing-core rebuilds callsite interest from the
+/// dispatchers alive; with a capture's scoped subscriber the only one, it asks the rebuilding
+/// thread's own default instead (`Rebuilder::JustOne`), and a thread with none made every callsite
+/// "never", so the capture lost its lines. With this one global, every rebuild hears a "sometimes",
+/// and each event is then asked of the thread's own subscriber: the capture's on its thread,
+/// this one (enabled: false) elsewhere.
+fn keep_log_interest() {
+    struct KeepInterest;
+    impl tracing::Subscriber for KeepInterest {
+        fn register_callsite(&self, meta: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+            if *meta.level() <= tracing::Level::INFO {
+                tracing::subscriber::Interest::sometimes()
+            } else {
+                tracing::subscriber::Interest::never()
+            }
+        }
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            Some(tracing::level_filters::LevelFilter::INFO)
+        }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Another test may have set one already; any global keeps the interest the same way.
+        let _ = tracing::subscriber::set_global_default(KeepInterest);
+    });
+}
+
 /// Log lines that contain `needle` while `run` ran on this thread.
 pub(crate) fn capture_lines(needle: &str, run: impl FnOnce()) -> Vec<String> {
+    keep_log_interest();
     let captured = Captured::default();
     let writer = captured.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -372,6 +459,39 @@ pub(crate) fn capture_lines(needle: &str, run: impl FnOnce()) -> Vec<String> {
         .filter(|line| line.contains(needle))
         .map(str::to_string)
         .collect()
+}
+
+/// FLK-FST: the capture keeps seeing this thread's lines while another thread rebuilds tracing's
+/// callsite interest. With the capture's subscriber the only one alive, tracing-core rebuilds the
+/// interest through the rebuilding thread's own default (`Rebuilder::JustOne`); a thread with none
+/// set every callsite to "never", and the capture lost every line after it: in the Mac-only engine
+/// run, `frame_stage_timer_tests::a_frame_documents_relayout_books_each_stage_on_the_page_thread`
+/// saw 32 relayouts happen and none of their 32 `relayout cause=` lines (batches 152, 154; 3 of 8
+/// local runs of the 267 Mac-only tests).
+#[test]
+fn a_capture_keeps_its_lines_while_another_thread_rebuilds_the_interest() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let rebuilder = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                tracing::callsite::rebuild_interest_cache();
+                std::thread::yield_now();
+            }
+        })
+    };
+    let lines = capture_lines("flk-fst probe", || {
+        for i in 0..2000 {
+            tracing::info!("flk-fst probe {i}");
+            if i % 100 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    });
+    stop.store(true, Ordering::Relaxed);
+    rebuilder.join().unwrap();
+    assert_eq!(lines.len(), 2000, "the capture lost lines while another thread rebuilt the interest");
 }
 
 /// The `relayout cause=` lines logged while `run` ran on this thread.

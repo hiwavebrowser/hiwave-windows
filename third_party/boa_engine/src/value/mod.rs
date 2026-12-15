@@ -323,6 +323,15 @@ impl JsValue {
         self.0.as_object()
     }
 
+    /// HIWAVE PATCH (ic-hit): the object this value holds, BORROWED: no handle clone, no drop, so no
+    /// reference-count traffic. The view cannot outlive the value (its lifetime is the value's
+    /// borrow), and the value keeps the object alive while it exists.
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn as_object_ref(&self) -> Option<ObjectRef<'_>> {
+        self.0.as_object_ref()
+    }
+
     /// Consumes the value and return the inner object if it was an object.
     ///
     /// # Examples
@@ -1745,5 +1754,35 @@ impl From<Numeric> for JsValue {
             Numeric::Number(number) => Self::new(number),
             Numeric::BigInt(bigint) => Self::new(bigint),
         }
+    }
+}
+
+/// HIWAVE PATCH (ic-hit): a borrowed view of the object a [`JsValue`] holds (see
+/// [`JsValue::as_object_ref`]). It derefs to the object; it is never dropped, so building one costs
+/// no reference-count increment and letting it go no decrement.
+pub(crate) struct ObjectRef<'a> {
+    object: std::mem::ManuallyDrop<JsObject>,
+    _value: std::marker::PhantomData<&'a JsValue>,
+}
+
+impl ObjectRef<'_> {
+    /// # Safety
+    ///
+    /// `object` must be a bitwise copy of an object handle that a value alive for `'a` holds.
+    #[inline(always)]
+    pub(crate) unsafe fn new(object: std::mem::ManuallyDrop<JsObject>) -> Self {
+        Self {
+            object,
+            _value: std::marker::PhantomData,
+        }
+    }
+}
+
+impl std::ops::Deref for ObjectRef<'_> {
+    type Target = JsObject;
+
+    #[inline(always)]
+    fn deref(&self) -> &JsObject {
+        &self.object
     }
 }

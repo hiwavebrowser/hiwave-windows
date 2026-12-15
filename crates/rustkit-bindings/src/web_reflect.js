@@ -181,12 +181,15 @@
     });
     // tabIndex: the attribute, else 0 for the elements that are focusable by default, else -1.
     var FOCUSABLE = { a: 1, area: 1, button: 1, input: 1, select: 1, textarea: 1, iframe: 1, summary: 1, details: 0, object: 1, embed: 1 };
+    Object.setPrototypeOf(FOCUSABLE, null);
     [H, SV].forEach(function (C) {
         def(C, 'tabIndex', function () {
             var n = parseInt(this.getAttribute('tabindex'), 10);
             if (!isNaN(n)) return n;
             var t = this.localName;
             if ((t === 'a' || t === 'area') && !this.hasAttribute('href')) return -1;
+            // A media element with controls (Chrome 148: 0).
+            if ((t === 'video' || t === 'audio') && this.hasAttribute('controls')) return 0;
             return FOCUSABLE[t] ? 0 : -1;
         }, function (v) { this.setAttribute('tabindex', String(Math.trunc(+v) || 0)); });
     });
@@ -245,8 +248,9 @@
         def(I, 'currentSrc', function () {
             var mark = loaded(this);
             if (mark) return mark[4];
+            // A `src` of only spaces names nothing: it reads '' (Chrome 148).
             var v = this.getAttribute('src');
-            return v && failed(this) ? resolve(v) : '';
+            return v && v.replace(/[\t\n\f\r ]+/g, '') && failed(this) ? resolve(v) : '';
         });
         // True for an image that is in, one whose load failed (a broken
         // image is complete with a naturalWidth of 0), and one that names
@@ -297,7 +301,13 @@
         enm(F, 'referrerPolicy', 'referrerpolicy', ['', 'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'], '', '');
         str(F, 'width', 'width'); str(F, 'height', 'height');
         def(F, 'contentWindow', function () { return null; });
-        def(F, 'contentDocument', function () { return null; });
+        // Frames off: no child context, but once the frame is in the document
+        // it has an inert about:blank document, as Chrome has a document at
+        // insertion (JETSTREAM-IFRAME-SYNC [R6]; web_document.js). With
+        // nested contexts on, web_frames.js answers instead.
+        def(F, 'contentDocument', function () {
+            return __rk.inertFrameDocument ? __rk.inertFrameDocument(this) : null;
+        });
     }
     // ---- <form>: the submission attributes (the controls are web_forms.js's)
     var FO = P('HTMLFormElement');

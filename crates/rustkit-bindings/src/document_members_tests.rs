@@ -170,3 +170,126 @@ fn document_implementation_creates_html_document() {
     );
 }
 
+
+/// DOCUMENT-ACCESSORS-ON-PROTOTYPE (WEB-1000 reduce B1, vimeo; Transcend's
+/// airgap.js): readyState, cookie, referrer, URL, domain and lastModified are
+/// accessors on Document.prototype in Chrome for Testing 148.0.7778.216,
+/// enumerable and configurable, cookie and domain with setters, and none is an
+/// own property of `document`. A page that wraps one reads the prototype's
+/// descriptor and calls its getter on `document`: with own data properties
+/// that descriptor was undefined and the page threw. Run by
+/// `cargo test -p rustkit-bindings --lib` (CI and gate stage 1).
+#[test]
+fn document_state_members_are_accessors_on_document_prototype() {
+    let b = bound();
+    let shape = ev(
+        &b,
+        "['readyState', 'cookie', 'referrer', 'URL', 'domain', 'lastModified'].map(function (n) { \
+           var d = Object.getOwnPropertyDescriptor(Document.prototype, n); \
+           return n + ':' + (d ? [typeof d.get, typeof d.set, d.enumerable, d.configurable].join('/') : '-') + \
+             ':own=' + Object.prototype.hasOwnProperty.call(document, n); }).join(' ')",
+    );
+    assert_eq!(
+        shape,
+        "readyState:function/undefined/true/true:own=false cookie:function/function/true/true:own=false \
+         referrer:function/undefined/true/true:own=false URL:function/undefined/true/true:own=false \
+         domain:function/function/true/true:own=false lastModified:function/undefined/true/true:own=false"
+    );
+    // The getters answer for `document`, and refuse anything that is not a document.
+    assert_eq!(
+        ev(&b, "var P = Document.prototype, g = function (n) { return Object.getOwnPropertyDescriptor(P, n).get.call(document); }; \
+                [g('URL'), g('domain'), g('readyState') === document.readyState, g('referrer') === ''].join()"),
+        "https://example.test/a/b?x=1#h,example.test,true,true"
+    );
+    assert_eq!(thrown(&b, "Object.getOwnPropertyDescriptor(Document.prototype, 'URL').get.call({});"), "TypeError");
+    assert!(
+        regex_like_date(&ev(&b, "document.lastModified")),
+        "lastModified reads MM/DD/YYYY hh:mm:ss"
+    );
+}
+
+fn regex_like_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.len() == 19
+        && b.iter().enumerate().all(|(i, c)| match i {
+            2 | 5 => *c == b'/',
+            10 => *c == b' ',
+            13 | 16 => *c == b':',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// A wrapper over the prototype's cookie accessor, as consent managers
+/// install, still reads and writes the page's cookies; a page's assignment to
+/// a getter-only member does nothing (TypeError in strict code). Chrome for
+/// Testing 148.0.7778.216: 'W:a=1', 'loading' after the sloppy assignment,
+/// TypeError in strict code.
+#[test]
+fn a_wrapped_cookie_accessor_reaches_the_jar_and_readystate_ignores_assignment() {
+    let b = bound();
+    let jar = Rc::new(RefCell::new(String::new()));
+    let (r, w) = (jar.clone(), jar.clone());
+    b.set_cookie_access(Box::new(move || r.borrow().clone()), Box::new(move |v: &str| *w.borrow_mut() = v.to_string())).unwrap();
+    assert_eq!(
+        ev(&b, "var d = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie'); \
+                Object.defineProperty(document, 'cookie', { get: function () { return 'W:' + d.get.call(this); }, \
+                  set: function (v) { d.set.call(this, v); }, configurable: true }); \
+                document.cookie = 'a=1'; document.cookie"),
+        "W:a=1"
+    );
+    assert_eq!(&*jar.borrow(), "a=1");
+    let before = ev(&b, "document.readyState");
+    assert_eq!(ev(&b, "document.readyState = 'bogus'; document.readyState"), before);
+    assert_eq!(thrown(&b, "(function () { 'use strict'; document.readyState = 'x'; })();"), "TypeError");
+}
+
+/// document.domain (Chrome for Testing 148.0.7778.216 on a.b.test): the
+/// host; a parent domain may be set and then reads back, every document of
+/// the window reads it; a foreign domain or '' throws SecurityError.
+/// DOMParser's document reads complete and the creator's URL with no cookies;
+/// createHTMLDocument's reads loading and about:blank.
+#[test]
+fn domain_setter_and_other_documents_read_chromes_values() {
+    let b = DomBindings::new(JsRuntime::new().unwrap()).unwrap();
+    b.set_document(Rc::new(Document::parse_html(PAGE).unwrap())).unwrap();
+    b.set_location(&url::Url::parse("http://a.b.test:40413/dom.html").unwrap()).unwrap();
+    assert_eq!(ev(&b, "document.domain"), "a.b.test");
+    assert_eq!(thrown(&b, "document.domain = 'other.test';"), "SecurityError");
+    assert_eq!(thrown(&b, "document.domain = '';"), "SecurityError");
+    assert_eq!(ev(&b, "document.domain = document.domain; document.domain = 'b.test'; document.domain"), "b.test");
+    assert_eq!(
+        ev(&b, "var p = new DOMParser().parseFromString('<p>x', 'text/html'); \
+                [p.readyState, p.URL, p.domain, JSON.stringify(p.cookie)].join()"),
+        "complete,http://a.b.test:40413/dom.html,b.test,\"\""
+    );
+    assert_eq!(
+        ev(&b, "var h = document.implementation.createHTMLDocument('x'); [h.readyState, h.URL, h.domain].join()"),
+        "loading,about:blank,b.test"
+    );
+}
+
+/// #1679 R1 nits, Chrome for Testing 148.0.7778.216 on a.b.example.test:
+/// the getters refuse an object that only inherits from Document.prototype
+/// (TypeError, 'Illegal invocation'); a document with no browsing context
+/// (DOMParser, createHTMLDocument) refuses a `domain` write with
+/// SecurityError and leaves the page's alone; a public suffix ('test') is
+/// refused, a parent domain is taken. Run by `cargo test -p rustkit-bindings
+/// --lib` (CI and gate stage 1).
+#[test]
+fn document_accessors_check_the_receiver_and_domain_refuses_other_documents_and_suffixes() {
+    let b = DomBindings::new(JsRuntime::new().unwrap()).unwrap();
+    b.set_document(Rc::new(Document::parse_html(PAGE).unwrap())).unwrap();
+    b.set_location(&url::Url::parse("http://a.b.example.test:40413/").unwrap()).unwrap();
+    for name in ["cookie", "readyState", "URL"] {
+        assert_eq!(
+            thrown(&b, &format!("Object.getOwnPropertyDescriptor(Document.prototype, '{name}').get.call(Object.create(Document.prototype));")),
+            "TypeError",
+            "{name} on a fake document"
+        );
+    }
+    assert_eq!(thrown(&b, "new DOMParser().parseFromString('<p>x', 'text/html').domain = 'example.test';"), "SecurityError");
+    assert_eq!(thrown(&b, "document.implementation.createHTMLDocument('x').domain = 'example.test';"), "SecurityError");
+    assert_eq!(ev(&b, "document.domain"), "a.b.example.test", "the page's domain is unchanged");
+    assert_eq!(thrown(&b, "document.domain = 'test';"), "SecurityError");
+    assert_eq!(ev(&b, "document.domain = 'b.example.test'; document.domain"), "b.example.test");
+}

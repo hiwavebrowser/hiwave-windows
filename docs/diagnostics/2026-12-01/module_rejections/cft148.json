@@ -1,0 +1,22 @@
+{
+  "chrome": "148.0.7778.216",
+  "log": [
+    "error:top-level throw",
+    "error:top-level await",
+    "unhandledrejection:TypeError"
+  ],
+  "sortedLog": [
+    "error:top-level await",
+    "error:top-level throw",
+    "unhandledrejection:TypeError"
+  ],
+  "consoleErrors": [
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)"
+  ],
+  "pageErrors": [
+    "top-level throw",
+    "top-level await",
+    "Failed to fetch dynamically imported module: http://HOST/missing.js"
+  ]
+}

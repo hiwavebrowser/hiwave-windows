@@ -16,7 +16,7 @@
 //! are out of scope.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -151,7 +151,10 @@ impl std::fmt::Display for Denial {
     }
 }
 
-/// Per-page caps (Pete's signed values).
+/// Per-page caps (Pete's signed values). The request budget is a token bucket: 500 burst, 50/s
+/// refill, shield-blocked requests free (`max_request_burst`, `request_refill_per_sec`,
+/// `refund_request_token`); approved by Pete 2026-12-03, replacing the 500-per-page-lifetime cap,
+/// because pages live on after load (REQUEST-CAP).
 #[derive(Debug, Clone)]
 pub struct FetchLimits {
     pub max_redirects: usize,
@@ -162,7 +165,11 @@ pub struct FetchLimits {
     pub max_header_bytes: usize,
     pub max_in_flight_per_origin: usize,
     pub max_in_flight_per_page: usize,
-    pub max_total_requests: usize,
+    /// REQUEST-CAP: the script requests a page (its frames included) may start at once: a token
+    /// bucket this full at the start. Was `max_total_requests`, a cap for the page's whole life.
+    pub max_request_burst: usize,
+    /// The bucket's refill, in requests per second; 0 never refills (a whole-life cap).
+    pub request_refill_per_sec: u32,
 }
 
 impl Default for FetchLimits {
@@ -181,7 +188,8 @@ impl Default for FetchLimits {
             max_header_bytes: 16 * 1024,
             max_in_flight_per_origin: 6,
             max_in_flight_per_page: 24,
-            max_total_requests: 500,
+            max_request_burst: 500,
+            request_refill_per_sec: 50,
         }
     }
 }
@@ -295,13 +303,18 @@ pub struct FetchPolicy {
     page_origin: Origin,
     csp: Option<ContentSecurityPolicy>,
     limits: FetchLimits,
-    total: AtomicUsize,
+    /// REQUEST-CAP: the request budget, a token bucket (`max_request_burst`,
+    /// `request_refill_per_sec`): the tokens left, as of when.
+    budget: Mutex<(f64, Instant)>,
     cancel: tokio::sync::watch::Sender<bool>,
     page_slots: Arc<Semaphore>,
     origin_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
     preflight: Mutex<HashMap<String, PreflightEntry>>,
     #[cfg(test)]
     address_override: Option<AddressPolicy>,
+    /// Tests move the policy's clock on with [`FetchPolicy::advance_clock`].
+    #[cfg(test)]
+    skew: Mutex<Duration>,
 }
 
 struct PreflightEntry {
@@ -496,7 +509,7 @@ impl FetchPolicy {
         Self {
             page_origin: Origin::from_url(&page_url),
             csp,
-            total: AtomicUsize::new(0),
+            budget: Mutex::new((limits.max_request_burst as f64, Instant::now())),
             cancel: tokio::sync::watch::channel(false).0,
             page_slots: Arc::new(Semaphore::new(limits.max_in_flight_per_page)),
             origin_slots: Mutex::new(HashMap::new()),
@@ -505,7 +518,54 @@ impl FetchPolicy {
             page_url,
             #[cfg(test)]
             address_override: None,
+            #[cfg(test)]
+            skew: Mutex::new(Duration::ZERO),
         }
+    }
+
+    /// The policy's clock: the request bucket refills by it.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        return Instant::now() + *self.skew.lock().unwrap();
+        #[cfg(not(test))]
+        Instant::now()
+    }
+
+    /// One request's token from the page's budget, if it has one: the bucket refills at
+    /// `request_refill_per_sec` up to `max_request_burst`. A runaway loop gets the burst at once and
+    /// then the refill rate; a page that asks now and then is never refused, however long it lives.
+    fn take_request_token(&self) -> bool {
+        let mut budget = self.budget.lock().unwrap();
+        // Read under the lock, so two takers can't store their times out of order.
+        let now = self.now();
+        let (tokens, at) = &mut *budget;
+        let rate = f64::from(self.limits.request_refill_per_sec);
+        let refill = now.saturating_duration_since(*at).as_secs_f64() * rate;
+        *tokens = (*tokens + refill).min(self.limits.max_request_burst as f64);
+        *at = now;
+        if *tokens >= 1.0 {
+            *tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A token back for a request the shield blocked before any of it reached the network: blocked
+    /// ads never leave the machine, so they do not drain the page's budget. Called once per request,
+    /// for `Denial::Shield` on the first hop only (a redirect chain the shield stops partway has
+    /// already been on the network, so its token stays spent); never past the burst. A timeout, a
+    /// network error or a cancel keeps the token spent, so a runaway loop of failing requests is
+    /// paced like any other.
+    fn refund_request_token(&self) {
+        let mut budget = self.budget.lock().unwrap();
+        budget.0 = (budget.0 + 1.0).min(self.limits.max_request_burst as f64);
+    }
+
+    /// Moves this policy's clock `by` on (tests only).
+    #[cfg(test)]
+    fn advance_clock(&self, by: Duration) {
+        *self.skew.lock().unwrap() += by;
     }
 
     /// Cancel every request this policy has in flight or queued, and refuse
@@ -588,7 +648,7 @@ impl FetchPolicy {
     }
 
     /// The part of a request whose outcome depends on the order requests
-    /// start in, done now, synchronously: the total budget, the shape check,
+    /// start in, done now, synchronously: the request budget, the shape check,
     /// the `queued` stamp, and a place in the origin's slot queue (T8, the
     /// slot ticket). A caller that runs the request on another thread calls
     /// this where the request starts, so per-origin slots go in start order
@@ -605,11 +665,10 @@ impl FetchPolicy {
     /// queues waiters FIFO from their first poll, and the task's first poll
     /// of the same future installs its own waker (or finds the permit
     /// already assigned). Dropping the [`Reservation`] (abort, navigation,
-    /// view close) leaves the queue or returns the permit; the budget count
+    /// view close) leaves the queue or returns the permit; the budget token
     /// is not refunded, as when a running request is dropped.
     pub fn reserve(&self, req: &ScriptRequest, wait: Option<&SlotWait>) -> Result<Reservation, Denial> {
-        if self.total.fetch_add(1, Ordering::SeqCst) >= self.limits.max_total_requests {
-            self.total.fetch_sub(1, Ordering::SeqCst);
+        if !self.take_request_token() {
             return Err(Denial::BudgetExhausted);
         }
         self.validate_shape(req)?;
@@ -672,7 +731,14 @@ impl FetchPolicy {
             w.granted();
         }
 
-        match tokio::time::timeout(self.limits.timeout, self.run(loader, req)).await {
+        let reached_network = AtomicBool::new(false);
+        match tokio::time::timeout(self.limits.timeout, self.run(loader, req, &reached_network)).await {
+            Ok(Err(denial @ Denial::Shield(_))) => {
+                if !reached_network.load(std::sync::atomic::Ordering::Relaxed) {
+                    self.refund_request_token();
+                }
+                Err(denial)
+            }
             Ok(r) => r,
             Err(_) => Err(Denial::Timeout),
         }
@@ -796,7 +862,15 @@ impl FetchPolicy {
         page_address_policy(&self.page_url, url)
     }
 
-    async fn run(&self, loader: &ResourceLoader, req: ScriptRequest) -> Result<ScriptResponse, Denial> {
+    /// `reached_network` is set once any hop's response has come back, so the caller can tell a
+    /// request the shield stopped at its first hop (nothing went out) from one it stopped partway
+    /// through a redirect chain.
+    async fn run(
+        &self,
+        loader: &ResourceLoader,
+        req: ScriptRequest,
+        reached_network: &AtomicBool,
+    ) -> Result<ScriptResponse, Denial> {
         let with_credentials = req.credentials == CredentialsMode::Include;
         let mut headers = HeaderMap::new();
         for (n, v) in req.headers.iter() {
@@ -843,6 +917,7 @@ impl FetchPolicy {
             let resp = self
                 .send(loader, &req, &hop, origin_header.as_deref(), cross)
                 .await?;
+            reached_network.store(true, std::sync::atomic::Ordering::Relaxed);
             let status = resp.status.as_u16();
 
             if is_redirect_status(status) && resp.headers.contains_key("location") {
@@ -1131,7 +1206,7 @@ impl FetchPolicy {
 mod tests {
     use super::*;
     use crate::{InterceptAction, InterceptHandler, LoaderConfig, RequestInterceptor};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1652,7 +1727,8 @@ mod tests {
             max_response_bytes: 100,
             max_request_body_bytes: 10,
             timeout: Duration::from_millis(300),
-            max_total_requests: 4,
+            max_request_burst: 4,
+            request_refill_per_sec: 0,
             ..FetchLimits::default()
         };
         let p = allow_ports(
@@ -1843,7 +1919,7 @@ mod tests {
     /// with the denial the running request gave before.
     #[test]
     fn reserve_refuses_over_budget_and_bad_shape_at_once() {
-        let limits = FetchLimits { max_total_requests: 1, ..FetchLimits::default() };
+        let limits = FetchLimits { max_request_burst: 1, request_refill_per_sec: 0, ..FetchLimits::default() };
         let p = FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits.clone());
         let mut bad = ScriptRequest::get(Url::parse("http://page.test/x").unwrap());
         bad.method = Method::from_bytes(b"TRACE").unwrap();
@@ -1855,6 +1931,115 @@ mod tests {
         assert!(wait.waited().is_some(), "queued is stamped by reserve");
         assert!(matches!(p.reserve(&ok, None), Err(Denial::BudgetExhausted)));
         drop(first);
+    }
+
+    /// REQUEST-CAP: a page that lives long and asks now and then is never refused. The cap was
+    /// 500 requests for the page's whole life, shared with its frames: a long-lived app (polling,
+    /// infinite scroll, analytics) stopped networking for good. Chrome has no such cap.
+    #[test]
+    fn spaced_requests_over_a_long_life_are_not_refused() {
+        let p = FetchPolicy::for_page(Url::parse("http://page.test/").unwrap(), None);
+        let req = ScriptRequest::get(Url::parse("http://page.test/poll").unwrap());
+        for i in 0..600 {
+            let r = p.reserve(&req, None);
+            assert!(r.is_ok(), "request {i}, one a second, was refused: {:?}", r.err());
+            p.advance_clock(Duration::from_secs(1));
+        }
+    }
+
+    /// REQUEST-CAP: a tight runaway loop is still stopped: the burst (500) at once, then only the
+    /// refill (50 a second, Pete 2026-12-03: about twice the busiest real stretch on the 26 board
+    /// sites' Chrome recordings, weather.com's ad auction at ~26/s).
+    #[test]
+    fn a_tight_loop_is_stopped_at_the_burst_and_paced_after() {
+        let p = FetchPolicy::for_page(Url::parse("http://page.test/").unwrap(), None);
+        let req = ScriptRequest::get(Url::parse("http://page.test/spin").unwrap());
+        let granted = (0..10_000).filter(|_| p.reserve(&req, None).is_ok()).count();
+        assert_eq!(granted, 500, "a loop at one instant gets the burst");
+        assert!(matches!(p.reserve(&req, None), Err(Denial::BudgetExhausted)));
+        p.advance_clock(Duration::from_secs(1));
+        let paced = (0..10_000).filter(|_| p.reserve(&req, None).is_ok()).count();
+        assert_eq!(paced, 50, "a second later the loop gets the refill, no more");
+        p.advance_clock(Duration::from_secs(3600));
+        let full = (0..10_000).filter(|_| p.reserve(&req, None).is_ok()).count();
+        assert_eq!(full, 500, "an idle hour refills to the burst, not past it");
+    }
+
+    /// REQUEST-CAP: a request the shield blocks at its first hop never left the machine, so it gives
+    /// its token back, exactly once: blocked ads do not drain the page's budget. The bucket is
+    /// drained below its burst first, so a second refund (or a refund that skipped the take) would
+    /// show as a token too many; 1,000 blocked requests on the one token left are never refused.
+    #[tokio::test]
+    async fn a_shield_blocked_request_gives_its_token_back() {
+        let s = serve(|_| resp(200, &[("Access-Control-Allow-Origin", "*")], b"ok")).await;
+        let mut ic = RequestInterceptor::new();
+        ic.add_handler(Arc::new(BlockAds));
+        let l = ResourceLoader::with_interceptor(LoaderConfig::default(), Some(ic)).unwrap();
+        let limits = FetchLimits { max_request_burst: 3, request_refill_per_sec: 0, ..FetchLimits::default() };
+        let p = allow_ports(FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits), &[s.port]);
+        let req = ScriptRequest::get(s.url("/ok"));
+        let held = (p.reserve(&req, None).unwrap(), p.reserve(&req, None).unwrap());
+        // One token left of three.
+        for i in 0..1_000 {
+            let r = p.execute(&l, ScriptRequest::get(s.url("/ads/x.js"))).await;
+            assert_eq!(r.unwrap_err(), Denial::Shield(None), "blocked request {i}");
+        }
+        assert_eq!(s.hits(), 0);
+        let last = p.reserve(&req, None).expect("the one token left is still there");
+        assert!(
+            matches!(p.reserve(&req, None), Err(Denial::BudgetExhausted)),
+            "and exactly one: each blocked request gave back +1, no more"
+        );
+        drop((held, last));
+    }
+
+    /// REQUEST-CAP (#1641 R1): only a request that never reached the network is free. A redirect
+    /// chain the shield stops at a later hop has already been on the network (its first hop was
+    /// answered), so its token stays spent; the same blocked URL asked directly refunds.
+    #[tokio::test]
+    async fn a_redirect_into_a_blocked_url_spends_its_token_and_a_direct_one_does_not() {
+        let s = serve(|_| resp(200, &[("Access-Control-Allow-Origin", "*")], b"ad")).await;
+        let to = format!("http://127.0.0.1:{}/ads/y.js", s.port);
+        let r2 = serve(move |_| resp(302, &[("Location", &to), ("Access-Control-Allow-Origin", "*")], b"")).await;
+        let mut ic = RequestInterceptor::new();
+        ic.add_handler(Arc::new(BlockAds));
+        let l = ResourceLoader::with_interceptor(LoaderConfig::default(), Some(ic)).unwrap();
+        let limits = FetchLimits { max_request_burst: 2, request_refill_per_sec: 0, ..FetchLimits::default() };
+        let p = allow_ports(
+            FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits),
+            &[s.port, r2.port],
+        );
+        // Direct: blocked at the first hop, refunded; the bucket stays at 2.
+        assert_eq!(p.execute(&l, ScriptRequest::get(s.url("/ads/x.js"))).await.unwrap_err(), Denial::Shield(None));
+        // Through a redirect: the first hop went out (r2 answered 302), so this spends one.
+        assert_eq!(p.execute(&l, ScriptRequest::get(r2.url("/"))).await.unwrap_err(), Denial::Shield(None));
+        assert_eq!(r2.hits(), 1);
+        assert_eq!(s.hits(), 0);
+        let req = ScriptRequest::get(s.url("/ok"));
+        let one = p.reserve(&req, None).expect("one token left after the redirected request");
+        assert!(
+            matches!(p.reserve(&req, None), Err(Denial::BudgetExhausted)),
+            "the redirected request kept its token spent"
+        );
+        drop(one);
+    }
+
+    /// REQUEST-CAP: only a shield block gives the token back. A request that times out (or fails
+    /// on the network, or is cancelled) spent it: a runaway loop of failing requests is paced
+    /// like any other.
+    #[tokio::test]
+    async fn a_timed_out_request_still_spends_its_token() {
+        let slow = serve_with(Duration::from_secs(3), |_| resp(200, &[("Access-Control-Allow-Origin", "*")], b"late")).await;
+        let limits = FetchLimits {
+            max_request_burst: 1,
+            request_refill_per_sec: 0,
+            timeout: Duration::from_millis(200),
+            ..FetchLimits::default()
+        };
+        let p = allow_ports(FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits), &[slow.port]);
+        let l = loader();
+        assert_eq!(p.execute(&l, ScriptRequest::get(slow.url("/"))).await.unwrap_err(), Denial::Timeout);
+        assert!(matches!(p.reserve(&ScriptRequest::get(slow.url("/")), None), Err(Denial::BudgetExhausted)));
     }
 
     #[test]
@@ -1924,7 +2109,7 @@ mod tests {
     #[tokio::test]
     async fn after_cancel_every_call_is_refused_at_once_without_spending_the_budget() {
         let s = serve(|_| resp(200, &[("Access-Control-Allow-Origin", "*")], b"ok")).await;
-        let limits = FetchLimits { max_total_requests: 2, ..FetchLimits::default() };
+        let limits = FetchLimits { max_request_burst: 2, request_refill_per_sec: 0, ..FetchLimits::default() };
         let p = allow_ports(
             FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits),
             &[s.port],
@@ -2023,7 +2208,7 @@ mod tests {
     #[tokio::test]
     async fn an_already_aborted_token_is_refused_at_once_without_spending_the_budget() {
         let s = serve(|_| resp(200, &[("Access-Control-Allow-Origin", "*")], b"ok")).await;
-        let limits = FetchLimits { max_total_requests: 1, ..FetchLimits::default() };
+        let limits = FetchLimits { max_request_burst: 1, request_refill_per_sec: 0, ..FetchLimits::default() };
         let p = allow_ports(
             FetchPolicy::with_limits(Url::parse("http://page.test/").unwrap(), None, limits),
             &[s.port],
@@ -2443,7 +2628,7 @@ mod tests {
     #[tokio::test]
     async fn module_fetches_share_the_per_page_budgets() {
         let s = serve(|_| resp(200, &[("Content-Type", JS)], b"export {}")).await;
-        let limits = FetchLimits { max_total_requests: 2, ..FetchLimits::default() };
+        let limits = FetchLimits { max_request_burst: 2, request_refill_per_sec: 0, ..FetchLimits::default() };
         let p = FetchPolicy::with_limits(s.url("/"), None, limits);
         let l = loader();
         assert!(module(&p, &l, &s.url("/a.js")).await.is_ok());

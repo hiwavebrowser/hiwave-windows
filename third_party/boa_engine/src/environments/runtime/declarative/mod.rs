@@ -4,6 +4,7 @@ mod lexical;
 mod module;
 
 pub(crate) use function::{FunctionEnvironment, FunctionSlots, ThisBindingStatus};
+pub use function::eval_lists_made;
 pub(crate) use global::GlobalEnvironment;
 pub(crate) use lexical::LexicalEnvironment;
 pub(crate) use module::ModuleEnvironment;

@@ -39,10 +39,49 @@ fn observed(b: &DomBindings) -> serde_json::Value {
 #[test]
 fn the_frame_timestamp_and_event_time_stamps_share_performance_nows_clock_in_a_load() {
     let b = page();
+    // Real time is a value (`__rk.testRealMs`) that moves 0.1 ms per read (the page's busy loop on
+    // `performance.now()` ends), so a starved test thread cannot stretch the page's clock against
+    // the timeline (`timelineVsRaf`). `dateNowVsOrigin` is on the wall clock: the last test of this group.
+    b.runtime
+        .borrow_mut()
+        .evaluate_host_bookkeeping("var fake = 0; __rk.testRealMs = function () { fake += 0.1; return fake; }; return 0")
+        .unwrap();
     b.evaluate(&format!("(0, eval)({})", serde_json::to_string(PAGE_JS).unwrap())).unwrap();
     b.run_timers(5000, 1000).unwrap();
     let want: serde_json::Value = serde_json::from_str(CHROME).unwrap();
-    same(&observed(&b), &want);
+    let mut got = observed(&b);
+    got["dateNowVsOrigin"] = want["dateNowVsOrigin"].clone();
+    same(&got, &want);
+}
+
+/// The page clock and `Date.now()` run at one rate, also once timers have run: `performance.timeOrigin
+/// + performance.now()` is `Date.now()` plus one constant (the install's few ms between taking the
+/// origin and starting the clock). Each read of the page clock between two `Date.now()` reads bounds
+/// that constant to `[at - d1, at - d0]`; one constant fits all of them when the intervals share a
+/// point. Live turns run between the batches of reads, each a 16 ms step of the timers' clock with
+/// at least 20 ms of real time after it, so real time stays ahead of the timers' and the clock may
+/// not skew: a turn that moved the page clock off wall time (a skew, or a clock that ran fast or
+/// slow) leaves a batch whose interval misses the first one's. A starved thread only widens an
+/// interval, so this holds at any load (the page's own relation, a fixed 50 ms bound on the wall
+/// clock, does not).
+#[test]
+fn time_origin_plus_now_runs_at_the_wall_clock_rate_through_live_turns() {
+    let b = page();
+    b.evaluate("setInterval(function () {}, 7); requestAnimationFrame(function loop() { requestAnimationFrame(loop); });")
+        .unwrap();
+    let n = |v: &str| ev(&b, &format!("String({v})")).parse::<f64>().unwrap();
+    let (mut lo, mut hi) = (f64::MIN, f64::MAX);
+    for _ in 0..12 {
+        for _ in 0..10 {
+            let (d0, at, d1) = (n("Date.now()"), n("performance.timeOrigin + performance.now()"), n("Date.now()"));
+            // One ms of slack: Date.now() truncates to whole ms.
+            lo = lo.max(at - d1 - 1.0);
+            hi = hi.min(at - d0 + 1.0);
+        }
+        b.advance_timers(16, 100).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(lo <= hi, "no one offset fits every read: the page clock left wall time ({lo} > {hi})");
 }
 
 /// The live loop: real time advances in turns; the same relations hold.
@@ -87,6 +126,16 @@ const RECORD_FRAMES: &str = "window.__turn = -1; window.__frames = []; (function
 /// Every other relation is compared with Chrome as it stands.
 fn live(sleep_ms: u64) {
     let b = page();
+    // Real time is a value (`__rk.testRealMs`), not the wall clock: the sleep between turns moves it
+    // by `sleep_ms` exactly, so a starved test thread cannot stretch a turn. Each read also moves it
+    // 0.1 ms (the page's busy loop on `performance.now()` ends), a step that counts reads, not time.
+    b.runtime
+        .borrow_mut()
+        .evaluate_host_bookkeeping(
+            "var fake = 0; __rk.testRealMs = function () { fake += 0.1; return fake; }; \
+             window.__sleep = function (ms) { fake += ms; }; return 0",
+        )
+        .unwrap();
     b.evaluate(RECORD_FRAMES).unwrap();
     b.evaluate(&format!("(0, eval)({})", serde_json::to_string(PAGE_JS).unwrap())).unwrap();
     let now = |b: &DomBindings| ev(b, "String(performance.now())").parse::<f64>().unwrap();
@@ -97,7 +146,7 @@ fn live(sleep_ms: u64) {
         b.advance_timers(16, 100).unwrap();
         end.push(now(&b));
         at.push(b.clock_now_ms());
-        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        b.evaluate(&format!("__sleep({sleep_ms})")).unwrap();
     }
     let frames: Vec<(f64, i64)> = serde_json::from_str(&ev(&b, "JSON.stringify(window.__frames)")).unwrap();
     // One timestamp per turn, in turn order.
@@ -144,6 +193,9 @@ fn live(sleep_ms: u64) {
     let mut got = observed(&b);
     // Checked above, against the turns.
     got["rafLoop"]["medianNearAFrame"] = want["rafLoop"]["medianNearAFrame"].clone();
+    // Page clock against `Date.now()`: the page clock runs on the test's value of real time here
+    // and `Date.now()` on the wall clock, so that relation is `time_origin_plus_now_runs_at_the_wall_clock_rate_through_live_turns`'s.
+    got["dateNowVsOrigin"] = want["dateNowVsOrigin"].clone();
     same(&got, &want);
 }
 

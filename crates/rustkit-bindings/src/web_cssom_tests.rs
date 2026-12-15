@@ -299,3 +299,18 @@ fn rule_selector_text_discards_comments_without_rewriting_strings() {
     assert_eq!(ev(&b, "rule.selectorText = 'a/**/b'; rule.selectorText"),
                r#"[title="two  spaces /* literal */"] .child"#);
 }
+
+/// CSS.supports answers a boolean however deep its parentheses go: true for a supported
+/// declaration 10 levels deep (as Chrome for Testing 148, which answers true to 10000 levels;
+/// `docs/diagnostics/2026-12-02/css_nesting_depth/cft148_more.txt`), and never an exception.
+#[test]
+fn css_supports_answers_a_boolean_at_any_depth() {
+    let b = bound();
+    assert_eq!(ev(&b, "CSS.supports('((((((((((display: block))))))))))')"), "true");
+    let deep = ev(
+        &b,
+        "(function () { var s = '('.repeat(100000) + 'display: block' + ')'.repeat(100000); \
+         try { return typeof CSS.supports(s); } catch (e) { return 'throw:' + e.name; } })()",
+    );
+    assert_eq!(deep, "boolean");
+}

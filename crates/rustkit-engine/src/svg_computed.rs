@@ -355,7 +355,10 @@ fn resolve(
                 .then(|| inherited.clone())
         })
         .or_else(|| {
-            node.get_attribute(property)
+            // SVG-ATTR-VAR: the attribute after `var()` substitution.
+            style
+                .and_then(|s| s.attr(property))
+                .unwrap_or_else(|| node.get_attribute(property))
                 .and_then(|v| parse_paint(v, current))
         })
         .unwrap_or_else(|| inherited.clone())

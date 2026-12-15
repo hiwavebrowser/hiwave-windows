@@ -445,7 +445,7 @@ fn cap_url(mut brief: String) -> String {
 /// A script's place as a line shows it: an engine label (`inline#1`,
 /// `inserted#4`: a word, `#`, digits only) as it is, anything else (a URL,
 /// a relative specifier, `app#token`) through [`brief_url`].
-fn brief_place(place: &str) -> String {
+pub(crate) fn brief_place(place: &str) -> String {
     let label = place.split_once('#').is_some_and(|(kind, n)| {
         !kind.is_empty()
             && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -493,6 +493,9 @@ fn on_host_stack(depth: usize, histogram: &str, frames: &str) {
 }
 
 fn on_interrupt(site: &'static str, message: &'static str, limit: &'static str) {
+    // FLIGHT-RECORDER: a budget stopped a script (which limit, in `detail`, and the units of work
+    // this thread had run), whether or not this log is on.
+    rustkit_flight::fr_event!(BudgetStop, rustkit_js::work_units(), 0u64, limit);
     if !enabled() {
         return;
     }

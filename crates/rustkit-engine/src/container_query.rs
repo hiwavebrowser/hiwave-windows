@@ -52,7 +52,16 @@
 //! from the stored sizes, and the cap is counted
 //! (`ViewLayout::container_unsettled`).
 //!
-//! Not covered: container-relative units (`cq*`) and style queries.
+//! CQ-UNITS: container query length units (`cqw` .. `cqmax`, §8.1) are
+//! px at computed-value time, as in Chrome: while the walk runs, rustkit-css
+//! asks `cq_axis_size` for the element's query container on the unit's
+//! axis. That is the nearest size container (any, trusted or not: the
+//! units have no fail-safe answer to fall back on) with its size from the
+//! last layout, or the estimate before one has measured it, and the small
+//! viewport where there is no container. Every container asked is measured
+//! by the next layout and any move of it builds again (`fragile`).
+//!
+//! Not covered: style queries.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -103,6 +112,20 @@ struct Frame {
     em: f32,
     /// `container-type: size`.
     is_size: bool,
+    /// CQ-UNITS: the element is a size container a `cq*` unit below it
+    /// resolves against.
+    cq: Option<CqBox>,
+}
+
+/// CQ-UNITS: a size container as container query units see it.
+#[derive(Debug, Clone, Copy)]
+struct CqBox {
+    node: Option<usize>,
+    /// Content-box width: the last layout's, else the estimate.
+    inline: Option<f32>,
+    /// Content-box height of a `container-type: size` box (`None` for an
+    /// `inline-size` one, which a block-axis unit passes over).
+    block: Option<Option<f32>>,
 }
 
 /// The content-box size of each size container in a view's last layout,
@@ -124,6 +147,8 @@ struct State {
     /// measurable containers an estimated answer was derived under.
     asked: HashMap<usize, Vec<Asked>>,
     fragile: HashSet<usize>,
+    /// CQ-UNITS: the containers a `cq*` unit was resolved against.
+    cq_nodes: HashSet<usize>,
     /// This build replays memoized styles (`note_replaying`).
     replaying: bool,
     /// The root element's font size, CSS px (`rem`); set by the first
@@ -141,6 +166,7 @@ thread_local! {
 /// Active for one box-tree build; restores the previous state on drop.
 pub(crate) struct DocumentScope {
     previous: Option<State>,
+    previous_resolver: Option<rustkit_css::CqResolver>,
 }
 
 impl DocumentScope {
@@ -159,6 +185,7 @@ impl DocumentScope {
             trusted: HashSet::new(),
             asked: HashMap::new(),
             fragile: HashSet::new(),
+            cq_nodes: HashSet::new(),
             replaying: false,
             root_em: None,
             first_letter_floats,
@@ -172,16 +199,21 @@ impl DocumentScope {
                 measurable: None,
                 em: 16.0,
                 is_size: false,
+                cq: None,
             }],
         });
+        // CQ-UNITS: `cq*` lengths parsed while the walk runs ask it.
+        let resolver = state.is_some().then_some(cq_axis_size as rustkit_css::CqResolver);
         Self {
             previous: STATE.with(|s| std::mem::replace(&mut *s.borrow_mut(), state)),
+            previous_resolver: rustkit_css::set_cq_resolver(resolver),
         }
     }
 }
 
 impl Drop for DocumentScope {
     fn drop(&mut self) {
+        rustkit_css::set_cq_resolver(self.previous_resolver.take());
         let previous = self.previous.take();
         let finished = STATE.with(|s| std::mem::replace(&mut *s.borrow_mut(), previous));
         if let Some(state) = finished {
@@ -190,6 +222,7 @@ impl Drop for DocumentScope {
                     trusted: state.trusted,
                     asked: state.asked,
                     fragile: state.fragile,
+                    cq_nodes: state.cq_nodes,
                     rem: state.root_em.unwrap_or(16.0),
                     viewport: state.viewport,
                     replayed: state.replaying,
@@ -244,6 +277,9 @@ pub(crate) struct BuildFacts {
     /// them: the estimate starts from their size, so any move of theirs may
     /// change an answer this record cannot re-check.
     fragile: HashSet<usize>,
+    /// CQ-UNITS: containers a `cq*` unit was resolved against; measured by
+    /// the layout like the trusted ones (`measured_nodes`).
+    cq_nodes: HashSet<usize>,
     rem: f32,
     viewport: (f32, f32),
     /// The build replayed memoized styles: it asked only where the memo
@@ -270,6 +306,7 @@ impl BuildFacts {
         }
         self.trusted = later.trusted;
         self.fragile.extend(later.fragile);
+        self.cq_nodes.extend(later.cq_nodes);
         for (node, asked) in later.asked {
             let kept = self.asked.entry(node).or_default();
             for a in asked {
@@ -278,6 +315,12 @@ impl BuildFacts {
                 }
             }
         }
+    }
+
+    /// The containers the layout measures for the next build: the trusted
+    /// size containers and those a `cq*` unit was resolved against.
+    pub(crate) fn measured_nodes(&self) -> HashSet<usize> {
+        self.trusted.union(&self.cq_nodes).copied().collect()
     }
 
     /// Whether the build would answer some query differently with `sizes`
@@ -378,6 +421,21 @@ impl ElementScope {
             // inside a definite-height ancestor depends on where layout puts
             // it (text, padding, `::before`, `max-height`, negative margins
             // all move it), so there is no exception for that (#782 HOLD 4).
+            // CQ-UNITS: any size container, with its last laid-out size
+            // whatever the frame's trust, else the walk's estimate.
+            if style.has_inline_size_containment() {
+                let measured = node.and_then(|n| state.measured.get(&n).copied());
+                let estimate = frame.container.as_ref().and_then(|c| c.as_ref());
+                frame.cq = Some(CqBox {
+                    node,
+                    inline: measured.map(|m| m.0).or(estimate.map(|c| c.inline)),
+                    block: (style.container_type == ContainerType::Size).then(|| {
+                        measured
+                            .map(|m| m.1)
+                            .or_else(|| definite_height(style, state.viewport))
+                    }),
+                });
+            }
             if style.float != Float::None && style.display != Display::None {
                 mark_float(&mut state.frames);
             }
@@ -597,7 +655,42 @@ fn frame_for(
         measurable: None,
         em: font_px(style),
         is_size: style.container_type == ContainerType::Size,
+        cq: None,
     }
+}
+
+/// CQ-UNITS (`rustkit_css::CqResolver`): the content-box size on `axis` of
+/// the query container of the element being styled, the nearest size
+/// container above it with containment on that axis (an `inline-size` one
+/// has none on the block axis); the small viewport's when there is none.
+/// A container whose size neither the last layout nor the estimate knows
+/// answers with the viewport's for now: it is on record, so the layout
+/// measures it and the next build answers with that. `None` when the walk
+/// is not running.
+fn cq_axis_size(axis: rustkit_css::CqAxis) -> Option<f32> {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let state = s.as_mut()?;
+        let viewport = match axis {
+            rustkit_css::CqAxis::Width => state.viewport.0,
+            rustkit_css::CqAxis::Height => state.viewport.1,
+        };
+        let found = state.frames.iter().rev().find_map(|f| {
+            let cq = f.cq?;
+            match axis {
+                rustkit_css::CqAxis::Width => Some((cq.node, cq.inline)),
+                rustkit_css::CqAxis::Height => cq.block.map(|b| (cq.node, b)),
+            }
+        });
+        let Some((node, size)) = found else {
+            return Some(viewport);
+        };
+        if let Some(node) = node {
+            state.cq_nodes.insert(node);
+            state.fragile.insert(node);
+        }
+        Some(size.unwrap_or(viewport))
+    })
 }
 
 /// The box starts a block formatting context that floats do not leave (a
@@ -880,6 +973,7 @@ mod build_facts_tests {
                 }],
             )]),
             fragile: HashSet::new(),
+            cq_nodes: HashSet::new(),
             rem: 16.0,
             viewport: (800.0, 600.0),
             replayed,

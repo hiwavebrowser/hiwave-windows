@@ -18,6 +18,38 @@ pub enum ParseError {
     ParseError(String),
 }
 
+/// How deep blocks may nest in a stylesheet (`@media` in `@media`, a style rule in a style rule).
+/// The parser takes a block's body with a call of its own; a debug build's 2 MB test thread holds
+/// about 200 such levels, so this leaves it room.
+const BLOCK_MAX_NESTING: u32 = 100;
+
+thread_local! {
+    static BLOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of [`parse_stylesheet`]; `None` past [`BLOCK_MAX_NESTING`]. Dropping it leaves the
+/// level, on every return path.
+struct BlockDepth;
+
+impl BlockDepth {
+    fn enter() -> Option<Self> {
+        BLOCK_DEPTH.with(|d| {
+            if d.get() >= BLOCK_MAX_NESTING {
+                None
+            } else {
+                d.set(d.get() + 1);
+                Some(BlockDepth)
+            }
+        })
+    }
+}
+
+impl Drop for BlockDepth {
+    fn drop(&mut self) {
+        BLOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 /// A parsed stylesheet AST.
 #[derive(Debug, Default, Clone)]
 pub struct StylesheetAst {
@@ -204,33 +236,156 @@ fn keyframes_opacity(name: String, body: &str) -> Option<KeyframesAst> {
 /// outside the keywords. RustKit drops a property it lacks at apply time
 /// anyway, so a page's Chrome branch stays the one RustKit gets.
 fn supports_condition(s: &str) -> Option<bool> {
-    let s = s.trim();
-    if let Some(rest) = strip_keyword(s, "not") {
-        let (term, tail) = split_term(rest.trim_start())?;
-        if !tail.trim().is_empty() {
-            return None;
-        }
-        return supports_in_parens(term).map(|v| !v);
+    // Walked with a stack, not by recursion: a condition nests as deep as its author makes it
+    // (Chrome 148 decides `(((...)))` 10000 deep). Each term's closing parenthesis is found in a
+    // table made once for the whole condition, so the work is linear in its length.
+    let closes = Closes::new(s);
+    /// What a term's answer is waiting to finish.
+    enum Waiting<'a> {
+        /// `not <term>`: the condition is the term's negation.
+        Not,
+        /// `<term> [and|or <term>]*`: the answers so far and the text after this term.
+        List { all: bool, any: bool, op: Option<&'static str>, tail: &'a str },
+        /// `( <condition> )`: if the inside is no condition, it may be a declaration.
+        Parens { arg: &'a str },
     }
-    let (mut all, mut any, mut op, mut rest) = (true, false, None, s);
+    /// The next thing to do: decide a condition, decide one term, or hand an answer up.
+    enum Step<'a> {
+        Condition(&'a str),
+        Term(&'a str),
+        Answer(Option<bool>),
+    }
+    let mut waiting: Vec<Waiting<'_>> = Vec::new();
+    let mut step = Step::Condition(s);
     loop {
-        let (term, tail) = split_term(rest)?;
-        let v = supports_in_parens(term)?;
-        (all, any) = (all && v, any || v);
-        let tail = tail.trim_start();
-        if tail.is_empty() {
-            return Some(if op == Some("or") { any } else { all });
-        }
-        let (kw, after) = match (strip_keyword(tail, "and"), strip_keyword(tail, "or")) {
-            (Some(a), _) => ("and", a),
-            (_, Some(a)) => ("or", a),
-            _ => return None,
+        step = match step {
+            Step::Condition(s) => {
+                let s = s.trim();
+                if let Some(rest) = strip_keyword(s, "not") {
+                    match closes.split_term(rest.trim_start()) {
+                        Some((term, tail)) if tail.trim().is_empty() => {
+                            waiting.push(Waiting::Not);
+                            Step::Term(term)
+                        }
+                        _ => Step::Answer(None),
+                    }
+                } else {
+                    match closes.split_term(s) {
+                        Some((term, tail)) => {
+                            waiting.push(Waiting::List { all: true, any: false, op: None, tail });
+                            Step::Term(term)
+                        }
+                        None => Step::Answer(None),
+                    }
+                }
+            }
+            Step::Term(term) => match term.find('(') {
+                None => Step::Answer(None),
+                Some(open) => {
+                    let name = term[..open].to_ascii_lowercase();
+                    let arg = term[open + 1..term.len() - 1].trim();
+                    if name.is_empty() {
+                        waiting.push(Waiting::Parens { arg });
+                        Step::Condition(arg)
+                    } else {
+                        Step::Answer(Some(supports_function(&name, arg)))
+                    }
+                }
+            },
+            Step::Answer(answer) => match waiting.pop() {
+                None => return answer,
+                Some(Waiting::Not) => Step::Answer(answer.map(|v| !v)),
+                Some(Waiting::Parens { arg }) => Step::Answer(Some(match answer {
+                    Some(v) => v,
+                    None => match arg.split_once(':') {
+                        Some((prop, value)) => supports_declaration(prop.trim(), value.trim()),
+                        None => false, // <general-enclosed>: valid, but false
+                    },
+                })),
+                Some(Waiting::List { all, any, op, tail }) => {
+                    let Some(v) = answer else {
+                        step = Step::Answer(None);
+                        continue;
+                    };
+                    let (all, any) = (all && v, any || v);
+                    let tail = tail.trim_start();
+                    if tail.is_empty() {
+                        Step::Answer(Some(if op == Some("or") { any } else { all }))
+                    } else {
+                        let next = match (strip_keyword(tail, "and"), strip_keyword(tail, "or")) {
+                            (Some(a), _) => Some(("and", a)),
+                            (_, Some(a)) => Some(("or", a)),
+                            _ => None,
+                        };
+                        match next {
+                            // `and` and `or` never mix without parentheses.
+                            Some((kw, _)) if op.is_some_and(|o| o != kw) => Step::Answer(None),
+                            Some((kw, after)) => match closes.split_term(after.trim_start()) {
+                                Some((term, tail)) => {
+                                    waiting.push(Waiting::List { all, any, op: Some(kw), tail });
+                                    Step::Term(term)
+                                }
+                                None => Step::Answer(None),
+                            },
+                            None => Step::Answer(None),
+                        }
+                    }
+                }
+            },
         };
-        // `and` and `or` never mix without parentheses.
-        if op.is_some_and(|o| o != kw) {
+    }
+}
+
+/// The closing parenthesis of every `(` in a condition, found in one pass that reads quotes and
+/// escapes as [`split_term`] did: every text the condition walk reads starts at a term's edge,
+/// outside any quote, where this table and a fresh scan agree.
+struct Closes<'a> {
+    text: &'a str,
+    close: Vec<u32>,
+}
+
+impl<'a> Closes<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut close = vec![u32::MAX; text.len()];
+        let (mut open, mut quote, mut escaped) = (Vec::new(), None, false);
+        for (i, c) in text.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+            } else {
+                match c {
+                    '"' | '\'' => quote = Some(c),
+                    '(' => open.push(i),
+                    ')' => {
+                        if let Some(at) = open.pop() {
+                            close[at] = i as u32;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Closes { text, close }
+    }
+
+    /// Split one `( ... )` or `name( ... )` off the front of `s`, a part of this text.
+    fn split_term(&self, s: &'a str) -> Option<(&'a str, &'a str)> {
+        let open = s.find('(')?;
+        if !s[..open].chars().all(|c| c.is_alphanumeric() || c == '-') {
             return None;
         }
-        (op, rest) = (Some(kw), after.trim_start());
+        let base = s.as_ptr() as usize - self.text.as_ptr() as usize;
+        let close = *self.close.get(base + open)?;
+        if close == u32::MAX {
+            return None;
+        }
+        let end = close as usize - base;
+        Some((&s[..=end], &s[end + 1..]))
     }
 }
 
@@ -241,50 +396,10 @@ fn strip_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
     (head.eq_ignore_ascii_case(kw) && rest.starts_with(char::is_whitespace)).then_some(rest)
 }
 
-/// Split one `( ... )` or `name( ... )` off the front of `s`.
-fn split_term(s: &str) -> Option<(&str, &str)> {
-    let open = s.find('(')?;
-    if !s[..open].chars().all(|c| c.is_alphanumeric() || c == '-') {
-        return None;
-    }
-    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
-    for (i, c) in s.char_indices().skip_while(|&(i, _)| i < open) {
-        if escaped {
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-        } else {
-            match c {
-                '"' | '\'' => quote = Some(c),
-                '(' => depth += 1,
-                ')' if depth == 1 => return Some((&s[..=i], &s[i + 1..])),
-                ')' => depth -= 1,
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-/// One `<supports-in-parens>`, or a `selector()`/`font-*()` function.
-fn supports_in_parens(term: &str) -> Option<bool> {
-    let open = term.find('(')?;
-    let name = term[..open].to_ascii_lowercase();
-    let arg = term[open + 1..term.len() - 1].trim();
-    Some(match name.as_str() {
-        "" => {
-            if let Some(v) = supports_condition(arg) {
-                v
-            } else if let Some((prop, value)) = arg.split_once(':') {
-                supports_declaration(prop.trim(), value.trim())
-            } else {
-                false // <general-enclosed>: valid, but false
-            }
-        }
+/// A `selector()`/`font-*()` function in a condition (a parenthesised term is walked by
+/// [`supports_condition`]).
+fn supports_function(name: &str, arg: &str) -> bool {
+    match name {
         // Chrome knows every selector a page tests for except other
         // engines' prefixed pseudo-classes (`:-moz-focusring`).
         "selector" => {
@@ -300,7 +415,7 @@ fn supports_in_parens(term: &str) -> Option<bool> {
             "features-opentype" | "variations" | "palettes" | "color-colrv0" | "color-colrv1"
         ),
         _ => false,
-    })
+    }
 }
 
 fn supports_declaration(prop: &str, value: &str) -> bool {
@@ -487,6 +602,12 @@ pub struct DeclarationAst {
 /// - It does not do complex tokenization.
 /// - It attempts to be robust for common author CSS and RustKit test inputs.
 pub fn parse_stylesheet(css: &str) -> Result<StylesheetAst, ParseError> {
+    // A block inside a block is parsed by a call inside this one: at most BLOCK_MAX_NESTING deep.
+    // A block nested deeper contributes no rules (Chrome 148 applies blocks nested far deeper:
+    // 5000 @media, 1000 style rules; no stylesheet nests anywhere near this bound).
+    let Some(_level) = BlockDepth::enter() else {
+        return Ok(StylesheetAst::default());
+    };
     // CSS Syntax 3 §3.3 preprocessing: CRLF, CR and FF are each one LF
     // before anything is scanned. Both scanners here (`take_block` reads
     // the same iterator) end an unclosed string at LF and take `\` plus

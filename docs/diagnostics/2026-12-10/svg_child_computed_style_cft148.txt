@@ -1,0 +1,11 @@
+# Chrome for Testing 148.0.7778.216: window.report() of svg_child_computed_style.html (tools/parity_oracle/svg_child_computed_style_log.mjs)
+g 20px inline
+u 20px inline
+u2 20px none
+g2 10px none
+p 10px inline
+g3 10px block
+x 16px inline
+xp 16px inline
+s 10px inline
+s2 16px inline-block

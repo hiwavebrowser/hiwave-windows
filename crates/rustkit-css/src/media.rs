@@ -15,7 +15,16 @@ pub fn media_query_list_matches(list: &str, width: f32, height: f32) -> bool {
     }
     split_top_level(list, ',')
         .iter()
-        .any(|q| query_matches(q.trim(), width, height))
+        .any(|q| within_nesting(q) && query_matches(q.trim(), width, height))
+}
+
+/// How deep a query's conditions may nest (`not (...)`, `((...))`): a query nested deeper is
+/// treated as one that does not parse (`not all`). Chrome 148 evaluates deeper (10000 levels);
+/// no stylesheet nests a condition that far.
+const QUERY_MAX_NESTING: usize = 100;
+
+fn within_nesting(query: &str) -> bool {
+    crate::nesting_depth(query) <= QUERY_MAX_NESTING
 }
 
 /// Serialize a media query list the way `MediaQueryList.media` reports it
@@ -36,6 +45,9 @@ pub fn media_query_list_serialize(list: &str) -> String {
     split_top_level(list, ',')
         .iter()
         .map(|q| {
+            if !within_nesting(q) {
+                return "not all".to_string();
+            }
             let lower = collapse_whitespace(&q.to_ascii_lowercase());
             serialize_query(&lower).unwrap_or_else(|| "not all".to_string())
         })
@@ -280,6 +292,9 @@ pub fn container_condition_matches(
     height: Option<f32>,
     units: ContainerUnits,
 ) -> bool {
+    if !within_nesting(condition) {
+        return false;
+    }
     let cond = condition.to_ascii_lowercase();
     container_condition(cond.trim(), width, height, &units) == Some(true)
 }
@@ -726,8 +741,15 @@ fn query_matches(query: &str, width: f32, height: f32) -> bool {
             q = rest;
         }
     }
+    let mut typed = negate;
     if let Some(rest) = strip_word(q, "only") {
         q = rest;
+        typed = true;
+    }
+    // A query-level `not` or `only` takes a media type: `not not (...)` and `only (...)` do not
+    // parse (`not all`, false in Chrome 148).
+    if typed && (q.starts_with('(') || strip_word(q, "not").is_some()) {
+        return false;
     }
     let matched = if q.starts_with('(') || q.starts_with("not") {
         condition_matches(q, width, height)
@@ -750,6 +772,10 @@ fn query_matches(query: &str, width: f32, height: f32) -> bool {
 fn condition_matches(cond: &str, width: f32, height: f32) -> bool {
     let cond = cond.trim();
     if let Some(rest) = strip_word(cond, "not") {
+        // `<media-not> = not <media-in-parens>`: anything else after `not` does not parse.
+        if !rest.starts_with('(') {
+            return false;
+        }
         return !condition_matches(rest, width, height);
     }
     let ands = split_top_level_word(cond, "and");

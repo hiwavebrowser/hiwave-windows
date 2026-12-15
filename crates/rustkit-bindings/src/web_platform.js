@@ -103,6 +103,9 @@
     def(g, 'parent', g);
     def(g, 'frames', g);
     def(g, 'opener', null);
+    // A top-level window's container (HTML §7.2.3): none. A frame's window
+    // gets its iframe from `__rk.becomeFrame` (WINDOW-FRAME-ELEMENT).
+    def(g, 'frameElement', null);
     def(g, 'closed', false);
     def(g, 'length', 0);
     def(g, 'status', '');
@@ -110,7 +113,10 @@
     getter(g, 'origin', function () { return g.location && g.location.origin; });
     getter(g, 'isSecureContext', function () {
         var p = g.location && g.location.protocol;
-        return p === 'https:' || p === 'file:' || (g.location && g.location.hostname === 'localhost');
+        // Potentially trustworthy origins (Secure Contexts §3.1): loopback by
+        // address too, as Chromium counts it (and sends client hints there).
+        var h = g.location && g.location.hostname;
+        return p === 'https:' || p === 'file:' || h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
     });
     ['scroll', 'scrollTo', 'scrollBy', 'focus', 'blur', 'print', 'stop', 'close', 'moveTo', 'moveBy',
      'resizeTo', 'resizeBy'].forEach(function (k) { def(g, k, noop); });
@@ -122,7 +128,9 @@
                  getRangeAt: function () { return null; }, collapse: noop, empty: noop };
     });
 
-    // ---- navigator: the read-only facts pages branch on.
+    // ---- navigator: the read-only facts pages branch on. Its identity
+    // (userAgent, appVersion, vendor, product, productSub, userAgentData) is
+    // navigator_identity.js's, from the network identity profile.
     var nav = g.navigator;
     if (nav) {
         def(nav, 'hardwareConcurrency', 4);
@@ -130,18 +138,13 @@
         def(nav, 'cookieEnabled', true);
         def(nav, 'doNotTrack', null);
         def(nav, 'webdriver', false);
-        def(nav, 'vendor', '');
         def(nav, 'vendorSub', '');
-        def(nav, 'product', 'Gecko');
-        def(nav, 'productSub', '20030107');
         def(nav, 'appName', 'Netscape');
         def(nav, 'appCodeName', 'Mozilla');
-        def(nav, 'appVersion', '5.0 (RustKit)');
         def(nav, 'plugins', []);
         def(nav, 'mimeTypes', []);
         def(nav, 'pdfViewerEnabled', false);
         def(nav, 'sendBeacon', function () { return false; });
         def(nav, 'javaEnabled', function () { return false; });
-        if (nav.userAgent === undefined) def(nav, 'userAgent', 'RustKit/1.0');
     }
 })(globalThis);

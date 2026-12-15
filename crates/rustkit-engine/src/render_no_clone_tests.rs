@@ -215,8 +215,12 @@ fn timing_of_render_and_scroll_on_a_large_page() {
         engine.presenter.as_mut().expect("window presenter").draw_scrolled(viewhost_id, display_list, offset, None).expect("draw");
         scroll.push(t.elapsed());
     }
+    // The first draw builds the scroll index. Report its cost separately
+    // so the median of repeated draws cannot hide a first-scroll stall.
+    let first = scroll[0].as_secs_f64() * 1000.0;
+    let worst = scroll.iter().max().unwrap().as_secs_f64() * 1000.0;
     println!(
-        "P3 rows={rows} commands={commands} render_ms={:.2} scroll_frame_ms={:.2} copy_ms={:.2}",
+        "P3 rows={rows} commands={commands} render_ms={:.2} scroll_frame_ms={:.2} copy_ms={:.2} first_scroll_ms={first:.2} worst_scroll_ms={worst:.2}",
         median_ms(render),
         median_ms(scroll),
         median_ms(copy)

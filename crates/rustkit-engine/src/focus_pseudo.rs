@@ -130,7 +130,8 @@ impl Engine {
 
     /// The element's tab index when it is focusable (HTML §6.6.2, the
     /// cases the bindings' `isFocusable` takes): its `tabindex`, else 0
-    /// for a control that is not disabled, a link, an editing host.
+    /// for a control that is not disabled, a link, an editing host, a
+    /// media element with controls.
     pub(crate) fn focus_tab_index(node: &Rc<Node>) -> Option<i32> {
         let NodeType::Element { tag_name, attributes, .. } = &node.node_type else {
             return None;
@@ -147,6 +148,8 @@ impl Engine {
             "input" => !attributes.get("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
             "select" | "textarea" | "button" => true,
             "a" | "area" => attributes.contains_key("href"),
+            // A media element showing its controls (Chrome 148: tabIndex 0).
+            "video" | "audio" => attributes.contains_key("controls"),
             _ => Self::editing_host_of(node).is_some_and(|(host, _)| host == node.id.raw()),
         };
         focusable.then_some(0)
@@ -170,7 +173,7 @@ impl Engine {
     /// `inert` ancestor (or itself), or, for a form control, a disabled
     /// `<fieldset>` it is in outside that fieldset's first `<legend>`
     /// (HTML §4.10.18.2; Chromium 143 skips both in the Tab order).
-    fn focus_blocked(node: &Rc<Node>) -> bool {
+    pub(crate) fn focus_blocked(node: &Rc<Node>) -> bool {
         let control = matches!(
             &node.node_type,
             NodeType::Element { tag_name, .. }
@@ -257,39 +260,101 @@ impl Engine {
         // A focusable element that is rendered (it has a box: not
         // `display: none`, which a `[hidden]` element is unless the author
         // shows it) and visible, not inert or in a disabled fieldset, with
-        // tabindex >= 0, in tree order. Shadow trees are not walked: the
-        // page's focus (the bindings) cannot hold an element in one yet
-        // (no retargeting, `ShadowRoot.activeElement` is null), so Tab
-        // skips them.
-        let mut order: Vec<(usize, i32)> = Vec::new();
-        fn walk(node: &Rc<Node>, layout: Option<&LayoutBox>, order: &mut Vec<(usize, i32)>) {
-            if let Some(index) = Engine::focus_tab_index(node).filter(|i| *i >= 0) {
-                let raw = node.id.raw();
-                let shown = match layout {
-                    None => true,
-                    Some(layout) => box_of_node(layout, raw)
-                        .is_some_and(|b| b.style.visibility == rustkit_css::Visibility::Visible),
-                };
-                if shown && !Engine::focus_blocked(node) {
-                    order.push((raw, index));
+        // tabindex >= 0: the flattened tabindex-ordered focus navigation
+        // scope (HTML §6.6.3). A shadow host and a slot in a shadow tree own
+        // a scope of their own (the host's shadow tree; the slot's assigned
+        // nodes, or its fallback content), ordered by itself and walked in
+        // the owner's place, after the owner when that is a stop. A host
+        // with a negative tabindex keeps its tree out; one that delegates
+        // its focus is no stop. Open, closed and user-agent roots alike.
+        struct Entry {
+            raw: Option<usize>,
+            index: i32,
+            scope: Vec<Entry>,
+        }
+        fn stop(node: &Rc<Node>, layout: Option<&LayoutBox>) -> Option<i32> {
+            let index = Engine::focus_tab_index(node).filter(|i| *i >= 0)?;
+            let shown = match layout {
+                None => true,
+                Some(layout) => box_of_node(layout, node.id.raw())
+                    .is_some_and(|b| b.style.visibility == rustkit_css::Visibility::Visible),
+            };
+            (shown && !Engine::focus_blocked(node)).then_some(index)
+        }
+        fn collect(nodes: Vec<Rc<Node>>, layout: Option<&LayoutBox>, out: &mut Vec<Entry>) {
+            for node in nodes {
+                if !matches!(node.node_type, NodeType::Element { .. }) {
+                    continue;
                 }
-            }
-            for child in node.children() {
-                walk(&child, layout, order);
+                let root = node.shadow_root();
+                if root.is_some() || node.is_shadow_slot() {
+                    let tab_index = Engine::focus_tab_index(&node);
+                    if root.is_some() && tab_index.is_some_and(|i| i < 0) {
+                        continue;
+                    }
+                    let delegates = root
+                        .as_ref()
+                        .and_then(|r| r.shadow_root_init())
+                        .is_some_and(|init| init.delegates_focus);
+                    let raw = stop(&node, layout)
+                        .filter(|_| !delegates)
+                        .map(|_| node.id.raw());
+                    let members = match &root {
+                        Some(root) => root.children(),
+                        None => {
+                            let assigned = node.assigned_nodes();
+                            if assigned.is_empty() {
+                                node.children()
+                            } else {
+                                assigned
+                            }
+                        }
+                    };
+                    let mut scope = Vec::new();
+                    collect(members, layout, &mut scope);
+                    order_scope(&mut scope);
+                    out.push(Entry {
+                        raw,
+                        index: tab_index.unwrap_or(0),
+                        scope,
+                    });
+                    continue;
+                }
+                if let Some(index) = stop(&node, layout) {
+                    out.push(Entry {
+                        raw: Some(node.id.raw()),
+                        index,
+                        scope: Vec::new(),
+                    });
+                }
+                collect(node.children(), layout, out);
             }
         }
-        walk(&document.root(), layout.as_deref(), &mut order);
-        // A positive tabindex comes first, in its order; then the rest.
-        order.sort_by_key(|(_, index)| if *index > 0 { (0, *index) } else { (1, 0) });
+        // A positive tabindex comes first, in its order; then the rest, in
+        // tree order.
+        fn order_scope(scope: &mut [Entry]) {
+            scope.sort_by_key(|e| if e.index > 0 { (0, e.index) } else { (1, 0) });
+        }
+        fn flatten(scope: Vec<Entry>, order: &mut Vec<usize>) {
+            for entry in scope {
+                order.extend(entry.raw);
+                flatten(entry.scope, order);
+            }
+        }
+        let mut scope = Vec::new();
+        collect(document.root().children(), layout.as_deref(), &mut scope);
+        order_scope(&mut scope);
+        let mut order: Vec<usize> = Vec::new();
+        flatten(scope, &mut order);
         let current = view.lay.focus_chain.borrow().first().copied();
-        let at = current.and_then(|raw| order.iter().position(|(r, _)| *r == raw));
+        let at = current.and_then(|raw| order.iter().position(|r| *r == raw));
         let next = match (at, backward) {
             (Some(at), false) => order.get(at + 1),
             (Some(at), true) => at.checked_sub(1).and_then(|at| order.get(at)),
             (None, false) => order.first(),
             (None, true) => order.last(),
         }
-        .map(|(raw, _)| *raw);
+        .copied();
         if let Some(view) = self.views.get_mut(&id) {
             view.focus_by_pointer = false;
         }
@@ -299,7 +364,7 @@ impl Engine {
     /// Focus `target` (raw NodeId) as the user does: a control or an
     /// editing host takes the keys, the page's focus follows (its
     /// listeners run), and the view is restyled when a rule reads it.
-    fn move_focus(&mut self, id: EngineViewId, target: Option<usize>) {
+    pub(crate) fn move_focus(&mut self, id: EngineViewId, target: Option<usize>) {
         let control = target.and_then(|raw| {
             let node = self.node(id, raw)?;
             Self::form_control(&node).or_else(|| Self::editing_host_of(&node).filter(|(host, _)| *host == raw))

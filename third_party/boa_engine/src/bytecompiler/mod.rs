@@ -533,6 +533,8 @@ pub struct ByteCompiler<'ctx> {
     code_block_flags: CodeBlockFlags,
     handlers: ThinVec<Handler>,
     pub(crate) ic: Vec<InlineCache>,
+    /// HIWAVE PATCH (obj-literal)
+    pub(crate) literal_sites: Vec<crate::vm::LiteralSite>,
     literals_map: FxHashMap<Literal, u32>,
     names_map: FxHashMap<Sym, u32>,
     bindings_map: FxHashMap<BindingLocator, u32>,
@@ -669,6 +671,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             code_block_flags,
             handlers: ThinVec::default(),
             ic: Vec::default(),
+            literal_sites: Vec::default(),
 
             literals_map: FxHashMap::default(),
             names_map: FxHashMap::default(),
@@ -1071,12 +1074,14 @@ impl<'ctx> ByteCompiler<'ctx> {
     /// throws the variable keeps it. Only the top-level kind matters, since every sub-expression is
     /// compiled into a temporary of its own. Logical operators, conditionals, sequences, literals of
     /// arrays and objects, templates and unary operators write the destination early and are left
-    /// out.
-    fn writes_dst_last(expr: &Expression) -> bool {
+    /// out; an object literal made from a template (`obj-literal`) is one instruction after its
+    /// values and is in (OBJ-LITERAL-CREATE).
+    fn writes_dst_last(&self, expr: &Expression) -> bool {
         use boa_ast::expression::operator::binary::BinaryOp;
         match expr {
             Expression::Literal(_) | Expression::Identifier(_) => true,
-            Expression::Parenthesized(p) => Self::writes_dst_last(p.expression()),
+            Expression::ObjectLiteral(literal) => self.object_literal_template_keys(literal).is_some(),
+            Expression::Parenthesized(p) => self.writes_dst_last(p.expression()),
             Expression::Binary(b) => matches!(
                 b.op(),
                 BinaryOp::Arithmetic(_) | BinaryOp::Bitwise(_) | BinaryOp::Relational(_)
@@ -1109,7 +1114,7 @@ impl<'ctx> ByteCompiler<'ctx> {
     /// emitted) for any other shape.
     fn compile_local_simple_assign(&mut self, assign: &boa_ast::expression::operator::Assign) -> bool {
         use boa_ast::expression::operator::assign::{AssignOp, AssignTarget};
-        if assign.op() != AssignOp::Assign || !Self::writes_dst_last(assign.rhs()) {
+        if assign.op() != AssignOp::Assign || !self.writes_dst_last(assign.rhs()) {
             return false;
         }
         let AssignTarget::Identifier(ident) = assign.lhs() else {
@@ -1128,18 +1133,24 @@ impl<'ctx> ByteCompiler<'ctx> {
     /// own register when they are one (no copies). Returns false (nothing emitted) otherwise.
     fn compile_member_assign_direct(&mut self, assign: &boa_ast::expression::operator::Assign) -> bool {
         use boa_ast::expression::operator::assign::{AssignOp, AssignTarget};
-        if assign.op() != AssignOp::Assign || Self::may_assign(assign.rhs()) {
+        if assign.op() != AssignOp::Assign {
             return false;
         }
         let AssignTarget::Access(PropertyAccess::Simple(access)) = assign.lhs() else {
             return false;
         };
+        // HIWAVE PATCH (S0 item 4): the object is read before the key and the value, the key before
+        // the value; each read in place only matters if a later part can assign its variable (was:
+        // any assignment in the key or the value).
+        let rhs = assign.rhs();
+        if Self::may_change_operand(access.target(), rhs) {
+            return false;
+        }
         if let PropertyAccessField::Expr(key) = access.field()
-            && Self::may_assign(key)
+            && (Self::may_change_operand(access.target(), key) || Self::may_change_operand(key, rhs))
         {
             return false;
         }
-        let rhs = assign.rhs();
         self.compile_expr_operand(access.target(), |this, object| match access.field() {
             PropertyAccessField::Const(ident) => {
                 this.compile_expr_operand(rhs, |this, value| {
@@ -1563,6 +1574,17 @@ impl<'ctx> ByteCompiler<'ctx> {
         identifier.to_js_string(self.interner())
     }
 
+    /// HIWAVE PATCH (OBJ-LITERAL-CREATE): the register of `identifier` when it names a local
+    /// variable held in a register (what `compile_expr_operand` reads in place), else `None`.
+    pub(crate) fn local_register_of(&self, identifier: Identifier) -> Option<u32> {
+        let name = self.resolve_identifier_expect(identifier);
+        let binding = self.lexical_scope.get_identifier_reference(name);
+        if binding.is_global_object() || !binding.local() {
+            return None;
+        }
+        self.local_binding_registers.get(&binding).copied()
+    }
+
     fn super_(&mut self, this: &Register, super_: &Register) {
         // Reuse super to avoid allocating a register just to get the function object.
         self.bytecode.emit_this(this.variable());
@@ -1614,7 +1636,8 @@ impl<'ctx> ByteCompiler<'ctx> {
                     // itself (no `Move` into a temporary), and likewise a local key.
                     let direct = match access.field() {
                         PropertyAccessField::Const(_) => true,
-                        PropertyAccessField::Expr(expr) => !Self::may_assign(expr),
+                        // HIWAVE PATCH (S0 item 4): only if the key can assign the object's variable.
+                        PropertyAccessField::Expr(expr) => !Self::may_change_operand(access.target(), expr),
                     };
                     if direct {
                         compiler.compile_expr_operand(access.target(), |compiler, object| {
@@ -1970,14 +1993,17 @@ impl<'ctx> ByteCompiler<'ctx> {
                 | AssignOp::Shl
                 | AssignOp::Shr
                 | AssignOp::Ushr
-        ) || Self::may_assign(assign.rhs())
-        {
+        ) {
             return false;
         }
         let AssignTarget::Identifier(ident) = assign.lhs() else {
             return false;
         };
         let ident: &Identifier = ident;
+        // HIWAVE PATCH (S0 item 4): only an assignment to this variable in `rhs` matters (was: any).
+        if Self::may_assign_name(assign.rhs(), ident.sym()) {
+            return false;
+        }
         let name = ident.to_js_string(self.interner());
         let binding = self.lexical_scope.get_identifier_reference(name.clone());
         let is_lexical = binding.is_lexical();
@@ -2047,26 +2073,61 @@ impl<'ctx> ByteCompiler<'ctx> {
     /// it allocates a temporary register and compiles into it.
     ///
     /// The `inner_fn` passed in will be called before the register get deallocated.
-    /// HIWAVE PATCH (eval-order): whether evaluating `expr` could assign to or update a variable
-    /// of this function. Conservative: any assignment or update expression anywhere in it
-    /// (function bodies inside it included) answers true. A local variable held in a register can
-    /// only change through such an expression in the function's own code.
-    pub(crate) fn may_assign(expr: &Expression) -> bool {
+    /// HIWAVE PATCH (eval-order; S0 item 4, fewer operand copies): whether evaluating `expr`
+    /// could assign the variable named `name`: an assignment or update whose target is that name, or any
+    /// destructuring assignment (its targets are not looked at). A local variable held in a
+    /// register can only change through such an expression in the function's own code (bindings
+    /// a closure, `eval`, `with` or a mapped `arguments` object can reach are not in registers), and
+    /// a different name is a different binding, so this is `may_assign` narrowed to one variable.
+    pub(crate) fn may_assign_name(expr: &Expression, name: Sym) -> bool {
+        use boa_ast::expression::operator::assign::AssignTarget;
+        use boa_ast::expression::operator::update::UpdateTarget;
         use boa_ast::expression::operator::{Assign, Update};
         use boa_ast::visitor::{VisitWith, Visitor};
         use std::ops::ControlFlow;
 
-        struct Finder;
+        struct Finder(Sym);
         impl<'ast> Visitor<'ast> for Finder {
             type BreakTy = ();
-            fn visit_assign(&mut self, _: &'ast Assign) -> ControlFlow<()> {
-                ControlFlow::Break(())
+            fn visit_assign(&mut self, node: &'ast Assign) -> ControlFlow<()> {
+                match node.lhs() {
+                    AssignTarget::Identifier(id) if id.sym() == self.0 => return ControlFlow::Break(()),
+                    AssignTarget::Pattern(_) => return ControlFlow::Break(()),
+                    _ => {}
+                }
+                node.visit_with(self)
             }
-            fn visit_update(&mut self, _: &'ast Update) -> ControlFlow<()> {
-                ControlFlow::Break(())
+            fn visit_update(&mut self, node: &'ast Update) -> ControlFlow<()> {
+                if let UpdateTarget::Identifier(id) = node.target()
+                    && id.sym() == self.0
+                {
+                    return ControlFlow::Break(());
+                }
+                node.visit_with(self)
             }
         }
-        expr.visit_with(&mut Finder).is_break()
+        expr.visit_with(&mut Finder(name)).is_break()
+    }
+
+    /// HIWAVE PATCH (S0 item 4): the variable whose register `compile_expr_operand` may hand out
+    /// in place for `expr` (an identifier, or the target of a prefix `++`/`--`), if any. Any other
+    /// expression is compiled into a fresh temporary, which nothing later can assign.
+    fn operand_variable(expr: &Expression) -> Option<Sym> {
+        use boa_ast::expression::operator::update::{UpdateOp, UpdateTarget};
+        match expr {
+            Expression::Identifier(id) => Some(id.sym()),
+            Expression::Update(u) if matches!(u.op(), UpdateOp::IncrementPre | UpdateOp::DecrementPre) => match u.target() {
+                UpdateTarget::Identifier(id) => Some(id.sym()),
+                UpdateTarget::PropertyAccess(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// HIWAVE PATCH (S0 item 4): whether `later` could change the value `compile_expr_operand`
+    /// gives for `expr` between the read and its use.
+    pub(crate) fn may_change_operand(expr: &Expression, later: &Expression) -> bool {
+        Self::operand_variable(expr).is_some_and(|name| Self::may_assign_name(later, name))
     }
 
     /// HIWAVE PATCH (eval-order): `compile_expr_operand` for an operand that is read BEFORE
@@ -2079,7 +2140,9 @@ impl<'ctx> ByteCompiler<'ctx> {
         later: &Expression,
         inner_fn: impl FnOnce(&mut Self, RegisterOperand),
     ) {
-        if Self::may_assign(later) {
+        // HIWAVE PATCH (S0 item 4): only when `later` can assign the variable read in place (was:
+        // any assignment or update in `later`).
+        if Self::may_change_operand(expr, later) {
             let reg = self.register_allocator.alloc();
             self.compile_expr(expr, &reg);
             inner_fn(self, reg.variable());
@@ -2106,6 +2169,28 @@ impl<'ctx> ByteCompiler<'ctx> {
                 && let Some(&cached_reg) = self.const_binding_cache.get(&binding.locator())
             {
                 inner_fn(self, cached_reg.into());
+                return;
+            }
+        }
+        // HIWAVE PATCH (S0 item 4): `++x` / `--x` on a writable local is updated in place and its
+        // register is the operand (its value is the new value), with no `Inc` into a temporary
+        // and `Move` back. `Inc(x, x)` leaves `x` untouched if the conversion throws.
+        if let Expression::Update(update) = expr
+            && Self::operand_variable(expr).is_some()
+            && let UpdateTarget::Identifier(ident) = update.target()
+        {
+            use boa_ast::expression::operator::update::UpdateOp;
+            let name = ident.to_js_string(self.interner());
+            if let Some(local_reg) = self.writable_local_register(&name) {
+                let local: RegisterOperand = local_reg.into();
+                let mut compiler = self.position_guard(update);
+                if update.op() == UpdateOp::IncrementPre {
+                    compiler.bytecode.emit_inc(local, local);
+                } else {
+                    compiler.bytecode.emit_dec(local, local);
+                }
+                drop(compiler);
+                inner_fn(self, local);
                 return;
             }
         }
@@ -2457,7 +2542,7 @@ impl<'ctx> ByteCompiler<'ctx> {
                         // HIWAVE PATCH (js-perf2 item 6): a local `var` whose initializer writes its
                         // destination last is initialised in its own register, with no copy.
                         if let BindingKind::Local(Some(local_reg)) = index
-                            && Self::writes_dst_last(expr)
+                            && self.writes_dst_last(expr)
                         {
                             self.compile_expr(expr, &Register::persistent(local_reg));
                             continue;
@@ -3093,6 +3178,7 @@ impl<'ctx> ByteCompiler<'ctx> {
             }),
             // END HIWAVE PATCH
             ic: self.ic.into_boxed_slice(),
+            literal_sites: self.literal_sites.into_boxed_slice(),
             source_info: SourceInfo::new(
                 SourceMap::new(source_map_entries, self.source_path),
                 self.function_name,

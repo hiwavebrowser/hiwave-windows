@@ -1,0 +1,16 @@
+[package]
+name = "rustkit-flight"
+version = "0.1.0"
+edition = "2021"
+description = "FLIGHT-RECORDER: an in-memory, per-thread event timeline for ordering and timing hunts"
+authors = ["HiWave Team"]
+license = "AGPL-3.0-or-later"
+
+# No dependencies, on purpose: every engine crate may depend on this one.
+[dependencies]
+
+[features]
+# Compile the recorder in. Without it `fr_event!` expands to code that is type-checked and never
+# run, and nothing below is reachable. A build that has it still records only when
+# HIWAVE_FLIGHT_RECORDER=1 (or `set_enabled(true)`).
+enabled = []

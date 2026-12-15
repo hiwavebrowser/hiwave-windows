@@ -868,6 +868,34 @@ pub(crate) fn page_stack(context: &mut Context, names: bool) -> Vec<ScriptFrame>
     frames
 }
 
+/// [`page_stack`] with names, for a log line that says where a request came from
+/// (NAV-FORMS): a page frame Boa has no position for (one stopped in an accessor
+/// call, `location.href = url`) is kept, at line and column 0, rather than passed
+/// over, so the function that asked is still named. Runs no script.
+pub(crate) fn page_stack_for_log(context: &mut Context) -> Vec<ScriptFrame> {
+    use boa_engine::vm::SourcePath;
+    let mut frames = Vec::new();
+    for frame in context.stack_trace() {
+        let location = frame.position();
+        let path = match &location.path {
+            SourcePath::Path(path) if path.as_os_str() != EMBEDDER_PATH => path.to_string_lossy().into_owned(),
+            _ => continue,
+        };
+        let (line, column) = match location.position {
+            Some(position) => (position.line_number(), position.column_number()),
+            None => (0, 0),
+        };
+        frames.push(ScriptFrame {
+            function: function_name(&location.function_name.to_std_string_escaped()),
+            at: ScriptPosition { path, line, column },
+        });
+        if frames.len() >= MAX_FRAMES {
+            break;
+        }
+    }
+    frames
+}
+
 /// The position of the innermost script frame on the VM's stack: the
 /// caller of the native that asks. When that frame is in no named script
 /// (`eval` code, an `on*` attribute's handler) or in the embedder's own

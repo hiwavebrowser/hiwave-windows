@@ -128,7 +128,7 @@ fn console_record(
 /// whatever its text.
 ///
 /// A script the loop-iteration limit ended gets a log line of its own, as a
-/// budget stop does (`Script stopped at the script budget`): in the app a
+/// watchdog stop does (`Script stopped at the live stop`): in the app a
 /// bare `while (true) {}` reaches the limit long before the budget, and
 /// until H19 nothing in the log said why it ended.
 pub(crate) fn log_script(log: &mut Vec<ScriptRecord>, inspector: &Inspector, record: ScriptRecord) {
@@ -140,7 +140,10 @@ pub(crate) fn log_script(log: &mut Vec<ScriptRecord>, inspector: &Inspector, rec
                 elapsed_ms = record.elapsed_ms,
                 "Script stopped at the loop-iteration limit"
             );
+            // A forced end: inside a load it is the load's one stop (#1612 R1).
+            crate::note_load_forced_end();
         }
+        ScriptOutcome::Threw(message) if is_recursion_limit(message) || is_job_cap(message) => crate::note_load_forced_end(),
         _ => {}
     }
     log.push(record);
@@ -150,6 +153,18 @@ pub(crate) fn log_script(log: &mut Vec<ScriptRecord>, inspector: &Inspector, rec
 /// holds it.
 fn is_loop_limit(message: &str) -> bool {
     message.contains("RuntimeLimitError: reached the maximum number of iteration loops")
+}
+
+/// The error Boa raises at the host re-entry (recursion) limit, which the
+/// page cannot catch, as the script log holds it.
+fn is_recursion_limit(message: &str) -> bool {
+    message.contains("RuntimeLimitError: reached the maximum number of recursive calls")
+}
+
+/// The error the microtask job cap raises when it ends a drain (`rustkit-js` executor): a forced end
+/// as the limits above are, since the page did not stop the drain, the engine did (#2410 nit 2).
+fn is_job_cap(message: &str) -> bool {
+    message.contains("Job queue iteration limit (") || message.contains("Job queue total job limit (")
 }
 
 /// The engine's own `failure` as a `script_error` with a fixed message.

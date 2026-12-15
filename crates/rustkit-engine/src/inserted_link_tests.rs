@@ -261,3 +261,194 @@ fn a_disabled_link_is_not_fetched() {
     assert_eq!(server.served("/s.css").len(), 0, "Chromium does not request a disabled link's sheet");
     assert_eq!(width(&mut engine, view, "t"), "800");
 }
+
+// ---- load / error at a stylesheet link a script inserts (YAHOO-Y1).
+// HTML: a `link` that obtained its resource fires `load` at the element, or
+// `error` when the fetch or the parse failed; neither bubbles. webpack's
+// `loadStylesheet` (every Next.js route with CSS) settles the route's chunk
+// promise only from them, with no timeout: yahoo.com's headline links (a
+// Next.js `<Link>`) started a navigation that waited on its route's CSS
+// forever (2026-12-04). Chrome 148.0.7778.216 headless, the same four
+// cases on one page: `existing:load new:load missing:error webpack:load`.
+
+/// Live turns until `window.__ev` lists `n` entries or two seconds pass.
+fn pump_until_events(rt: &Runtime, engine: &mut Engine, view: EngineViewId, n: usize) -> String {
+    let start = std::time::Instant::now();
+    loop {
+        rt.block_on(engine.pump_live(view, start.elapsed().as_millis() as u64));
+        let got = read(engine, view, "(window.__ev || []).slice().sort().join(' ')");
+        if got.split_whitespace().count() >= n || start.elapsed() > std::time::Duration::from_secs(2) {
+            return got;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// `var l` (see [`link`]) told to note its `load` / `error` as `label`.
+fn noted(label: &str, href: &str) -> String {
+    format!(
+        "{} l.addEventListener('load', function () {{ __ev.push('{label}:load'); }}); \
+         l.addEventListener('error', function () {{ __ev.push('{label}:error'); }}); document.head.appendChild(l);",
+        link(href)
+    )
+}
+
+#[test]
+fn a_stylesheet_link_a_script_inserts_fires_load() {
+    let (mut engine, view, _server, rt) = served_page(BARE);
+    engine.execute_script(view, &format!("window.__ev = []; {}", noted("new", "/s.css"))).expect("insert");
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 1), "new:load");
+}
+
+#[test]
+fn a_stylesheet_link_whose_fetch_fails_fires_error() {
+    let (mut engine, view, _server, rt) = served_page(BARE);
+    engine.execute_script(view, &format!("window.__ev = []; {}", noted("missing", "/missing.css"))).expect("insert");
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 1), "missing:error");
+}
+
+#[test]
+fn a_stylesheet_link_to_a_sheet_the_document_has_fires_load() {
+    let (mut engine, view, server, rt) = served_page(PAGE_A);
+    engine.execute_script(view, &format!("window.__ev = []; {}", noted("existing", "/s.css"))).expect("insert");
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 1), "existing:load");
+    assert_eq!(server.served("/s.css").len(), 1, "the sheet the document has is not requested again");
+}
+
+/// webpack 5's `loadStylesheet` (mini-css-extract-plugin), as Next.js ships it.
+#[test]
+fn webpacks_lazy_css_link_settles_its_chunk() {
+    let (mut engine, view, _server, rt) = served_page(BARE);
+    engine
+        .execute_script(
+            view,
+            "window.__ev = []; var l = document.createElement('link'); l.rel = 'stylesheet'; l.type = 'text/css'; \
+             l.href = '/u.css'; l.onerror = l.onload = function (e) { __ev.push('webpack:' + e.type); }; \
+             document.head.appendChild(l);",
+        )
+        .expect("insert");
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 1), "webpack:load");
+}
+
+/// React 19 and Next.js load a route's CSS with `<link rel=preload
+/// as=style>` first and wait for its `load` (yahoo.com: five per article
+/// route). Chrome 148: `preload:load`, and the sheet the stylesheet link
+/// then names is the preload's (one request).
+#[test]
+fn a_style_preload_a_script_inserts_fires_load_and_feeds_its_stylesheet() {
+    let (mut engine, view, server, rt) = served_page(BARE);
+    engine
+        .execute_script(
+            view,
+            "window.__ev = []; var p = document.createElement('link'); p.rel = 'preload'; p.as = 'style'; \
+             p.setAttribute('as', 'style'); p.href = '/s.css'; \
+             p.onload = function () { __ev.push('preload:load'); var l = document.createElement('link'); \
+             l.rel = 'stylesheet'; l.href = '/s.css'; l.onload = function () { __ev.push('sheet:load'); }; \
+             document.head.appendChild(l); }; p.onerror = function () { __ev.push('preload:error'); }; \
+             document.head.appendChild(p);",
+        )
+        .expect("insert");
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 2), "preload:load sheet:load");
+    assert_eq!(pump_until_width(&rt, &mut engine, view, "t", "77"), "77", "the stylesheet applies");
+    assert_eq!(server.served("/s.css").len(), 1, "the preload's fetch is the stylesheet's");
+}
+
+#[test]
+fn a_style_preload_whose_fetch_fails_fires_error() {
+    let (mut engine, view, _server, rt) = served_page(BARE);
+    engine
+        .execute_script(
+            view,
+            "window.__ev = []; var p = document.createElement('link'); p.setAttribute('rel', 'preload'); \
+             p.setAttribute('as', 'style'); p.setAttribute('href', '/missing.css'); \
+             p.onload = function () { __ev.push('preload:load'); }; p.onerror = function () { __ev.push('preload:error'); }; \
+             document.head.appendChild(p);",
+        )
+        .expect("insert");
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 1), "preload:error");
+}
+
+/// The markup's own stylesheet link with an `onload` (loadCSS's
+/// `media=print onload="this.media='all'"`). Chrome 148: `markup:load`.
+#[test]
+fn a_stylesheet_link_in_the_markup_fires_load() {
+    let (mut engine, view, _server, rt) = served_page(
+        "<!doctype html><html><head><script>window.__ev = [];</script>\
+         <link rel=stylesheet href=/s.css onload=\"__ev.push('markup:load')\"></head><body style=margin:0>\
+         <div id=t style=height:10px></div></body></html>",
+    );
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 1), "markup:load");
+}
+
+// ---- Pins for the once-per-URL bookkeeping (#1661 R1 nits). These pass on
+// the fix as Prometheus probed them against Chrome 148; they hold it there.
+
+/// Each link fires once for its URL; another link landing later does not
+/// make the first fire again.
+#[test]
+fn a_stylesheet_link_fires_once_for_its_url() {
+    let (mut engine, view, _server, rt) = served_page(BARE);
+    engine.execute_script(view, &format!("window.__ev = []; {}", noted("one", "/s.css"))).expect("insert");
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 1), "one:load");
+    engine.execute_script(view, &noted("two", "/u.css")).expect("second insert");
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 2), "one:load two:load");
+    pump_for(&rt, &mut engine, view, 300);
+    assert_eq!(read(&mut engine, view, "__ev.slice().sort().join(' ')"), "one:load two:load", "no repeat");
+}
+
+/// A new `href` is a new fetch of the link's resource: it fires again.
+#[test]
+fn a_stylesheet_links_href_change_fires_again() {
+    let (mut engine, view, _server, rt) = served_page(BARE);
+    engine.execute_script(view, &format!("window.__ev = []; {}", noted("l", "/s.css"))).expect("insert");
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 1), "l:load");
+    engine.execute_script(view, "l.setAttribute('href', '/missing.css');").expect("re-point");
+    assert_eq!(pump_until_events(&rt, &mut engine, view, 2), "l:error l:load");
+}
+
+/// A link removed before its sheet lands hears nothing.
+#[test]
+fn a_stylesheet_link_removed_before_its_sheet_lands_fires_nothing() {
+    let (mut engine, view, _server, rt) = served_page(BARE);
+    engine
+        .execute_script(view, &format!("window.__ev = []; {} l.remove();", noted("gone", "/helds.css")))
+        .expect("insert and remove");
+    pump_for(&rt, &mut engine, view, 700);
+    assert_eq!(read(&mut engine, view, "__ev.join(' ')"), "");
+}
+
+/// A `disabled` link is not fetched and hears nothing.
+#[test]
+fn a_disabled_stylesheet_link_fires_nothing() {
+    let (mut engine, view, server, rt) = served_page(BARE);
+    engine
+        .execute_script(
+            view,
+            &format!("window.__ev = []; {}", noted("off", "/u.css")).replace(
+                "document.head.appendChild(l);",
+                "l.setAttribute('disabled', ''); document.head.appendChild(l);",
+            ),
+        )
+        .expect("insert");
+    pump_for(&rt, &mut engine, view, 400);
+    assert_eq!(read(&mut engine, view, "__ev.join(' ')"), "");
+    assert_eq!(server.served("/u.css").len(), 0, "not fetched");
+}
+
+/// #1661 R1 hazard 1: a link listener's turn that panics ends that turn's
+/// events, and the links after it still fire on a later turn. Before, every
+/// link due in the turn was marked fired before any event went out, so the
+/// ones after the panic never heard (webpack would wait on them forever).
+/// The page's markup has both sheets, so the two links inserted here are
+/// due in the same turn as the markup links, the first of which panics.
+#[test]
+fn a_panicking_link_listener_turn_leaves_the_other_links_to_fire_later() {
+    let (mut engine, view, _server, rt) = served_page(PAGE_AB);
+    engine
+        .execute_script(view, &format!("window.__ev = []; {} {}", noted("one", "/s.css"), noted("two", "/b.css")))
+        .expect("insert");
+    crate::link_event_tests_hook::PANIC_AFTER.with(|n| n.set(Some(0)));
+    let got = pump_until_events(&rt, &mut engine, view, 2);
+    crate::link_event_tests_hook::PANIC_AFTER.with(|n| n.set(None));
+    assert_eq!(got, "one:load two:load");
+}

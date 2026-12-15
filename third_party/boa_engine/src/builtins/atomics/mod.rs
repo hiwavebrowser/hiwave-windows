@@ -60,7 +60,7 @@ impl IntrinsicObject for Atomics {
             .static_method(Atomics::notify, js_string!("notify"), 3)
             .static_method(Atomics::bit_xor, js_string!("xor"), 3);
 
-        #[cfg(feature = "experimental")]
+        // HIWAVE PATCH (shipped-builtins): `Atomics.pause` is not behind `experimental`.
         let builder = builder.static_method(Atomics::pause, js_string!("pause"), 0);
 
         builder.build();
@@ -572,7 +572,6 @@ impl Atomics {
     /// [`Atomics.pause ( [ iterationNumber ] )`][spec]
     ///
     /// [spec]: https://tc39.es/proposal-atomics-microwait/#Atomics.pause
-    #[cfg(feature = "experimental")]
     fn pause(_: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
         use super::Number;
 
@@ -589,16 +588,10 @@ impl Atomics {
                     .into());
             }
 
-            // b. If ℝ(iterationNumber) < 0, throw a RangeError exception.
-            let iteration_number = iteration_number.to_number(context)? as i16;
-            if iteration_number < 0 {
-                return Err(JsNativeError::range()
-                    .with_message("`iterationNumber` must be a positive integer")
-                    .into());
-            }
-
-            // Clamp to u16 so that the main thread cannot block using this.
-            iteration_number as u16
+            // b. HIWAVE PATCH (shipped-builtins): Chrome 148 accepts a negative count (it spins zero
+            //    times) where the newer spec text throws a RangeError, so a page sees no throw.
+            // Clamp to 0..=u16::MAX so that the main thread cannot block using this.
+            iteration_number.to_number(context)?.clamp(0.0, f64::from(u16::MAX)) as u16
         };
 
         // 2. If the execution environment of the ECMAScript implementation supports a signal that the current executing code

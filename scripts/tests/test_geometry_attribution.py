@@ -284,7 +284,7 @@ def test_the_holdout_scope_is_excluded_by_default():
         gating = run_attribution(Path(empty))
         with_holdout = run_attribution(Path(empty), include_non_gating=True)
     assert gating["summary"]["total_cases"] == 26
-    assert with_holdout["summary"]["total_cases"] == 32
+    assert with_holdout["summary"]["total_cases"] == 35
 
 
 def test_an_unmeasured_case_reports_a_reason_rather_than_a_zero():

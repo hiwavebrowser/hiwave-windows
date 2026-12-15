@@ -242,6 +242,7 @@ fn web_faces_hold_while_another_thread_installs_its_own() {
                 weight: 400,
                 italic: false,
                 data: std::sync::Arc::new(AHEM.to_vec()),
+                unicode_range: Vec::new(),
             }];
             while !stop.load(Ordering::Relaxed) {
                 rustkit_layout::webfonts::install("other-site#1", &faces);

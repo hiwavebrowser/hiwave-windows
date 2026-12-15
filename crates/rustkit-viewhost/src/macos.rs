@@ -95,6 +95,18 @@ fn view_id_of(this: &objc::runtime::Object) -> ViewId {
     ViewId::from_raw(raw)
 }
 
+/// [`view_id_of`] for the accessibility glue (CH3.A8).
+#[cfg(target_os = "macos")]
+pub(crate) fn view_id_of_object(this: &objc::runtime::Object) -> ViewId {
+    view_id_of(this)
+}
+
+/// An `NSString` (or `NSAttributedString`) as Rust text.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn ns_string_to_rust(obj: id) -> String {
+    text_of(obj)
+}
+
 // ── text input (CH2.E3) ────────────────────────────────────────────────────
 
 /// `NSNotFound`.
@@ -1009,6 +1021,8 @@ pub fn rustkit_content_view_class() -> &'static objc::runtime::Class {
                 update_tracking_areas as extern "C" fn(&Object, Sel),
             );
         }
+        // CH3.A8: the page's accessibility tree, for a view the app enabled.
+        crate::macos_accessibility::add_view_methods(&mut decl);
         // The input context exists only for a view that says it is a
         // text input client (`-[NSView inputContext]`).
         if let Some(protocol) = objc::runtime::Protocol::get("NSTextInputClient") {
@@ -1195,6 +1209,22 @@ pub fn raise_raw_view_above(view: isize, below: isize) {
         }
         // NSWindowAbove = 1.
         let _: () = msg_send![superview, addSubview: view positioned: 1i64 relativeTo: below];
+    }
+}
+
+/// Hide or show `view` (`setHidden:`) without the viewhost's registry:
+/// MULTI-VIEW-TABS shows one tab's page view and hides the rest. A hidden
+/// `NSView` takes no mouse or key events and is not drawn.
+#[cfg(target_os = "macos")]
+// objc 0.2's `msg_send!` tests `feature = "cargo-clippy"`, which this
+// toolchain no longer knows; no new gate-0 key for this file.
+#[allow(unexpected_cfgs)]
+pub fn set_raw_view_hidden(view: isize, hidden: bool) {
+    if view == 0 {
+        return;
+    }
+    unsafe {
+        let _: () = msg_send![view as id, setHidden: hidden];
     }
 }
 
@@ -1707,6 +1737,7 @@ impl MacOSViewHost {
         // An input recorded for this view must not reach whatever view
         // comes next.
         retire_view_input(view_id);
+        crate::accessibility::retire_accessibility(view_id);
 
         debug!(?view_id, "View destroyed");
         Ok(())

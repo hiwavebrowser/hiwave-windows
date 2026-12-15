@@ -1,0 +1,125 @@
+{
+ "cases": [
+  {
+   "name": "exec_basic_shape",
+   "js": "(function(){var m=/([a-z]+)-(\\d+)/.exec('xx foo-123 yy');return JSON.stringify([m.length,m[0],m[1],m[2],m.index,m.input,m.groups,Array.isArray(m),Object.getPrototypeOf(m)===Array.prototype,Object.isExtensible(m)])})()",
+   "chrome": "[3,\"foo-123\",\"foo\",\"123\",3,\"xx foo-123 yy\",null,true,true,true]"
+  },
+  {
+   "name": "exec_own_keys_order",
+   "js": "(function(){var m=/(a)(b)?/.exec('xa');return Reflect.ownKeys(m).join()+'|'+Object.keys(m).join()})()",
+   "chrome": "0,1,2,length,index,input,groups|0,1,2,index,input,groups"
+  },
+  {
+   "name": "exec_own_keys_order_d_named",
+   "js": "(function(){var m=/(?<x>a)(b)?/d.exec('xa');return Reflect.ownKeys(m).join()+'|'+Reflect.ownKeys(m.indices).join()+'|'+Reflect.ownKeys(m.groups).join()})()",
+   "chrome": "0,1,2,length,index,input,groups,indices|0,1,2,length,groups|x"
+  },
+  {
+   "name": "exec_descriptors",
+   "js": "(function(){var m=/a/.exec('a');return ['0','index','input','groups','length'].map(function(k){var d=Object.getOwnPropertyDescriptor(m,k);return k+':'+[d.writable,d.enumerable,d.configurable].join('/')}).join(' ')})()",
+   "chrome": "0:true/true/true index:true/true/true input:true/true/true groups:true/true/true length:true/false/false"
+  },
+  {
+   "name": "exec_indices_descriptors",
+   "js": "(function(){var m=/(?<n>a)/d.exec('ba');var d=Object.getOwnPropertyDescriptor(m,'indices'),e=Object.getOwnPropertyDescriptor(m.indices,'groups');return [d.writable,d.enumerable,d.configurable,e.writable,e.enumerable,e.configurable,Object.getPrototypeOf(m.groups),Object.getPrototypeOf(m.indices.groups)].join()})()",
+   "chrome": "true,true,true,true,true,true,,"
+  },
+  {
+   "name": "exec_undefined_capture_is_own",
+   "js": "(function(){var m=/(a)|(b)/.exec('b');return [m.length,0 in m,1 in m,m.hasOwnProperty(1),m[1],m[2],m.indexOf(undefined)].join()})()",
+   "chrome": "3,true,true,true,,b,1"
+  },
+  {
+   "name": "named_groups",
+   "js": "(function(){var m=/(?<y>\\d{4})-(?<m>\\d{2})(?<z>x)?/.exec('on 2026-11 ok');return JSON.stringify([m.groups,m.groups.z===undefined,'z' in m.groups,m.index,m[1],m[3]])})()",
+   "chrome": "[{\"y\":\"2026\",\"m\":\"11\"},true,true,3,\"2026\",null]"
+  },
+  {
+   "name": "d_flag_indices",
+   "js": "(function(){var m=/(?<a>b)(c)?(d)/d.exec('xbd');return JSON.stringify([m.indices,m.indices.groups,m.indices.length,m.indices[2]===undefined,2 in m.indices])})()",
+   "chrome": "[[[1,3],[1,2],null,[2,3]],{\"a\":[1,2]},4,true,true]"
+  },
+  {
+   "name": "d_flag_without_named_groups",
+   "js": "(function(){var m=/(b)/d.exec('ab');return [JSON.stringify(m.indices),m.indices.groups===undefined,'groups' in m.indices,m.indices.hasOwnProperty('groups')].join('|')})()",
+   "chrome": "[[1,2],[1,2]]|true|true|true"
+  },
+  {
+   "name": "no_d_flag_has_no_indices",
+   "js": "(function(){var m=/(b)/.exec('ab');return ['indices' in m,m.hasOwnProperty('indices')].join()})()",
+   "chrome": "false,false"
+  },
+  {
+   "name": "global_lastIndex",
+   "js": "(function(){var r=/a(\\d)/g,s='a1 a2 a3',o=[],m;while(m=r.exec(s))o.push(m[1]+'@'+m.index+'/'+r.lastIndex);o.push(r.lastIndex);return o.join()})()",
+   "chrome": "1@0/2,2@3/5,3@6/8,0"
+  },
+  {
+   "name": "sticky_lastIndex",
+   "js": "(function(){var r=/a/y,o=[];o.push(r.exec('aab')[0],r.lastIndex,r.exec('aab')[0],r.lastIndex,r.exec('aab'),r.lastIndex);return o.join()})()",
+   "chrome": "a,1,a,2,,0"
+  },
+  {
+   "name": "results_are_independent",
+   "js": "(function(){var r=/(a)/;var m1=r.exec('a'),m2=r.exec('a');m1[1]='z';m1.index=9;m1.extra=1;return [m1===m2,m2[1],m2.index,'extra' in m2,m1[1],m1.index].join()})()",
+   "chrome": "false,a,0,false,z,9"
+  },
+  {
+   "name": "array_prototype_setters_not_called",
+   "js": "(function(){var hit=0;Object.defineProperty(Array.prototype,'index',{set:function(){hit++},configurable:true});Object.defineProperty(Array.prototype,'1',{set:function(){hit++},configurable:true});try{var m=/(a)/.exec('a');return [hit,m.index,m[1],m.hasOwnProperty('index')].join()}finally{delete Array.prototype.index;delete Array.prototype[1]}})()",
+   "chrome": "0,0,a,true"
+  },
+  {
+   "name": "non_writable_lastIndex_throws",
+   "js": "(function(){var r=/a/g;Object.defineProperty(r,'lastIndex',{writable:false,value:0});try{r.exec('a');return 'no throw'}catch(e){return e.constructor.name}})()",
+   "chrome": "TypeError"
+  },
+  {
+   "name": "lastIndex_valueOf_called",
+   "js": "(function(){var r=/a/g,n=0;r.lastIndex={valueOf:function(){n++;return 1}};var m=r.exec('aa');return [n,m.index,r.lastIndex].join()})()",
+   "chrome": "1,1,2"
+  },
+  {
+   "name": "string_match",
+   "js": "(function(){return JSON.stringify(['ab12cd34'.match(/(\\d)(\\d)/),'ab12cd34'.match(/\\d\\d/g),'x'.match(/y/)])})()",
+   "chrome": "[[\"12\",\"1\",\"2\"],[\"12\",\"34\"],null]"
+  },
+  {
+   "name": "string_matchAll",
+   "js": "(function(){return JSON.stringify([...'a1b2c3'.matchAll(/(?<l>[a-z])(\\d)/g)].map(function(m){return [m[0],m.index,m.groups.l,m.input.length]}))})()",
+   "chrome": "[[\"a1\",0,\"a\",6],[\"b2\",2,\"b\",6],[\"c3\",4,\"c\",6]]"
+  },
+  {
+   "name": "string_replace_fn_and_groups",
+   "js": "(function(){return ['2026-11-30'.replace(/(?<y>\\d+)-(?<m>\\d+)-(?<d>\\d+)/,'$<d>/$<m>/$<y>'),'a1b2'.replace(/(\\d)/g,function(m,p1,off,s){return '['+p1+off+s.length+']'}),'aXbX'.replace(/x/gi,'$&$&'),'abc'.replace(/(?<n>b)/,function(){var a=arguments;return typeof a[a.length-1]})].join('|')})()",
+   "chrome": "30/11/2026|a[114]b[234]|aXXbXX|aobjectc"
+  },
+  {
+   "name": "string_split_and_search",
+   "js": "(function(){return ['a1b22c'.split(/(\\d+)/).join(','),'xxab'.search(/a(b)/),/a/[Symbol.replace]('banana','o')].join('|')})()",
+   "chrome": "a,1,b,22,c|2|bonana"
+  },
+  {
+   "name": "unicode_captures",
+   "js": "(function(){var m=/(\\u{1F600})(.)/u.exec('x\\u{1F600}y');return [m.index,m[1].length,m[2],m.input.length,JSON.stringify(/(\\u{1F600})/du.exec('a\\u{1F600}').indices)].join('|')})()",
+   "chrome": "1|2|y|4|[[1,3],[1,3]]"
+  },
+  {
+   "name": "two_byte_input",
+   "js": "(function(){var m=/(\\u4e2d)(.)/.exec('a\\u4e2d\\u6587b');return [m.index,m[1],m[2],m[0].length].join()})()",
+   "chrome": "1,中,文,2"
+  },
+  {
+   "name": "many_captures",
+   "js": "(function(){var m=/(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)/.exec('-abcdefghijk-');return [m.length,m[11],m.slice(1).join('')].join()})()",
+   "chrome": "12,k,abcdefghijk"
+  },
+  {
+   "name": "legacy_statics_after_exec",
+   "js": "(function(){/(\\d+)-(\\w+)/.exec('at 12-ab end');return [RegExp.$1,RegExp.$2,RegExp.lastMatch,RegExp.leftContext].join('|')})()",
+   "chrome": "12|ab|12-ab|at "
+  }
+ ],
+ "chrome_version": "148.0.7778.216"
+}

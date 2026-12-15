@@ -36,7 +36,7 @@ pub use attr_map::AttrMap;
 pub use shadow::{is_valid_custom_element_name, ShadowRootInit, ShadowRootMode};
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicPtr, Ordering};
 use thiserror::Error;
@@ -46,11 +46,16 @@ thread_local! {
     static REMOVAL_ARMED: Cell<bool> = const { Cell::new(false) };
     /// Counts every change to any tree on this thread (`mutation_generation`).
     static MUTATION_GENERATION: Cell<u64> = const { Cell::new(0) };
+    /// Counts the changes that can move a form control (`form_generation`).
+    static FORM_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
 /// A number that changes whenever any DOM tree on this thread changes: a
 /// child inserted or removed, a node's data replaced (attributes, text),
-/// a shadow root attached or moved, adopted sheets set. A node's data is
+/// a shadow root attached or moved, adopted sheets set; and the document
+/// state the cascade reads besides the tree: a `<style>` sheet's
+/// `disabled`, `CSS.registerProperty`, and the custom element names that
+/// are `:defined` (a define, or the load's settle). A node's data is
 /// not interior-mutable, so these are the only ways a tree changes. Equal
 /// readings mean no tree changed in between, so a cache derived from the
 /// DOM (the engine's inline svg markup, LAT4b) may be taken as it is.
@@ -60,8 +65,100 @@ pub fn mutation_generation() -> u64 {
     MUTATION_GENERATION.with(Cell::get)
 }
 
+/// A number that changes whenever a form's listed elements may have changed
+/// (`form.elements` in web_forms.js; NAV-FORMS-2 item 5): an element (or a
+/// fragment) inserted or removed anywhere, or an element whose tag or `form`,
+/// `id` or `type` attribute changed. Class, style, value and text writes and text
+/// or comment inserts leave it, so a page that reads `form.elements` in a loop
+/// while it edits the page keeps one walk. Whether an inserted subtree holds a
+/// control is not checked: that would walk it on every insert. One counter per
+/// thread, like [`mutation_generation`].
+pub fn form_generation() -> u64 {
+    FORM_GENERATION.with(Cell::get)
+}
+
+/// Note a tree change of `node` (inserted or removed) for [`form_generation`].
+fn note_form_tree_change(node: &Node) {
+    let leaf = matches!(
+        node.node_type,
+        NodeType::Text(_) | NodeType::Comment(_) | NodeType::ProcessingInstruction { .. } | NodeType::DocumentType { .. }
+    );
+    if !leaf {
+        FORM_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
+    }
+}
+
+/// Note a data change from `old` to `new` for [`form_generation`].
+fn note_form_data_change(old: &NodeType, new: &NodeType) {
+    let same = match (old, new) {
+        (
+            NodeType::Element { tag_name: a, attributes: x, .. },
+            NodeType::Element { tag_name: b, attributes: y, .. },
+        ) => a == b && ["form", "id", "type"].iter().all(|k| x.get(*k) == y.get(*k)),
+        (NodeType::Element { .. }, _) | (_, NodeType::Element { .. }) => false,
+        _ => true,
+    };
+    if !same {
+        FORM_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
+    }
+}
+
 pub(crate) fn note_mutation() {
     MUTATION_GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+thread_local! {
+    /// How deep in [`QueryScope`]s this thread is, and the outermost one's number.
+    static QUERY_SCOPE: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// One script query: a `querySelector`/`querySelectorAll`, a `matches`, a `closest` step. While
+/// it lives no script runs, so the DOM and everything a selector reads of the page (checkedness,
+/// focus, hover, the frame's document) stand still, and a matcher may share what it derives from
+/// the tree between the elements of this query (NODE-MATCHES-NO-COPY). Nothing it shares may
+/// outlive it: the next query has a new number ([`query_scope`]).
+///
+/// A scope entered inside another is part of the outer one (same number); only the outermost
+/// one's end ends the query. In a debug build each scope asserts, as it ends, that no tree
+/// changed while it lived: a change that comes to run mid-query fails loudly instead of being
+/// matched against keys of the tree as it was.
+pub struct QueryScope {
+    generation: u64,
+}
+
+impl QueryScope {
+    pub fn enter() -> Self {
+        QUERY_SCOPE.with(|q| {
+            let (depth, serial) = q.get();
+            q.set((depth + 1, if depth == 0 { serial.wrapping_add(1) } else { serial }));
+        });
+        QueryScope { generation: mutation_generation() }
+    }
+}
+
+impl Drop for QueryScope {
+    fn drop(&mut self) {
+        QUERY_SCOPE.with(|q| {
+            let (depth, serial) = q.get();
+            q.set((depth.saturating_sub(1), serial));
+        });
+        if !std::thread::panicking() {
+            debug_assert_eq!(
+                mutation_generation(),
+                self.generation,
+                "a DOM tree changed inside a script query's QueryScope"
+            );
+        }
+    }
+}
+
+/// The number of the script query in progress on this thread, or `None` outside one
+/// ([`QueryScope`]).
+pub fn query_scope() -> Option<u64> {
+    QUERY_SCOPE.with(|q| {
+        let (depth, serial) = q.get();
+        (depth > 0).then_some(serial)
+    })
 }
 
 static REMOVAL_HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
@@ -207,9 +304,98 @@ pub struct Node {
     /// reader that needs to know must treat 0 as "not the page's". See
     /// `set_owner`.
     owner: Cell<usize>,
+    /// DOM-NODE-TABLE: script has a wrapper for this node (the bindings set it when they make
+    /// one), so a sweep of a detached subtree looks for this node's wrapper.
+    wrapped: Cell<bool>,
+}
+
+thread_local! {
+    /// DOM-NODE-TABLE: nodes that became the root of a detached subtree (removed from their
+    /// parent, or put back by the bindings) since the bindings last swept (`take_detached`),
+    /// each held until then: a wrapper of a node in the document has no handle of its own (the
+    /// tree holds the node), so a removed tree must live until the sweep gives its wrappers a
+    /// token. The count is how many sweeps of other documents passed it on.
+    static DETACHED: RefCell<Vec<(Rc<Node>, u8)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many sweeps of other documents a detached root is passed on by before it is let go: its
+/// own document's sweep comes within its next turn, so a root still unclaimed is one whose
+/// document is gone.
+const DETACHED_PASSES: u8 = 64;
+
+/// DOM-NODE-TABLE: note `node` as a detached root again (the bindings re-log a tree whose
+/// wrappers they put back, for the next sweep to look at it afresh).
+pub fn note_detached(node: &Rc<Node>) {
+    DETACHED.with(|d| d.borrow_mut().push((node.clone(), 0)));
+}
+
+/// DOM-NODE-TABLE: pass `node` on to the next sweep (another document's root, seen by a sweep
+/// that is not its own); let go of it once it has been passed on `DETACHED_PASSES` times.
+pub fn pass_detached(node: &Rc<Node>, passes: u8) {
+    if passes < DETACHED_PASSES {
+        DETACHED.with(|d| d.borrow_mut().push((node.clone(), passes + 1)));
+    }
+}
+
+/// DOM-NODE-TABLE: the nodes that became a detached root since the last call, still without a
+/// parent (a node inserted again since is left out), each once, with its pass count.
+pub fn take_detached() -> Vec<(Rc<Node>, u8)> {
+    let noted = DETACHED.with(|d| std::mem::take(&mut *d.borrow_mut()));
+    let mut seen = std::collections::HashSet::with_capacity(noted.len());
+    let mut out = Vec::new();
+    for (node, passes) in noted {
+        if node.parent().is_none() && seen.insert(Rc::as_ptr(&node)) {
+            out.push((node, passes));
+        }
+    }
+    out
+}
+
+/// DOM-NODE-TABLE: whether any node became a detached root since the last `take_detached`.
+pub fn detached_pending() -> bool {
+    DETACHED.with(|d| !d.borrow().is_empty())
 }
 
 impl Node {
+    /// DOM-NODE-TABLE: script has a wrapper for this node.
+    pub fn set_wrapped(&self) {
+        self.wrapped.set(true);
+    }
+
+    /// DOM-NODE-TABLE: the root of the detached tree this node is in, or `None` when it is in
+    /// a document (its root is a Document node).
+    pub fn detached_root(self: &Rc<Self>) -> Option<Rc<Node>> {
+        let mut at = self.clone();
+        loop {
+            let up = at.parent().or_else(|| at.shadow_host());
+            match up {
+                Some(p) => at = p,
+                None => break,
+            }
+        }
+        (!matches!(at.node_type, NodeType::Document)).then_some(at)
+    }
+
+    /// DOM-NODE-TABLE: the ids of this node and its descendants (shadow trees included) that
+    /// script has wrappers for, in tree order.
+    pub fn wrapped_ids(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        self.collect_wrapped(&mut out);
+        out
+    }
+
+    fn collect_wrapped(&self, out: &mut Vec<NodeId>) {
+        if self.wrapped.get() {
+            out.push(self.id);
+        }
+        if let Some(root) = self.shadow_root() {
+            root.collect_wrapped(out);
+        }
+        for child in self.children.borrow().iter() {
+            child.collect_wrapped(out);
+        }
+    }
+
     /// Create a new node.
     pub fn new(id: NodeId, node_type: NodeType) -> Rc<Self> {
         Rc::new(Self {
@@ -226,6 +412,7 @@ impl Node {
             connection_generation: Cell::new(0),
             adopted_generation: Cell::new(0),
             owner: Cell::new(0),
+            wrapped: Cell::new(false),
         })
     }
 
@@ -403,6 +590,7 @@ impl Node {
     /// Append a child node.
     pub fn append_child(self: &Rc<Self>, child: Rc<Node>) {
         note_mutation();
+        note_form_tree_change(&child);
         self.end_sheet();
         child.moved();
         // An inserted node takes its new parent's document.
@@ -444,6 +632,7 @@ impl Node {
         }
         if let Some(parent) = self.parent() {
             note_mutation();
+            note_form_tree_change(self);
             parent.end_sheet();
             self.moved();
             // Update sibling links
@@ -461,12 +650,15 @@ impl Node {
             *self.parent.borrow_mut() = None;
             *self.prev_sibling.borrow_mut() = None;
             *self.next_sibling.borrow_mut() = None;
+            // DOM-NODE-TABLE: a new detached root, for the bindings' next sweep.
+            note_detached(self);
         }
     }
 
     /// Insert a child node before a reference node.
     pub fn insert_before(self: &Rc<Self>, new_child: Rc<Node>, reference: Rc<Node>) {
         note_mutation();
+        note_form_tree_change(&new_child);
         // Find the index of the reference node
         let mut children = self.children.borrow_mut();
         let ref_idx = children.iter().position(|c| Rc::ptr_eq(c, &reference));
@@ -503,9 +695,35 @@ pub struct Document {
     root: Rc<Node>,
     /// All nodes indexed by ID. A `RefCell` so script can create nodes and
     /// replace a node's data through a shared `Rc<Document>`.
-    nodes: RefCell<HashMap<NodeId, Rc<Node>>>,
-    /// Elements indexed by ID attribute.
-    elements_by_id: RefCell<HashMap<String, Rc<Node>>>,
+    ///
+    /// DOM-NODE-TABLE: held weakly. A node lives while the tree, the engine or a script wrapper
+    /// (through its native handle) holds it; a node nothing holds is freed, and its id answers
+    /// `None` from then on. Ids are never reused (`next_id` only grows).
+    nodes: RefCell<HashMap<NodeId, Weak<Node>>>,
+    /// Inserts since the table last dropped its dead entries.
+    nodes_since_prune: Cell<usize>,
+    /// Small resource queries repeated by the live pump, including empty results.
+    /// Weak entries never keep detached nodes or their wrappers alive.
+    resource_tags: RefCell<HashMap<&'static str, (u64, Vec<Weak<Node>>)>>,
+    /// DOM-NODE-TABLE: the nodes made since the bindings' last sweep, held until then. A host
+    /// call that makes a node answers its id, and the wrapper that takes a handle on it comes
+    /// after the call returns; until the turn's end nothing else may be holding it.
+    nursery: RefCell<Vec<Rc<Node>>>,
+    /// The media elements made with a `muted` attribute (HTML §4.8.11.10: the attribute
+    /// seeds the element's `muted` when the element is created, by the parser or a clone,
+    /// and never again). A `muted` attribute script sets later does not mute (Chrome 148).
+    default_muted: RefCell<HashSet<NodeId>>,
+    /// DOM-NODE-TABLE: the nodes script's wrappers hold, by id, with how many handles hold each.
+    /// A handle names its node by id, not by `Rc`, because `replace_node_data` swaps the `Node`
+    /// behind an id (an attribute or text write); the pin follows the swap.
+    pinned: RefCell<HashMap<NodeId, (Rc<Node>, u32)>>,
+    /// DOM-NODE-TABLE: nodes with pending activity, by id (`set_busy`): a detached tree holding
+    /// one stays strong at the bindings' sweep, as one Rust holds does.
+    busy: RefCell<Vec<NodeId>>,
+    /// Elements indexed by ID attribute (weakly, as `nodes`).
+    elements_by_id: RefCell<HashMap<String, Weak<Node>>>,
+    /// Inserts into `elements_by_id` since its freed entries were last dropped (`by_id_put`).
+    by_id_since_prune: Cell<usize>,
     /// Next node ID.
     next_id: Cell<usize>,
     /// How many shadow roots were ever attached in this document. Zero
@@ -532,6 +750,13 @@ pub struct Document {
     /// the generation is the same. Keyed by the text instead, a sheet came
     /// back disabled when its text did (A -> B -> A; #964 R1 HOLD).
     disabled_style_sheets: RefCell<HashMap<NodeId, u64>>,
+    /// The sheet each `<link rel=stylesheet>` has loaded, for the CSSOM
+    /// (`cssRules`): a number that changes when the sheet does, and its
+    /// text, `None` when script may not read it (another origin's sheet).
+    /// The engine publishes them ([`Document::set_link_sheets`]); a link
+    /// with no loaded sheet has no entry.
+    link_sheets: RefCell<HashMap<NodeId, (u64, Option<std::sync::Arc<str>>)>>,
+    link_sheet_serial: Cell<u64>,
     /// `CSS.registerProperty()` registrations, each as `@property` rule
     /// text, in call order (TRANS-F). The cascade reads them after the
     /// document's sheets; a name is registered once.
@@ -638,7 +863,8 @@ impl DocumentSink {
         self.doc.next_id.set(self.doc.next_id.get() + 1);
 
         let node = Node::new(id, node_type);
-        self.doc.nodes.borrow_mut().insert(id, node.clone());
+        self.doc.table_insert(&node);
+        self.doc.note_default_muted(&node);
         node
     }
 }
@@ -680,10 +906,7 @@ impl rustkit_html::TreeSink for DocumentSink {
 
         // Index by ID attribute
         if let Some(id) = node.get_attribute("id") {
-            self.doc
-                .elements_by_id
-                .borrow_mut()
-                .insert(id.to_string(), node.clone());
+            self.doc.by_id_put(id, &node);
         }
 
         parent.append_child(node.clone());
@@ -818,12 +1041,19 @@ impl Document {
     pub fn new() -> Self {
         let root = Node::new(NodeId::new(0), NodeType::Document);
         let mut nodes = HashMap::new();
-        nodes.insert(NodeId::new(0), root.clone());
+        nodes.insert(NodeId::new(0), Rc::downgrade(&root));
 
         Self {
             root,
             nodes: RefCell::new(nodes),
+            nodes_since_prune: Cell::new(0),
+            resource_tags: RefCell::new(HashMap::new()),
+            nursery: RefCell::new(Vec::new()),
+            default_muted: RefCell::new(HashSet::new()),
+            pinned: RefCell::new(HashMap::new()),
+            busy: RefCell::new(Vec::new()),
             elements_by_id: RefCell::new(HashMap::new()),
+            by_id_since_prune: Cell::new(0),
             next_id: Cell::new(1),
             shadow_roots: Cell::new(0),
             scripting: Cell::new(false),
@@ -831,6 +1061,8 @@ impl Document {
             custom_element_definitions_settled: Cell::new(false),
             settled_custom_elements: RefCell::new(std::collections::HashSet::new()),
             disabled_style_sheets: RefCell::new(HashMap::new()),
+            link_sheets: RefCell::new(HashMap::new()),
+            link_sheet_serial: Cell::new(0),
             registered_properties: RefCell::new(Vec::new()),
         }
     }
@@ -847,6 +1079,40 @@ impl Document {
         } else {
             map.remove(&element.id);
         }
+    }
+
+    /// Publish the loaded sheet of each `<link rel=stylesheet>`: the
+    /// link, and the sheet's text when script may read its rules (`None`
+    /// for another origin's sheet, whose `cssRules` throws). Replaces what
+    /// was published: a link left out has no loaded sheet. A link whose
+    /// sheet is the same text object keeps its number, so the CSSOM does
+    /// not reparse it.
+    pub fn set_link_sheets(&self, sheets: Vec<(NodeId, Option<std::sync::Arc<str>>)>) {
+        let mut map = self.link_sheets.borrow_mut();
+        let mut next = HashMap::with_capacity(sheets.len());
+        for (owner, text) in sheets {
+            let kept = map.get(&owner).filter(|(_, was)| match (was, &text) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            });
+            let serial = match kept {
+                Some((serial, _)) => *serial,
+                None => {
+                    self.link_sheet_serial.set(self.link_sheet_serial.get() + 1);
+                    self.link_sheet_serial.get()
+                }
+            };
+            next.insert(owner, (serial, text));
+        }
+        *map = next;
+    }
+
+    /// `<link>` element `element`'s loaded sheet as published by
+    /// [`Document::set_link_sheets`]: its number (never 0) and its text,
+    /// `None` when script may not read it. `None` when it has none.
+    pub fn link_sheet(&self, element: &Node) -> Option<(u64, Option<std::sync::Arc<str>>)> {
+        self.link_sheets.borrow().get(&element.id).cloned()
     }
 
     /// Record a `CSS.registerProperty()` registration of `name` as `rule`
@@ -958,7 +1224,76 @@ impl Document {
 
     /// Get element by ID.
     pub fn get_element_by_id(&self, id: &str) -> Option<Rc<Node>> {
-        self.elements_by_id.borrow().get(id).cloned()
+        self.elements_by_id.borrow().get(id).and_then(Weak::upgrade)
+    }
+
+    /// DOM-NODE-TABLE: put `node` in the id table, first in wins, unless the entry's element was
+    /// freed.
+    fn by_id_first(&self, key: &str, node: &Rc<Node>) {
+        let held = self.elements_by_id.borrow().get(key).is_some_and(|held| held.strong_count() > 0);
+        if !held {
+            self.by_id_put(key, node);
+        }
+    }
+
+    /// Put `node` in the id table under `key`, whoever held it. Every insert goes through here
+    /// (the tree builder's, fragments included, and a data write's), and every so often the
+    /// entries of freed elements go, amortised as `table_insert` does: a data write no longer
+    /// scans the table, which used to drop them (#1488).
+    fn by_id_put(&self, key: &str, node: &Rc<Node>) {
+        let mut by_id = self.elements_by_id.borrow_mut();
+        by_id.insert(key.to_string(), Rc::downgrade(node));
+        // Against the entries there were before these inserts, not the table's size: after a
+        // prune that keeps live entries the count starts again from 0 while the size does not, so
+        // `since >= len` would never come round again.
+        let since = self.by_id_since_prune.get() + 1;
+        if since >= by_id.len().saturating_sub(since).max(1024) {
+            by_id.retain(|_, w| {
+                #[cfg(test)]
+                BY_ID_VISITS.with(|v| v.set(v.get() + 1));
+                w.strong_count() > 0
+            });
+            self.by_id_since_prune.set(0);
+        } else {
+            self.by_id_since_prune.set(since);
+        }
+    }
+
+    /// A `<video>` or `<audio>` made with a `muted` attribute is muted by default.
+    fn note_default_muted(&self, node: &Rc<Node>) {
+        if let NodeType::Element {
+            tag_name,
+            attributes,
+            ..
+        } = &node.node_type
+        {
+            if attributes.contains_key("muted")
+                && (tag_name.eq_ignore_ascii_case("video")
+                    || tag_name.eq_ignore_ascii_case("audio"))
+            {
+                self.default_muted.borrow_mut().insert(node.id);
+            }
+        }
+    }
+
+    /// Whether media element `id` was made with a `muted` attribute: its `muted` starts
+    /// true (HTML §4.8.11.10). The attribute is not read again.
+    pub fn default_muted(&self, id: NodeId) -> bool {
+        self.default_muted.borrow().contains(&id)
+    }
+
+    /// DOM-NODE-TABLE: put `node` in the node table (weakly), and every so often drop the
+    /// entries of freed nodes (amortised: after as many inserts as the table has entries).
+    fn table_insert(&self, node: &Rc<Node>) {
+        let mut table = self.nodes.borrow_mut();
+        table.insert(node.id, Rc::downgrade(node));
+        let since = self.nodes_since_prune.get() + 1;
+        if since >= table.len().max(4096) {
+            table.retain(|_, w| w.strong_count() > 0);
+            self.nodes_since_prune.set(0);
+        } else {
+            self.nodes_since_prune.set(since);
+        }
     }
 
     /// Get elements by tag name, in document order.
@@ -968,6 +1303,18 @@ impl Document {
     /// extraction) silently depend on document order — CSS rule order breaks
     /// ties, so random sheet order made identical renders differ run-to-run.
     pub fn get_elements_by_tag_name(&self, tag_name: &str) -> Vec<Rc<Node>> {
+        // Bound both the vocabulary and the space per entry. Script can
+        // request arbitrary tag names, and some pages have thousands of images.
+        let resource = ["meta", "img", "base"].into_iter().find(|t| *t == tag_name);
+        if let Some(tag) = resource {
+            if let Some((generation, nodes)) = self.resource_tags.borrow().get(tag) {
+                if *generation == mutation_generation() {
+                    if let Some(result) = nodes.iter().map(Weak::upgrade).collect::<Option<Vec<_>>>() {
+                        return result;
+                    }
+                }
+            }
+        }
         let mut result = Vec::new();
         // Compared in place: lowercasing every element's tag allocated once
         // per node, on every build's walk for `<style>` elements.
@@ -976,6 +1323,12 @@ impl Document {
                 result.push(n.clone());
             }
         });
+        if let Some(tag) = resource.filter(|_| result.len() <= 256) {
+            self.resource_tags.borrow_mut().insert(
+                tag,
+                (mutation_generation(), result.iter().map(Rc::downgrade).collect()),
+            );
+        }
         result
     }
 
@@ -994,9 +1347,100 @@ impl Document {
         result
     }
 
-    /// Get node by ID.
+    /// DOM-NODE-TABLE: a script handle now holds node `id` (whatever `Node` the id names from
+    /// now on). `false` when the id names no live node.
+    pub fn pin(&self, id: NodeId) -> bool {
+        let mut pinned = self.pinned.borrow_mut();
+        if let Some(entry) = pinned.get_mut(&id) {
+            entry.1 += 1;
+            return true;
+        }
+        match self.get_node(id) {
+            Some(node) => {
+                pinned.insert(id, (node, 1));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// DOM-NODE-TABLE: a script handle let node `id` go.
+    pub fn unpin(&self, id: NodeId) {
+        let mut pinned = self.pinned.borrow_mut();
+        if let Some(entry) = pinned.get_mut(&id) {
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                let gone = pinned.remove(&id);
+                drop(pinned);
+                drop(gone);
+            }
+        }
+    }
+
+    /// DOM-NODE-TABLE: how many owners other than script's pins hold `node`, not counting the
+    /// caller's own `node`: the tree, the engine, a template, the nursery.
+    pub fn held_from_rust(&self, node: &Rc<Node>) -> usize {
+        let pinned = self.pinned.borrow().get(&node.id).is_some_and(|(n, _)| Rc::ptr_eq(n, node));
+        (Rc::strong_count(node) - 1).saturating_sub(usize::from(pinned))
+    }
+
+    /// DOM-NODE-TABLE: the nodes with pending activity now, by id, replacing the last set: an
+    /// `<img>` outside the document whose load is still out (HTML's "pending activity" keeps the
+    /// element, so a preloader nothing holds still hears `load`). The engine sets it before each
+    /// sweep; by id, because an attribute write swaps the `Node` behind one.
+    pub fn set_busy(&self, ids: impl IntoIterator<Item = NodeId>) {
+        let mut busy = self.busy.borrow_mut();
+        busy.clear();
+        busy.extend(ids);
+    }
+
+    /// DOM-NODE-TABLE: whether the tree `root` heads holds a node with pending activity.
+    pub fn tree_has_busy(&self, root: &Rc<Node>) -> bool {
+        let busy = self.busy.borrow();
+        self.tree_holds_any(root, busy.iter().copied())
+    }
+
+    /// DOM-NODE-TABLE: whether the tree `root` heads holds any of the nodes `ids` name.
+    pub fn tree_holds_any(&self, root: &Rc<Node>, ids: impl IntoIterator<Item = NodeId>) -> bool {
+        ids.into_iter().any(|id| {
+            let Some(mut top) = self.get_node(id) else {
+                return false;
+            };
+            // Through a shadow root to its host, as the sweep's roots are hosts, not shadow roots.
+            while let Some(up) = top.parent().or_else(|| top.shadow_host()) {
+                top = up;
+            }
+            Rc::ptr_eq(&top, root)
+        })
+    }
+
+    /// DOM-NODE-TABLE: let go of the nodes made since the last sweep (the bindings' sweep, at a
+    /// turn's end, by when script has wrapped what it keeps).
+    pub fn clear_nursery(&self) {
+        let made = std::mem::take(&mut *self.nursery.borrow_mut());
+        drop(made);
+    }
+
+    /// DOM-NODE-TABLE: the nodes made since the last sweep, let go of by the nursery (the
+    /// caller holds them while it looks at the detached ones).
+    pub fn take_nursery(&self) -> Vec<Rc<Node>> {
+        std::mem::take(&mut *self.nursery.borrow_mut())
+    }
+
+    /// DOM-NODE-TABLE: whether the nursery holds any node (the bindings' sweep then has work).
+    pub fn nursery_pending(&self) -> bool {
+        !self.nursery.borrow().is_empty()
+    }
+
+    /// How many nodes of this document are alive: in its tree, or held by
+    /// script or the engine (DOM-NODE-TABLE; a test's count).
+    pub fn live_node_count(&self) -> usize {
+        self.nodes.borrow().values().filter(|w| w.strong_count() > 0).count()
+    }
+
+    /// Get node by ID: `None` for an id whose node was freed (DOM-NODE-TABLE).
     pub fn get_node(&self, id: NodeId) -> Option<Rc<Node>> {
-        self.nodes.borrow().get(&id).cloned()
+        self.nodes.borrow().get(&id).and_then(Weak::upgrade)
     }
 
     /// Create a detached node with a fresh NodeId (`createElement`,
@@ -1006,7 +1450,11 @@ impl Document {
         let id = NodeId::new(self.next_id.get());
         self.next_id.set(id.raw() + 1);
         let node = Node::new(id, node_type);
-        self.nodes.borrow_mut().insert(id, node.clone());
+        self.table_insert(&node);
+        self.note_default_muted(&node);
+        // DOM-NODE-TABLE: made detached; held in the nursery until the bindings' next sweep,
+        // which looks at the ones still without a parent (`take_nursery`).
+        self.nursery.borrow_mut().push(node.clone());
         node
     }
 
@@ -1026,9 +1474,10 @@ impl Document {
             return None;
         }
         note_mutation();
+        note_form_data_change(&old.node_type, &node_type);
         let new = Node::new(id, node_type);
         new.event_target.adopt_listeners(&old.event_target);
-        *new.adopted_styles.borrow_mut() = old.adopted_styles.borrow().clone();
+        *new.adopted_styles.borrow_mut() = std::mem::take(&mut *old.adopted_styles.borrow_mut());
         new.adopted_generation.set(old.adopted_generation.get());
         // An attribute change keeps a <style>'s sheet; new data in a Text
         // child ends its parent's.
@@ -1036,6 +1485,9 @@ impl Document {
         new.connection_generation.set(old.connection_generation.get());
         // A data write keeps the node's document.
         new.owner.set(old.owner.get());
+        // DOM-NODE-TABLE: and its wrapper (made once; a later wrap takes the cache), so the sweep
+        // still finds it in a detached tree (Pollux, #1561 R1).
+        new.wrapped.set(old.wrapped.get());
         if let Some(p) = old.parent() {
             p.end_sheet();
         }
@@ -1062,19 +1514,42 @@ impl Document {
             for slot in p.children.borrow_mut().iter_mut() {
                 if Rc::ptr_eq(slot, &old) {
                     *slot = new.clone();
+                    break;
                 }
             }
         }
         *new.parent.borrow_mut() = parent;
         shadow::move_link(&old, &new);
 
-        self.nodes.borrow_mut().insert(id, new.clone());
-        let mut by_id = self.elements_by_id.borrow_mut();
-        by_id.retain(|_, n| n.id != id);
-        if let Some(value) = new.get_attribute("id").filter(|v| !v.is_empty()) {
-            by_id.entry(value.to_string()).or_insert_with(|| new.clone());
+        self.table_insert(&new);
+        // DOM-NODE-TABLE: the pin and the nursery follow the swap.
+        if let Some(entry) = self.pinned.borrow_mut().get_mut(&id) {
+            entry.0 = new.clone();
         }
-        drop(by_id);
+        self.nursery.borrow_mut().push(new.clone());
+        // The id table in O(1) (#1488): a write used to scan every entry. Only this node's old
+        // and new id can name it.
+        let old_key = old.get_attribute("id").filter(|v| !v.is_empty());
+        let new_key = new.get_attribute("id").filter(|v| !v.is_empty());
+        if old_key != new_key {
+            if let Some(key) = old_key {
+                let mut by_id = self.elements_by_id.borrow_mut();
+                if by_id.get(key).and_then(Weak::upgrade).is_some_and(|n| n.id == id) {
+                    by_id.remove(key);
+                }
+            }
+        }
+        if let Some(key) = new_key {
+            // The same id: the entry that named the old data names the new. A missing or freed
+            // entry is put back, as the scan's remove-then-insert did; another live element that
+            // holds the id keeps it (first in wins).
+            let mine = self.elements_by_id.borrow().get(key).and_then(Weak::upgrade).is_some_and(|n| n.id == id);
+            if mine {
+                self.by_id_put(key, &new);
+            } else {
+                self.by_id_first(key, &new);
+            }
+        }
         Some(new)
     }
 
@@ -1152,10 +1627,7 @@ impl Document {
     fn adopt_subtree(&self, node: &Rc<Node>) -> Rc<Node> {
         let copy = self.create_node(node.node_type.clone());
         if let Some(value) = copy.get_attribute("id").filter(|v| !v.is_empty()) {
-            self.elements_by_id
-                .borrow_mut()
-                .entry(value.to_string())
-                .or_insert_with(|| copy.clone());
+            self.by_id_first(value, &copy);
         }
         for child in node.children() {
             copy.append_child(self.adopt_subtree(&child));
@@ -1326,6 +1798,22 @@ mod tests {
         assert_eq!(body.tag_name(), Some("frameset"));
         assert_eq!(body.parent().and_then(|p| p.tag_name().map(str::to_string)), Some("html".to_string()));
         assert_eq!(doc.head().map(|h| h.tag_name() == Some("head")), Some(true));
+    }
+
+    #[test]
+    fn resource_tag_queries_follow_removal_and_reinsertion() {
+        let doc = Document::parse_html("<body><img id=a><img id=b></body>").unwrap();
+        let images = || doc.get_elements_by_tag_name("img");
+        let nodes = images();
+        let parent = nodes[0].parent().unwrap();
+        assert_eq!(images().len(), 2);
+        nodes[0].remove_from_parent();
+        assert_eq!(images()[0].id, nodes[1].id);
+        nodes[1].remove_from_parent();
+        assert!(images().is_empty());
+        parent.append_child(nodes[1].clone());
+        parent.append_child(nodes[0].clone());
+        assert_eq!(images()[1].id, nodes[0].id);
     }
 
     #[test]
@@ -1663,6 +2151,16 @@ mod windows_parser_pins {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// #1488: how many id-table entries data writes visited (`Document::replace_node_data`).
+    static BY_ID_VISITS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+mod form_encoding_tests;
+#[cfg(test)]
+mod form_generation_tests;
+#[cfg(test)]
 mod svg_name_case_tests;
 #[cfg(test)]
 mod attr_cost_bench;
@@ -1727,6 +2225,112 @@ mod node_write_tests {
         assert_eq!(doc.get_element_by_id("b").unwrap().id, id);
         doc.replace_node_data(id, element("div", &[])).unwrap();
         assert!(doc.get_element_by_id("b").is_none());
+    }
+
+    /// The element whose `class` is `class` (the parser indexes a repeated id last-in-wins, so the
+    /// duplicate-id tests find their elements by class).
+    fn by_class(doc: &Document, class: &str) -> Rc<Node> {
+        let mut found = None;
+        doc.traverse(|node| {
+            if found.is_none() && node.get_attribute("class") == Some(class) {
+                found = Some(node.clone());
+            }
+        });
+        found.expect(class)
+    }
+
+    /// #1488: a data write keeps the id table right without visiting it. Develop scanned every entry
+    /// on every write (27 us a write at 10,000 ids, `attr_cost_bench::data_write_cost`).
+    #[test]
+    fn a_data_write_visits_no_other_id_table_entry() {
+        let mut page = String::from("<html><body><div id=t></div><div class=n></div>");
+        for i in 0..1_000 {
+            page.push_str(&format!("<p id=p{i}>x</p>"));
+        }
+        let doc = Document::parse_html(&(page + "</body></html>")).unwrap();
+        let t = doc.get_element_by_id("t").unwrap().id;
+        let n = doc.get_element_by_id("p0").unwrap().parent().unwrap().children()[1].id;
+        BY_ID_VISITS.with(|v| v.set(0));
+        for k in 0..100 {
+            let class = if k % 2 == 0 { "a" } else { "b" };
+            doc.replace_node_data(t, element("div", &[("id", "t"), ("class", class)])).unwrap();
+            doc.replace_node_data(n, element("div", &[("class", class)])).unwrap();
+        }
+        let visits = BY_ID_VISITS.with(|v| v.get());
+        // Inserts now count toward an amortised prune of freed entries, one pass over the table at
+        // most here; develop visited every entry on every write (200,200).
+        let entries = doc.elements_by_id.borrow().len() as u64;
+        assert!(visits <= entries, "200 writes visited {visits} id-table entries; the table has {entries}");
+        assert_eq!(doc.get_element_by_id("t").unwrap().id, t);
+    }
+
+    /// #1488 (Prometheus's nit on the first version): A and B share an id; A's id moves away, so
+    /// the entry goes; a later write to B (keeping the id) puts B in the table, as the scan did.
+    #[test]
+    fn a_write_to_the_other_holder_of_a_freed_id_puts_it_back() {
+        let doc = Document::parse_html("<html><body><div id=x class=a></div><div id=x class=b></div></body></html>").unwrap();
+        let (a, b) = (by_class(&doc, "a"), by_class(&doc, "b"));
+        doc.replace_node_data(a.id, element("div", &[("id", "y"), ("class", "a")])).unwrap();
+        assert_eq!(doc.get_element_by_id("y").unwrap().id, a.id);
+        doc.replace_node_data(b.id, element("div", &[("id", "x"), ("class", "c")])).unwrap();
+        let found = doc.get_element_by_id("x").expect("x names B after B's write");
+        assert_eq!(found.id, b.id);
+        assert_eq!(found.get_attribute("class"), Some("c"));
+    }
+
+    /// #1488: a write that keeps the id points the table at the new data; a write to the other
+    /// holder of an id leaves the holder in the table.
+    #[test]
+    fn a_same_id_write_keeps_the_first_holder() {
+        let doc = Document::parse_html("<html><body><div id=x class=a></div><div id=x class=b></div></body></html>").unwrap();
+        let (a, b) = (by_class(&doc, "a"), by_class(&doc, "b"));
+        let held = doc.get_element_by_id("x").unwrap().id;
+        let other = if held == a.id { b.id } else { a.id };
+        let new_held = doc.replace_node_data(held, element("div", &[("id", "x"), ("class", "h")])).unwrap();
+        assert!(Rc::ptr_eq(&doc.get_element_by_id("x").unwrap(), &new_held));
+        doc.replace_node_data(other, element("div", &[("id", "x"), ("class", "o")])).unwrap();
+        assert!(Rc::ptr_eq(&doc.get_element_by_id("x").unwrap(), &new_held), "the holder keeps the id");
+    }
+
+    /// #1488: entries of freed elements do not pile up in the id table once writes no longer scan
+    /// it: 2,000 fragments with ids are made and dropped, then elements are given new ids.
+    #[test]
+    fn freed_elements_leave_the_id_table() {
+        let doc = Document::parse_html("<html><body><div id=t></div></body></html>").unwrap();
+        for i in 0..2_000 {
+            drop(doc.parse_fragment(&format!("<p id=f{i}>x</p>"), "div").unwrap());
+        }
+        // The turn ends: what the nursery held and nothing else holds is freed (DOM-NODE-TABLE).
+        doc.clear_nursery();
+        let t = doc.get_element_by_id("t").unwrap().id;
+        for i in 0..3_000 {
+            doc.replace_node_data(t, element("div", &[("id", &format!("t{i}"))])).unwrap();
+        }
+        let kept = doc.elements_by_id.borrow().len();
+        assert!(kept < 1_100, "{kept} id-table entries kept after the fragments were freed");
+        assert_eq!(doc.get_element_by_id("t2999").unwrap().id, t);
+    }
+
+    /// #1488 (Prometheus's delta R1, blocking): markup churn alone, `innerHTML` of id'd elements
+    /// replaced round after round, with data writes that carry no id, keeps the id table bounded.
+    /// The tree builder's inserts count toward the prune, as a data write's do; develop dropped
+    /// freed entries on every data write.
+    #[test]
+    fn markup_churn_with_no_id_writes_keeps_the_id_table_bounded() {
+        let doc = Document::parse_html("<html><body><div class=n></div></body></html>").unwrap();
+        let n = by_class(&doc, "n").id;
+        for round in 0..60 {
+            let mut html = String::new();
+            for i in 0..100 {
+                html.push_str(&format!("<p id=r{round}i{i}>x</p>"));
+            }
+            drop(doc.parse_fragment(&html, "div").unwrap());
+            doc.clear_nursery();
+            let class = if round % 2 == 0 { "a" } else { "b" };
+            doc.replace_node_data(n, element("div", &[("class", class)])).unwrap();
+        }
+        let kept = doc.elements_by_id.borrow().len();
+        assert!(kept <= 2_100, "{kept} id-table entries after 6,000 freed id'd elements");
     }
 
     #[test]
@@ -1820,6 +2424,31 @@ mod node_write_tests {
             NodeType::Text(t) => format!("'{}'", t),
             NodeType::Comment(c) => format!("!{}", c),
             _ => "?".to_string(),
+        }
+    }
+
+    /// An `<option>` start tag closes an open option, and an `<optgroup>` an open
+    /// option or optgroup (HTML "in body", the select parser Chrome 148 has):
+    /// Chrome for Testing 148.0.7778.216, `--dump-dom` of each body. They used to
+    /// nest, so `<option>A<option>B` was one option labelled "AB" and a form
+    /// submitted A for a selected B (NAV-FORMS). Runs in `cargo test -p rustkit-dom`.
+    #[test]
+    fn an_option_closes_the_open_option() {
+        for (body, chrome) in [
+            ("<select><option>A<option>B</select>", "select(option('A'),option('B'))"),
+            (
+                "<select><option>A<optgroup label=g><option>B<optgroup label=h><option>C</select>",
+                "select(option('A'),optgroup(option('B')),optgroup(option('C')))",
+            ),
+            // Not through an open <b>: Chrome nests B in it.
+            ("<select><option><b>A<option>B</select>", "select(option(b('A',option('B'))))"),
+            ("<div><option>A<option>B</div>", "div(option('A'),option('B'))"),
+            ("<datalist><option>A<option>B</datalist>", "datalist(option('A'),option('B'))"),
+            ("<select><option>A</option><option>B</option></select>", "select(option('A'),option('B'))"),
+        ] {
+            let doc = Document::parse_html(&format!("<!doctype html><body>{body}")).unwrap();
+            let body_node = doc.body().expect("body");
+            assert_eq!(shape(&body_node.children()[0]), chrome, "{body}");
         }
     }
 

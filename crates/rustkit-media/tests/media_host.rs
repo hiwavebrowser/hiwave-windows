@@ -246,6 +246,111 @@ fn destroy_drops_the_player(host: &Arc<AvfHost>) {
     assert_eq!(rig.snapshots.len(), 1, "{:?}", rig.snapshots);
 }
 
+/// M1.4: play moves the time, pause holds it, and the host keeps reading a playing
+/// player on its own (no command needed for a new snapshot).
+fn play_moves_the_time_and_pause_holds_it(host: &Arc<AvfHost>) {
+    let mut rig = Rig::new(host, fixture("color-steps.mp4"));
+    rig.create();
+    rig.load();
+    rig.until("ready", |s| s.status == ItemStatus::Ready);
+    host.send(Command::Volume {
+        player: rig.player,
+        volume: 0.0,
+    });
+    host.send(Command::Play { player: rig.player });
+    let moving = rig.until("playing past 0.3 s", |s| !s.paused && s.current_time > 0.3);
+    assert!(!moving.ended);
+    host.send(Command::Pause { player: rig.player });
+    let held = rig.until("paused", |s| s.paused).current_time;
+    std::thread::sleep(Duration::from_millis(200));
+    rig.tick();
+    let last = rig.snapshots.last().unwrap().current_time;
+    // AVPlayer's time settles by a fraction of a millisecond just after the pause (seen
+    // 0.32038 then 0.32048); the engine holds its own position while paused.
+    assert!((last - held).abs() < 0.005, "paused at {held}, then {last}");
+    host.send(Command::Destroy { player: rig.player });
+}
+
+/// M1.4 / P-seek: a paused zero-tolerance seek to 0.55 completes (counted in `seeks`)
+/// at 0.55 exactly, and the frame shown is frame 5's (magenta in the fixture; Chrome
+/// 148 shows (255, 0, 255) at the same seek, `media_codecs_cft148.json`).
+fn a_paused_seek_lands_on_its_frame(host: &Arc<AvfHost>) {
+    let mut rig = Rig::new(host, fixture("color-steps.mp4"));
+    rig.create();
+    rig.load();
+    rig.frame().expect("frame 0");
+    host.send(Command::Seek {
+        player: rig.player,
+        time: 0.55,
+    });
+    let done = rig.until("seek completed", |s| s.seeks == 1);
+    assert!(
+        (done.current_time - 0.55).abs() < 0.002,
+        "at {}",
+        done.current_time
+    );
+    let frame = rig.frame().expect("the frame at 0.55");
+    let at = ((24 * 64 + 32) * 4) as usize;
+    let rgb = [frame.rgba[at], frame.rgba[at + 1], frame.rgba[at + 2]];
+    assert_eq!(nearest(rgb), "magenta", "{rgb:?}");
+    host.send(Command::Destroy { player: rig.player });
+}
+
+/// M1.4: played to its end, the player stops there and says so (`ended`).
+fn playing_to_the_end_is_ended(host: &Arc<AvfHost>) {
+    let mut rig = Rig::new(host, fixture("color-steps.mp4"));
+    rig.create();
+    rig.load();
+    rig.until("ready", |s| s.status == ItemStatus::Ready);
+    host.send(Command::Volume {
+        player: rig.player,
+        volume: 0.0,
+    });
+    host.send(Command::Seek {
+        player: rig.player,
+        time: 1.7,
+    });
+    rig.until("seek completed", |s| s.seeks == 1);
+    host.send(Command::Play { player: rig.player });
+    let end = rig.until("ended", |s| s.ended);
+    assert!(end.paused);
+    assert!(
+        (end.current_time - 2.0).abs() < 0.05,
+        "at {}",
+        end.current_time
+    );
+    host.send(Command::Destroy { player: rig.player });
+}
+
+/// MEDIA-CLOSE-RSS: a player destroyed while it plays lets go of everything it held
+/// for the resource. Once the engine has dropped its own handles, nothing on the host
+/// keeps the feed or the fetched bytes (`MediaSource`) alive.
+fn destroy_while_playing_frees_the_resource(host: &Arc<AvfHost>) {
+    let mut rig = Rig::new(host, fixture("color-steps.mp4"));
+    rig.create();
+    rig.load();
+    rig.until("ready", |s| s.status == ItemStatus::Ready);
+    host.send(Command::Volume {
+        player: rig.player,
+        volume: 0.0,
+    });
+    host.send(Command::Play { player: rig.player });
+    rig.until("playing", |s| !s.paused && s.current_time > 0.2);
+    host.send(Command::Destroy { player: rig.player });
+    let feed = Arc::downgrade(&rig.feed);
+    let Rig { source, frames, feed: own, .. } = rig;
+    drop(own);
+    drop(frames);
+    let started = Instant::now();
+    while (feed.strong_count() > 0 || Arc::strong_count(&source) > 1)
+        && started.elapsed() < Duration::from_secs(3)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(feed.strong_count(), 0, "the host still holds the feed");
+    assert_eq!(Arc::strong_count(&source), 1, "the fetched bytes are still held");
+}
+
 type Case = (&'static str, fn(&Arc<AvfHost>));
 
 fn main() {
@@ -264,6 +369,19 @@ fn main() {
             bytes_that_are_not_media_fail_the_item,
         ),
         ("destroy_drops_the_player", destroy_drops_the_player),
+        (
+            "play_moves_the_time_and_pause_holds_it",
+            play_moves_the_time_and_pause_holds_it,
+        ),
+        (
+            "a_paused_seek_lands_on_its_frame",
+            a_paused_seek_lands_on_its_frame,
+        ),
+        ("playing_to_the_end_is_ended", playing_to_the_end_is_ended),
+        (
+            "destroy_while_playing_frees_the_resource",
+            destroy_while_playing_frees_the_resource,
+        ),
     ];
     let filter: Vec<String> = std::env::args()
         .skip(1)

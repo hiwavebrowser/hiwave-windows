@@ -158,3 +158,79 @@ fn an_active_rule_colours_the_icon_while_pressed() {
     assert_eq!(path_fills(&engine, view), vec![BLACK, BLACK, BLACK, ORANGE], "pressed");
     engine.click_at_point(view, at.0, at.1);
 }
+
+/// HOVER-FULL-REBUILD: the svg paint map of a page whose paint rules read
+/// siblings (`:checked ~`, so no per-element memo) was recomputed for
+/// every svg element of the page on each hover, three times per pointer
+/// restyle (the pre-pass and the two restyle builds): 55 ms a time on
+/// ebay's 79 icons and 311 paint rules. With the DOM unchanged, only the
+/// elements under one whose state marks changed (or under a later sibling
+/// of one, for `~` and `+`) can take another paint.
+#[test]
+fn a_hover_recomputes_the_paint_of_the_icons_under_the_hovered_element_only() {
+    let icons: String = (0..30)
+        .map(|_| "<span><svg width=20 height=20><path d='M0 0H20V20H0Z'/></svg></span>")
+        .collect();
+    // The body fills the view, so the pointer stays in it (and in the
+    // root) as on a real page: only #b1 gains and loses the hover.
+    let html = PAGE
+        .replace("body{margin:0}", "body{margin:0;height:300px}")
+        .replace("<button id=b2>", &format!("<div>{icons}</div><button id=b2>"));
+    let (mut engine, view) = page(&html);
+    // Into the page once: the root and the body take the hover.
+    crate::hover_restyle_tests::hover(&mut engine, view, ON_B1);
+    crate::hover_restyle_tests::hover(&mut engine, view, NOWHERE);
+    let computes = || SVG_PAINT_COMPUTES.with(std::cell::Cell::get);
+    let before = computes();
+    crate::hover_restyle_tests::hover(&mut engine, view, ON_B1);
+    let on = computes() - before;
+    assert_eq!(path_fills(&engine, view)[0], RED, "the hover coloured the icon");
+    let before = computes();
+    crate::hover_restyle_tests::hover(&mut engine, view, NOWHERE);
+    let off = computes() - before;
+    assert_eq!(path_fills(&engine, view), vec![BLACK; 34], "left");
+    // #b1's svg and path, a few times over: not the page's 68 svg elements.
+    assert!(on <= 12 && off <= 12, "svg paint computes per hover: on {on}, off {off}");
+}
+
+/// `#h:hover ~ div svg path` reaches an icon under a later sibling of the
+/// hovered element, and `+` the next one only: those are computed again.
+#[test]
+fn a_sibling_hover_rule_colours_the_icon_under_a_later_sibling() {
+    let html = concat!(
+        "<!doctype html><style>body{margin:0}",
+        "#h{height:40px}svg path{fill:rgb(0,0,0)}",
+        "#h:hover ~ div svg path{fill:rgb(255,0,0)}",
+        "#h:hover + p svg path{fill:rgb(0,0,255)}",
+        "</style><div id=h></div>",
+        "<p><svg width=20 height=20><path d='M0 0H20V20H0Z'/></svg></p>",
+        "<div><span><svg width=20 height=20><path d='M0 0H20V20H0Z'/></svg></span></div>",
+    );
+    let (mut engine, view) = page(html);
+    assert_eq!(path_fills(&engine, view), vec![BLACK, BLACK], "at rest");
+    crate::hover_restyle_tests::hover(&mut engine, view, (30.0, 20.0));
+    assert_eq!(path_fills(&engine, view), vec![BLUE, RED], "hovered");
+    let painted = list(&engine, view);
+    assert_eq!(painted, list_by_a_full_relayout(&mut engine, view));
+    crate::hover_restyle_tests::hover(&mut engine, view, NOWHERE);
+    assert_eq!(path_fills(&engine, view), vec![BLACK, BLACK], "left");
+}
+
+/// `:has(:hover)` reads state below the element: every icon is computed
+/// again, and the one under the matching ancestor turns red.
+#[test]
+fn a_has_hover_rule_still_colours_the_icon() {
+    let html = concat!(
+        "<!doctype html><style>body{margin:0}",
+        "#h{height:40px}svg path{fill:rgb(0,0,0)}",
+        "section:has(#h:hover) svg path{fill:rgb(255,0,0)}",
+        "</style><section><div id=h></div>",
+        "<p><svg width=20 height=20><path d='M0 0H20V20H0Z'/></svg></p></section>",
+    );
+    let (mut engine, view) = page(html);
+    assert_eq!(path_fills(&engine, view), vec![BLACK], "at rest");
+    crate::hover_restyle_tests::hover(&mut engine, view, (30.0, 20.0));
+    assert_eq!(path_fills(&engine, view), vec![RED], "hovered");
+    crate::hover_restyle_tests::hover(&mut engine, view, NOWHERE);
+    assert_eq!(path_fills(&engine, view), vec![BLACK], "left");
+}

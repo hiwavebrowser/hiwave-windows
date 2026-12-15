@@ -376,6 +376,35 @@ fn a_shown_popover_is_fixed_and_fit_content_and_a_closed_one_is_hidden() {
     assert!(!text.contains("closed dialog"), "{text:?}");
 }
 
+/// #1611 R1 item 1: a block inside an `<a href>` that also holds line content is hoisted out of
+/// the inline (CSS 2.1 §9.2.1.1), a sibling of the anchor's pieces. `link_at_point` reads the
+/// nearest box's `link_href`, so the hoisted block has to carry the anchor's href, as the
+/// `display: contents` hoist does, or a click on a card's title goes nowhere.
+#[test]
+fn a_click_on_a_block_hoisted_out_of_an_anchor_follows_its_href() {
+    let (engine, view) = loaded(concat!(
+        r#"<!doctype html><style>body{margin:0;font:16px/20px sans-serif}"#,
+        r#"#t{height:30px}#own{height:20px}</style>"#,
+        r#"<body><a id="a" href="https://example.com/story">Story <div id="t">Read the full story</div>"#,
+        r#"<div><a id="o" href="https://example.com/own"><div id="own">own</div></a></div> tail</a></body>"#,
+    ));
+    assert_eq!(
+        engine.link_at_point(view, 5.0, 10.0).as_deref(),
+        Some("https://example.com/story"),
+        "a click on the anchor's own line"
+    );
+    assert_eq!(
+        engine.link_at_point(view, 10.0, 35.0).as_deref(),
+        Some("https://example.com/story"),
+        "a click on the block hoisted out of the anchor does not follow its href"
+    );
+    assert_eq!(
+        engine.link_at_point(view, 10.0, 60.0).as_deref(),
+        Some("https://example.com/own"),
+        "a link inside the hoisted block keeps its own href"
+    );
+}
+
 /// R1 H1 on #786. A `display: contents` anchor generates no box, and
 /// `link_at_point` reads the nearest box's `link_href`. The hoist has to
 /// hand the anchor's href to the boxes it hoists, or the card lays out

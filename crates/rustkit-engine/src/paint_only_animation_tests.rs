@@ -456,10 +456,13 @@ fn a_spinner_on_a_500_box_page_never_relays_out_and_is_cheap() {
     let per_frame = started.elapsed().as_secs_f64() * 1000.0 / N as f64;
     eprintln!("LAT2 reduced page: {per_frame:.2} ms per animation frame (pump included)");
     assert_eq!(animation_relayouts(&engine, view), anim0, "no frame after the first lays out");
+    // The relayout a frame replaces draws its new frame. These five change nothing, so since
+    // SKIP-IDENTICAL-RENDER (#1708) they are not drawn: the draw is asked for, as it was paid before.
     let full = {
         let started = std::time::Instant::now();
         for _ in 0..5 {
             engine.relayout(view).expect("relayout");
+            engine.render_view(view).expect("draw");
         }
         started.elapsed().as_secs_f64() * 1000.0 / 5.0
     };
@@ -642,4 +645,51 @@ fn lat7_an_unseen_write_in_a_web_animation_frame_still_takes_the_full_path() {
     assert_eq!(painted, list_by_a_full_relayout(&mut engine, view), "the painted frame is the laid-out one");
     run(&mut engine, view, "h.style.display='block'");
     assert_eq!(read(&mut engine, view, "p.textContent+','+p.className"), "new,x");
+}
+
+/// REBUILD-ANIMATION: `background-size` paints and nothing layout reads
+/// (wordpress.com's shimmer: 58% of the animation rebuild ms in the REBUILD
+/// census, every tick a full build). A tick that moves only it keeps the
+/// laid-out boxes, and the list is the one a full relayout paints.
+#[test]
+fn a_background_size_animation_paints_each_frame_without_layout() {
+    let (mut engine, view, _server) = load(
+        "<!doctype html><style>body{margin:0}\
+         #b{width:200px;height:100px;background:linear-gradient(red,blue) 0 0/10px 10px;\
+         animation:grow 1s linear infinite}\
+         @keyframes grow{from{background-size:10px 10px}to{background-size:80px 80px}}\
+         </style><div id=b></div><p>a paragraph below</p>",
+    );
+    let (anim0, skip0) = (animation_relayouts(&engine, view), skipped(&engine, view));
+    let mut last = list(&engine, view);
+    const N: u32 = 10;
+    for i in 0..N {
+        frame(&mut engine, view, 16);
+        let now = list(&engine, view);
+        assert_ne!(now, last, "frame {i}: the background size moved with the clock");
+        last = now;
+        assert_eq!(animation_relayouts(&engine, view), anim0, "frame {i}: no animation relayout");
+        assert_eq!(skipped(&engine, view), skip0 + i + 1, "frame {i}: the layout was skipped");
+        let painted = list(&engine, view);
+        assert_eq!(painted, list_by_a_full_relayout(&mut engine, view), "frame {i}");
+    }
+}
+
+/// The same, for a raster tile (`url()`): R1 on #1674 asked for a case beyond the gradient.
+#[test]
+fn a_background_size_animation_of_an_image_tile_paints_each_frame_without_layout() {
+    let (mut engine, view, _server) = load(
+        "<!doctype html><style>body{margin:0}         #b{width:200px;height:100px;background:url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEUlEQVR4nGP4zwAEIOI/kAAAG/ID/VxhF44AAAAASUVORK5CYII=) 0 0/10px 10px;         animation:grow 1s linear infinite}         @keyframes grow{from{background-size:10px 10px}to{background-size:80px 80px}}         </style><div id=b></div><p>a paragraph below</p>",
+    );
+    let (anim0, skip0) = (animation_relayouts(&engine, view), skipped(&engine, view));
+    let mut last = list(&engine, view);
+    for i in 0..10u32 {
+        frame(&mut engine, view, 16);
+        let now = list(&engine, view);
+        assert_ne!(now, last, "frame {i}: the tile size moved with the clock");
+        last = now;
+        assert_eq!(animation_relayouts(&engine, view), anim0, "frame {i}: no animation relayout");
+        assert_eq!(skipped(&engine, view), skip0 + i + 1, "frame {i}: the layout was skipped");
+        assert_eq!(list(&engine, view), list_by_a_full_relayout(&mut engine, view), "frame {i}");
+    }
 }

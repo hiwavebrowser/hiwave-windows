@@ -51,6 +51,21 @@ pub(crate) fn serve(handler: Handler) -> Server {
                     }
                 }
                 let head = String::from_utf8_lossy(&request).to_string();
+                // Read the body too. Closed with a POST's body still unread, the socket is reset
+                // (Windows), and the client sees a network error instead of the answer
+                // (LOAD-WAITS-ON-TIMER-BEACONS: 3 runs in 8 under load).
+                let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(0) + 4;
+                let length = head
+                    .lines()
+                    .find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case("content-length")))
+                    .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while request.len() < header_end + length {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
                 let target = head.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let cookie = head
                     .lines()

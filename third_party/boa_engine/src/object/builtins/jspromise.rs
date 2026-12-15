@@ -632,6 +632,17 @@ impl JsPromise {
         self.then(None, Some(on_rejected), context)
     }
 
+    /// HIWAVE PATCH (promise-mark-handled): marks this promise handled (HTML's "mark as
+    /// handled", `[[PromiseIsHandled]]`) without attaching a reaction: unlike [`catch`], it makes
+    /// no derived promise and runs no page code (no `constructor`, no `@@species`), so a page
+    /// cannot observe or defeat it. A promise already rejected is reported to the host as handled.
+    ///
+    /// [`catch`]: JsPromise::catch
+    #[inline]
+    pub fn mark_as_handled(&self, context: &mut Context) {
+        Promise::mark_as_handled(&self.inner, context);
+    }
+
     /// Schedules a callback to run when the promise is rejected.
     ///
     /// Equivalent to the [`Promise.prototype.finally()`] method.
@@ -1216,7 +1227,7 @@ impl JsPromise {
         }
     }
 
-    #[cfg(feature = "experimental")]
+    // HIWAVE PATCH (shipped-builtins): `Array.fromAsync` awaits through this.
     pub(crate) fn await_native(
         &self,
         continuation: crate::native_function::NativeCoroutine,

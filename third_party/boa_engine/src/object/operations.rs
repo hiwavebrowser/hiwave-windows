@@ -472,12 +472,13 @@ impl JsObject {
             context.vm.frames[frame_index + 1].set_exit_early(true);
         }
 
-        context.vm.host_call_depth += 1;
-        // HIWAVE PATCH (host stack): name this re-entry before the nested run.
-        let host_frame = crate::vm::host_stack::enter(context, self);
-        let result = context.run().consume();
-        crate::vm::host_stack::leave(context, host_frame);
-        context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
+        // HIWAVE PATCH (host stack): count and name this re-entry for the nested run. The guard
+        // undoes both when it drops, on return or while a panic unwinds (the engine catches
+        // panics around its binding calls, above this one).
+        let result = {
+            let mut host = crate::vm::host_stack::HostFrame::enter(context, self);
+            host.run().consume()
+        };
 
         context.vm.pop_frame().js_expect("frame must exist")?;
 
@@ -543,12 +544,13 @@ impl JsObject {
             context.vm.frames[frame_index + 1].set_exit_early(true);
         }
 
-        context.vm.host_call_depth += 1;
-        // HIWAVE PATCH (host stack): name this re-entry before the nested run.
-        let host_frame = crate::vm::host_stack::enter(context, self);
-        let result = context.run().consume();
-        crate::vm::host_stack::leave(context, host_frame);
-        context.vm.host_call_depth = context.vm.host_call_depth.saturating_sub(1);
+        // HIWAVE PATCH (host stack): count and name this re-entry for the nested run. The guard
+        // undoes both when it drops, on return or while a panic unwinds (the engine catches
+        // panics around its binding calls, above this one).
+        let result = {
+            let mut host = crate::vm::host_stack::HostFrame::enter(context, self);
+            host.run().consume()
+        };
 
         context.vm.pop_frame().js_expect("frame must exist")?;
 

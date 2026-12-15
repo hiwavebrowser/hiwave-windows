@@ -1073,7 +1073,7 @@ pub(crate) fn install(runtime: &mut JsRuntime) -> Result<(), JsError> {
             JsValue::String(format!("[{}]", numbers.join(",")))
         }),
     )?;
-    runtime.evaluate_script(include_str!("web_svg_geometry.js")).map(|_| ())
+    runtime.install_script(include_str!("web_svg_geometry.js")).map(|_| ())
 }
 
 #[cfg(test)]

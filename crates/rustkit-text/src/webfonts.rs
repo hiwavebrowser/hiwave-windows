@@ -260,6 +260,13 @@ pub fn generation() -> u64 {
     EPOCH.load(Ordering::Acquire) + LOCAL_GENERATION.with(std::cell::Cell::get)
 }
 
+/// The process-wide part of [`generation`]: changes only when process-wide face state is reset,
+/// not when a thread installs its own set. Anything cached across threads for system families
+/// keys on this.
+pub fn epoch() -> u64 {
+    EPOCH.load(Ordering::Acquire)
+}
+
 /// Invalidate every thread's family-name resolutions.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn bump_generation() {
@@ -281,6 +288,97 @@ pub struct WebFontFace {
     pub weight: u16,
     pub italic: bool,
     pub data: Arc<Vec<u8>>,
+    /// The `unicode-range` the rule declared, as inclusive code point ranges
+    /// ([`parse_unicode_range`]); empty when it declared none (the face is a
+    /// candidate for every character).
+    pub unicode_range: Vec<(u32, u32)>,
+}
+
+/// A `unicode-range` descriptor's value as inclusive code point ranges:
+/// `U+0460-052F`, `U+20B4`, `U+4??` (wildcards). A malformed item is
+/// dropped, not the descriptor; an empty result means "no ranges declared".
+pub fn parse_unicode_range(value: &str) -> Vec<(u32, u32)> {
+    let hex = |h: &str| (!h.is_empty() && h.len() <= 6).then(|| u32::from_str_radix(h, 16).ok()).flatten();
+    value
+        .split(',')
+        .filter_map(|item| {
+            let item = item.trim();
+            let body = item.strip_prefix("U+").or_else(|| item.strip_prefix("u+"))?;
+            let (lo, hi) = match body.split_once('-') {
+                Some((lo, hi)) => (hex(lo)?, hex(hi)?),
+                None if body.contains('?') => {
+                    (hex(&body.replace('?', "0"))?, hex(&body.replace('?', "F"))?)
+                }
+                None => (hex(body)?, hex(body)?),
+            };
+            (lo <= hi).then_some((lo, hi.min(0x10FFFF)))
+        })
+        .collect()
+}
+
+/// The character a run-level selection is made for when none is named: the CSS "first available
+/// font" of a family is its first face whose `unicode-range` includes U+0020 (CSS Fonts 4 §5.4).
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+const FIRST_AVAILABLE: char = ' ';
+
+thread_local! {
+    static PROBE: std::cell::Cell<char> = const { std::cell::Cell::new(FIRST_AVAILABLE) };
+}
+
+/// The character the face lookups on this thread select for: U+0020 outside a [`ProbeScope`].
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+pub fn probe_char() -> char {
+    PROBE.with(|p| p.get())
+}
+
+/// Face lookups (`lookup`, `face_id`, `lookup_descriptor`) made while this is alive select for the first
+/// non-space character of the text being shaped, so a run of CJK text in a family served as a Latin
+/// subset and a CJK subset resolves to the subset that covers it (R1 HOLD 6292996167 on #1738).
+/// Per-character choice inside a mixed run is a follow-up row.
+pub struct ProbeScope(char);
+
+impl ProbeScope {
+    pub fn for_text(text: &str) -> Self {
+        let ch = text.chars().find(|c| !c.is_whitespace()).unwrap_or(FIRST_AVAILABLE);
+        ProbeScope(PROBE.with(|p| p.replace(ch)))
+    }
+}
+
+impl Drop for ProbeScope {
+    fn drop(&mut self) {
+        PROBE.with(|p| p.set(self.0));
+    }
+}
+
+/// CSS Fonts 4 §5.2 reduced to what the loader records: the face set is
+/// matched by style first (an exact italic match beats a mismatched one,
+/// then the nearest weight) across ALL of the family's faces, and
+/// `unicode-range` applies only inside that set (a face that declared none
+/// covers everything). When the matched set does not cover `ch` but another
+/// face of the family does, there is no face: the run falls to the next
+/// family, as Chrome does (pinned 148: a family with no latin 700 renders
+/// bold Latin in the fallback family, not in its latin 400 face). Only when
+/// no face of the family covers `ch` at all (an icon family) does the
+/// matched set stand, as before ranges were kept. `desc` gives a face's
+/// weight, italic and ranges.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux", windows)), allow(dead_code))]
+fn select_by<F>(faces: &[F], weight: u16, italic: bool, ch: char, desc: impl Fn(&F) -> (u16, bool, &[(u32, u32)])) -> Option<&F> {
+    let covers = |f: &F| {
+        let ranges = desc(f).2;
+        ranges.is_empty() || ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&(ch as u32)))
+    };
+    let penalty = |f: &F| {
+        let (w, i, _) = desc(f);
+        let style_penalty: u32 = if i == italic { 0 } else { 10_000 };
+        style_penalty + (w as i32 - weight as i32).unsigned_abs()
+    };
+    let best = faces.iter().map(&penalty).min()?;
+    let mut matched = faces.iter().filter(|f| penalty(f) == best);
+    match matched.clone().find(|f| covers(f)) {
+        Some(face) => Some(face),
+        None if faces.iter().any(&covers) => None,
+        None => matched.next(),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -297,6 +395,8 @@ mod imp {
         /// `content_id` of the bytes `cgfont` was built from.
         id: u64,
         cgfont: CGFont,
+        /// The rule's `unicode-range` (empty: every character).
+        ranges: Vec<(u32, u32)>,
     }
 
     struct Active {
@@ -351,6 +451,7 @@ mod imp {
                 italic: face.italic,
                 id: super::content_id(&face.data),
                 cgfont,
+                ranges: face.unicode_range.clone(),
             });
         }
         with_slot(|active| {
@@ -380,13 +481,12 @@ mod imp {
         with_slot(|active| active.families.contains_key(&key(family)))
     }
 
-    /// CSS Fonts 4 §5.2 reduced to the two axes the loader records: an exact
-    /// italic match beats a mismatched one, then the nearest weight.
+    /// The face a run of `family` is shaped in: `super::select_by` for the
+    /// run's probe character (`super::ProbeScope`; U+0020 outside one), so a family served as
+    /// unicode-range subsets resolves to the subset holding Latin text, not
+    /// to whichever subset was declared first.
     fn select<'a>(faces: &'a [Face], weight: u16, italic: bool) -> Option<&'a Face> {
-        faces.iter().min_by_key(|f| {
-            let style_penalty: u32 = if f.italic == italic { 0 } else { 10_000 };
-            style_penalty + (f.weight as i32 - weight as i32).unsigned_abs()
-        })
+        super::select_by(faces, weight, italic, super::probe_char(), |f| (f.weight, f.italic, f.ranges.as_slice()))
     }
 
     /// The registered face of `family` closest to the requested style.
@@ -545,6 +645,8 @@ mod imp {
         /// `content_id` of the bytes `face` was built from: its `BYTES` entry.
         id: u64,
         face: IDWriteFontFace,
+        /// The rule's `unicode-range` (empty: every character).
+        ranges: Vec<(u32, u32)>,
     }
 
     impl Drop for Face {
@@ -650,7 +752,7 @@ mod imp {
             built
         };
         match face {
-            Some(face) => Some(Face { weight: 0, italic: false, id, face }),
+            Some(face) => Some(Face { weight: 0, italic: false, id, face, ranges: Vec::new() }),
             None => {
                 release(id);
                 None
@@ -678,6 +780,7 @@ mod imp {
                 let Some(mut built) = build(registration, container, &face.data, id) else { continue };
                 built.weight = face.weight;
                 built.italic = face.italic;
+                built.ranges = face.unicode_range.clone();
                 accepted += 1;
                 families.entry(key(&face.family)).or_default().push(built);
             }
@@ -706,11 +809,12 @@ mod imp {
         with_slot(|active| active.families.contains_key(&key(family)))
     }
 
+    /// The face a run of `family` is shaped in: `super::select_by` for the
+    /// run's probe character (`super::ProbeScope`; U+0020 outside one), so a family served as
+    /// unicode-range subsets resolves to the subset holding Latin text, not
+    /// to whichever subset was declared first.
     fn select<'a>(faces: &'a [Face], weight: u16, italic: bool) -> Option<&'a Face> {
-        faces.iter().min_by_key(|f| {
-            let style_penalty: u32 = if f.italic == italic { 0 } else { 10_000 };
-            style_penalty + (f.weight as i32 - weight as i32).unsigned_abs()
-        })
+        super::select_by(faces, weight, italic, super::probe_char(), |f| (f.weight, f.italic, f.ranges.as_slice()))
     }
 
     /// The registered face of `family` closest to the requested style.
@@ -770,6 +874,8 @@ mod imp {
         italic: bool,
         id: u64,
         data: Arc<Vec<u8>>,
+        /// The rule's `unicode-range` (empty: every character).
+        ranges: Vec<(u32, u32)>,
     }
 
     struct Active {
@@ -824,6 +930,7 @@ mod imp {
                 italic: face.italic,
                 id: super::content_id(&face.data),
                 data: face.data.clone(),
+                ranges: face.unicode_range.clone(),
             });
         }
         with_slot(|active| {
@@ -850,11 +957,12 @@ mod imp {
         with_slot(|active| active.families.contains_key(&key(family)))
     }
 
+    /// The face a run of `family` is shaped in: `super::select_by` for the
+    /// run's probe character (`super::ProbeScope`; U+0020 outside one), so a family served as
+    /// unicode-range subsets resolves to the subset holding Latin text, not
+    /// to whichever subset was declared first.
     fn select<'a>(faces: &'a [Face], weight: u16, italic: bool) -> Option<&'a Face> {
-        faces.iter().min_by_key(|f| {
-            let style_penalty: u32 = if f.italic == italic { 0 } else { 10_000 };
-            style_penalty + (f.weight as i32 - weight as i32).unsigned_abs()
-        })
+        super::select_by(faces, weight, italic, super::probe_char(), |f| (f.weight, f.italic, f.ranges.as_slice()))
     }
 
     /// The bytes of this thread's registered face of `family` closest to the requested style.
@@ -929,6 +1037,15 @@ pub struct FaceSet(Option<Arc<(String, Vec<WebFontFace>)>>);
 impl FaceSet {
     pub fn is_empty(&self) -> bool {
         self.0.as_ref().map_or(true, |set| set.1.is_empty())
+    }
+
+    /// The same handed-over set (one `Arc`, or both empty). A set built again with equal faces is not
+    /// the same: false, never a wrong true.
+    pub fn same_as(&self, other: &FaceSet) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || (self.is_empty() && other.is_empty()),
+            _ => self.is_empty() && other.is_empty(),
+        }
     }
 }
 
@@ -1128,6 +1245,7 @@ mod linux_tests {
             weight,
             italic,
             data: Arc::new(AHEM.to_vec()),
+            unicode_range: Vec::new(),
         }
     }
 
@@ -1176,6 +1294,7 @@ mod linux_tests {
             weight: 400,
             italic: false,
             data: Arc::new(vec![0u8; 64]),
+            unicode_range: Vec::new(),
         };
         assert_eq!(install("l2", &[junk]), 0);
         assert!(!is_installed("WebfontsTestJunk"));
@@ -1201,6 +1320,7 @@ mod linux_tests {
                 weight: 400,
                 italic: false,
                 data: Arc::new(bytes.to_vec()),
+                unicode_range: Vec::new(),
             };
             assert_eq!(install(name, &[face]), 0, "{name}");
             assert!(!is_installed(name), "{name}");
@@ -1239,6 +1359,7 @@ mod tests {
             weight,
             italic,
             data: Arc::new(data.to_vec()),
+            unicode_range: Vec::new(),
         }
     }
 
@@ -1276,6 +1397,51 @@ mod tests {
         assert_eq!(ct.family_name(), "Ahem");
     }
 
+    /// WEBFONT-UNICODE-RANGE: Google-Fonts-style subsets, cyrillic-ext
+    /// declared first. A run resolves to the subset covering U+0020 (the
+    /// family's first available font), nearest weight among the covering
+    /// faces; a family whose faces all exclude U+0020 still resolves.
+    #[test]
+    fn a_run_resolves_to_the_subset_whose_unicode_range_covers_it() {
+        let _slot = slot_guard();
+        let subset = |data: &[u8], weight: u16, range: &str| WebFontFace {
+            unicode_range: parse_unicode_range(range),
+            ..face_from("WebfontsTestSubsets", weight, false, data)
+        };
+        let (cyrillic, latin) = ("U+0460-052F, U+1C80-1C88, U+A640-A69F", "U+0000-00FF, U+0131, U+2000-206F");
+        let faces = [
+            subset(AHEM_WOFF, 400, cyrillic),
+            subset(AHEM, 400, latin),
+            subset(AHEM_WOFF2, 700, cyrillic),
+            subset(AHEM_WOFF, 300, latin),
+        ];
+        assert_eq!(install("subsets", &faces), 4);
+        let id = |data: &[u8]| content_id(data);
+        assert_eq!(face_id("WebfontsTestSubsets, serif", 400, false), id(AHEM), "the latin 400 subset");
+        // 700 asked: the weight is matched first (the cyrillic 700 set), and
+        // that set covers no space, so the run falls to the next family as
+        // pinned Chrome 148 does (53.36 px Helvetica Bold, not 80 px Ahem).
+        assert_eq!(face_id("WebfontsTestSubsets", 700, false), 0, "the matched weight does not cover it");
+        assert_eq!(face_id("WebfontsTestSubsets", 600, false), 0, "600 matches the 700 set");
+        assert_eq!(face_id("WebfontsTestSubsets", 300, false), id(AHEM_WOFF), "the latin 300 subset");
+        assert_eq!(lookup_descriptor("WebfontsTestSubsets", 800, false), None);
+
+        // Icons: no face covers U+0020, the family still resolves by weight.
+        install(
+            "icons",
+            &[WebFontFace { unicode_range: parse_unicode_range("U+E000-F8FF"), ..ahem_face("WebfontsTestIcons", 400, false) }],
+        );
+        assert!(lookup("WebfontsTestIcons", 400, false).is_some());
+    }
+
+    #[test]
+    fn unicode_range_values_parse_to_code_point_ranges() {
+        assert_eq!(parse_unicode_range("U+0460-052F, U+20B4, u+4??"), vec![(0x460, 0x52F), (0x20B4, 0x20B4), (0x400, 0x4FF)]);
+        // A malformed item is dropped, the rest kept; a reversed range is dropped.
+        assert_eq!(parse_unicode_range("U+0000-00FF, bogus, U+30-20, U+FEFF"), vec![(0, 0xFF), (0xFEFF, 0xFEFF)]);
+        assert!(parse_unicode_range("").is_empty());
+    }
+
     #[test]
     fn a_family_nobody_declared_does_not_resolve() {
         let _slot = slot_guard();
@@ -1292,6 +1458,7 @@ mod tests {
             weight: 400,
             italic: false,
             data: Arc::new(vec![0u8; 64]),
+            unicode_range: Vec::new(),
         };
         let n = install("t3", &[junk]);
         assert_eq!(n, 0);
@@ -1447,6 +1614,7 @@ mod tests {
             weight: 400,
             italic: false,
             data: Arc::new(vec![0u8; n]),
+            unicode_range: Vec::new(),
         };
         assert_eq!(install("t6", &[short(0), short(11)]), 0);
         assert!(!is_installed("WebfontsTestShort"));
@@ -1482,7 +1650,7 @@ mod windows_registry_tests {
     const AHEM_WOFF2: &[u8] = include_bytes!("../tests/fixtures/Ahem.woff2");
 
     fn face_from(family: &str, weight: u16, italic: bool, data: &[u8]) -> WebFontFace {
-        WebFontFace { family: family.into(), weight, italic, data: Arc::new(data.to_vec()) }
+        WebFontFace { family: family.into(), weight, italic, data: Arc::new(data.to_vec()), unicode_range: Vec::new() }
     }
 
     /// The registry's byte table and loader count are process-wide: one test at a time.
@@ -1611,5 +1779,65 @@ mod windows_registry_tests {
         let first = interned("view-a", AHEM);
         let second = interned("view-b", AHEM_WOFF2);
         assert_ne!(first, second, "two views' different fonts share a face id");
+    }
+}
+
+/// `select_by` on every platform (the registries' own tests run per OS):
+/// the weight and italic are matched over the family first, `unicode-range`
+/// applies only inside the matched set (CSS Fonts 4 §5.2, pinned Chrome 148:
+/// weight 700 and 600 of a family with no latin 700 fall to the next family,
+/// 53.36 px Helvetica Bold, not the latin 400 face). Run by
+/// `cargo test -p rustkit-text --lib select_by_tests`.
+#[cfg(test)]
+mod select_by_tests {
+    use super::*;
+
+    type F = (u16, bool, Vec<(u32, u32)>);
+    fn pick(faces: &[F], weight: u16, ch: char) -> Option<usize> {
+        select_by(faces, weight, false, ch, |f| (f.0, f.1, f.2.as_slice()))
+            .map(|f| faces.iter().position(|g| std::ptr::eq(g, f)).unwrap())
+    }
+
+    #[test]
+    fn range_applies_inside_the_matched_weight_only() {
+        let (cyr, latin) = (vec![(0x460, 0x52F)], vec![(0, 0xFF)]);
+        let faces: Vec<F> = vec![(400, false, cyr.clone()), (400, false, latin.clone()), (700, false, cyr.clone())];
+        assert_eq!(pick(&faces, 400, ' '), Some(1), "the latin 400 subset");
+        assert_eq!(pick(&faces, 700, ' '), None, "the 700 set has no latin: next family");
+        assert_eq!(pick(&faces, 600, ' '), None, "600 matches the 700 set");
+        assert_eq!(pick(&faces, 700, '\u{470}'), Some(2), "the 700 set covers cyrillic");
+        // Every weight has latin: the covering face of the matched weight.
+        let both: Vec<F> = vec![(400, false, latin.clone()), (700, false, latin)];
+        assert_eq!(pick(&both, 600, ' '), Some(1));
+    }
+
+    #[test]
+    fn a_cjk_run_resolves_to_the_cjk_subset_not_the_latin_one() {
+        let (cjk, latin) = (vec![(0x4E00, 0x9FFF)], vec![(0, 0xFF)]);
+        let faces: Vec<F> = vec![(400, false, cjk.clone()), (400, false, latin), (700, false, cjk)];
+        assert_eq!(pick(&faces, 400, '\u{6F22}'), Some(0), "the CJK 400 subset");
+        assert_eq!(pick(&faces, 700, '\u{6F22}'), Some(2), "the CJK 700 subset");
+        assert_eq!(pick(&faces, 400, 'X'), Some(1), "the Latin subset");
+    }
+
+    #[test]
+    fn the_probe_is_the_first_non_space_character_of_the_scope() {
+        assert_eq!(probe_char(), ' ');
+        {
+            let _outer = ProbeScope::for_text("  \u{6F22}\u{5B57}");
+            assert_eq!(probe_char(), '\u{6F22}');
+            {
+                let _blank = ProbeScope::for_text("   ");
+                assert_eq!(probe_char(), ' ', "no non-space character: U+0020");
+            }
+            assert_eq!(probe_char(), '\u{6F22}', "the outer scope is restored");
+        }
+        assert_eq!(probe_char(), ' ');
+    }
+
+    #[test]
+    fn a_family_nothing_of_which_covers_the_space_still_resolves() {
+        let icons: Vec<F> = vec![(400, false, vec![(0xE000, 0xF8FF)]), (700, false, vec![(0xE000, 0xF8FF)])];
+        assert_eq!(pick(&icons, 700, ' '), Some(1));
     }
 }

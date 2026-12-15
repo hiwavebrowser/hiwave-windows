@@ -221,6 +221,49 @@ impl PendingCauses {
     }
 }
 
+/// Desktop content threads write to a synchronous console. Sample routine
+/// detail there, leaving load, resize and the headless measurement tools
+/// intact. The frame logger and the per-document counters see every event.
+pub(crate) fn detail(
+    state: &std::cell::Cell<(Option<std::time::Instant>, u32)>,
+    cause: &'static str,
+    now: std::time::Instant,
+) -> Option<u32> {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if matches!(cause, "initial_load" | "resize")
+        || *ALL.get_or_init(|| std::env::var("HIWAVE_RELAYOUT_LOG").is_ok_and(|v| v == "1"))
+        || super::frame_log::enabled()
+    {
+        return Some(0);
+    }
+    sample_detail(state, now)
+}
+
+fn sample_detail(
+    state: &std::cell::Cell<(Option<std::time::Instant>, u32)>,
+    now: std::time::Instant,
+) -> Option<u32> {
+    let (last, omitted) = state.get();
+    if last.is_some_and(|at| now.saturating_duration_since(at).as_secs() == 0) {
+        state.set((last, omitted.saturating_add(1)));
+        None
+    } else {
+        state.set((Some(now), 0));
+        Some(omitted)
+    }
+}
+
+#[test]
+fn routine_detail_counts_omitted_relayouts() {
+    let state = std::cell::Cell::default();
+    let now = std::time::Instant::now();
+    assert_eq!(sample_detail(&state, now), Some(0));
+    for _ in 0..60 {
+        assert_eq!(sample_detail(&state, now), None);
+    }
+    assert_eq!(sample_detail(&state, now + std::time::Duration::from_secs(1)), Some(60));
+}
+
 /// A view's relayouts since its current document was committed, by cause.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RelayoutStats {
@@ -237,9 +280,20 @@ pub struct RelayoutStats {
     /// Relayouts that kept the laid-out tree: the build changed only what
     /// is painted, so the layout pass was skipped.
     pub layouts_skipped: u32,
+    /// Synchronous reads that laid out only the resized block.
+    pub block_resizes: u64,
+    /// Published frames with background commands patched in the retained list.
+    pub background_patches: u64,
+    /// Measured edits with a new hit-test tree and the same display list.
+    pub lists_reused: u64,
     /// Animation frames painted without a relayout (LAT2): every value
     /// the frame moved was paint, copied onto the laid-out boxes.
     pub animation_frames_painted: u32,
+    /// Display lists built again over the same boxes for an element scroll,
+    /// a canvas that drew or a scrollbar's hover (`relist_after_element_scroll`).
+    pub relists: u32,
+    /// Element scrolls published by replacing only the scroller's command range.
+    pub panel_edits: u32,
     /// Time spent in them: the restyle, the patch and the display list
     /// (the commit to the presenter is not counted).
     pub animation_paint_ms: f64,
@@ -252,6 +306,11 @@ pub struct RelayoutStats {
     /// LAT19: reads after a paint-only Web Animations write answered from
     /// an animation frame over the published boxes instead of a build.
     pub forced_frames: u64,
+    /// REBUILD-AUDIT-READS: reads of computed style alone after a write, answered from a
+    /// style-only build (the cascade, no layout pass) instead of a forced layout, and their
+    /// time in milliseconds. Not in `forced_layouts` or `forced_ms`.
+    pub forced_styles: u64,
+    pub forced_style_ms: f64,
     /// Their time in milliseconds (LAT7; LAT1's sizing input).
     pub forced_ms: f64,
     /// Time spent in them, layout and the paint it ends with.
@@ -422,6 +481,10 @@ pub(crate) struct StageTimer {
 }
 
 pub(crate) fn time_stage(stage: Stage) -> StageTimer {
+    // P4 work counters: every style build is timed as a build stage.
+    if matches!(stage, Stage::Build) {
+        crate::work_counters::count(|c| c.style_recalcs += 1);
+    }
     StageTimer {
         stage,
         started: std::time::Instant::now(),

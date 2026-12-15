@@ -13,6 +13,9 @@ rustkit-html = { path = "../rustkit-html" }
 # String interning
 string_cache = "0.8"
 
+# Multipart boundaries
+rand = { workspace = true }
+
 # Error handling
 thiserror = "1.0"
 
@@ -21,7 +24,6 @@ tracing = "0.1"
 
 # URL handling
 url = "2.5"
-urlencoding = "2.1"
 
 # Image support
 rustkit-image = { path = "../rustkit-image" }

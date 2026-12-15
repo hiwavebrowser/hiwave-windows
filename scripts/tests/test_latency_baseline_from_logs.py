@@ -38,7 +38,7 @@ LOG = f"""   Compiling something v0.1.0
 2026-11-05T02:00:01.500000Z  INFO relayout{{id=EngineViewId(2) view_id=EngineViewId(2)}}:relayout{{id=EngineViewId(2)}}: rustkit_engine: relayout cause=hover_or_focus causes={{hover_or_focus:1}} mutations={{}} tree_reused=false took_ms=200.0 build_ms=50.0 layout_ms=40.0 display_list_ms=1.0 snapshot_ms=0.0 render_ms=0.0 layout_skipped=false dirty_nodes=0 would_path=full full_reason=no_dom_record restyle_miss="a rule reads the pseudo-class beyond the element's subtree" id=EngineViewId(2)
 2026-11-05T02:00:01.500100Z  WARN rustkit_engine::wgate: Content thread hold entry=move ms=201 build_ms=50.0 layout_ms=40.0 display_list_ms=1.0 snapshot_ms=0.0 render_ms=0.0 script_ms=0.0 other_ms=110.0
 2026-11-05T02:00:02.000000Z  WARN rustkit_engine: Image over the subresource budget; rendering without it url=https://img.a.example/x.png?sig=1
-2026-11-05T02:00:03.000000Z  WARN rustkit_engine: Script stopped at the script budget source=timers elapsed_ms=5005 late_ms=0
+2026-11-05T02:00:03.000000Z  WARN rustkit_engine: Script stopped at the live stop source=timers elapsed_ms=5005 late_ms=0
 2026-11-05T02:00:04.000000Z  INFO hiwave: Navigating content to: https://b.example/next?q=1
 2026-11-05T02:00:04.000100Z  WARN rustkit_engine: Script stopped at the script budget source=event:pointermove elapsed_ms=0 late_ms=0
 2026-11-05T02:00:04.000200Z  WARN rustkit_engine: Script stopped at the script budget source=event:mouseleave elapsed_ms=0 late_ms=0

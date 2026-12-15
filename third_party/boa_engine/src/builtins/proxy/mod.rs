@@ -27,7 +27,6 @@ use crate::{
             CallValue, InternalMethodPropertyContext, InternalObjectMethods,
             ORDINARY_INTERNAL_METHODS, is_compatible_property_descriptor,
         },
-        shape::slot::SlotAttributes,
     },
     property::{PropertyDescriptor, PropertyKey},
     realm::Realm,
@@ -469,7 +468,7 @@ pub(crate) fn proxy_exotic_get_own_property(
     key: &PropertyKey,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<Option<PropertyDescriptor>> {
-    context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+    context.set_not_cacheable(); // HIWAVE PATCH (ic-proto-chain)
 
     // 1. Let handler be O.[[ProxyHandler]].
     // 2. If handler is null, throw a TypeError exception.
@@ -594,7 +593,7 @@ pub(crate) fn proxy_exotic_define_own_property(
     desc: PropertyDescriptor,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
-    context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+    context.set_not_cacheable(); // HIWAVE PATCH (ic-proto-chain)
 
     // 1. Let handler be O.[[ProxyHandler]].
     // 2. If handler is null, throw a TypeError exception.
@@ -706,7 +705,7 @@ pub(crate) fn proxy_exotic_has_property(
     key: &PropertyKey,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
-    context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+    context.set_not_cacheable(); // HIWAVE PATCH (ic-proto-chain)
 
     // 1. Let handler be O.[[ProxyHandler]].
     // 2. If handler is null, throw a TypeError exception.
@@ -798,7 +797,7 @@ pub(crate) fn proxy_exotic_get(
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<JsValue> {
     // Proxy object can't be cached.
-    context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+    context.set_not_cacheable(); // HIWAVE PATCH (ic-proto-chain)
 
     // 1. Let handler be O.[[ProxyHandler]].
     // 2. If handler is null, throw a TypeError exception.
@@ -868,7 +867,7 @@ pub(crate) fn proxy_exotic_set(
     receiver: JsValue,
     context: &mut InternalMethodPropertyContext<'_>,
 ) -> JsResult<bool> {
-    context.slot().attributes |= SlotAttributes::NOT_CACHEABLE;
+    context.set_not_cacheable(); // HIWAVE PATCH (ic-proto-chain)
 
     // 1. Let handler be O.[[ProxyHandler]].
     // 2. If handler is null, throw a TypeError exception.

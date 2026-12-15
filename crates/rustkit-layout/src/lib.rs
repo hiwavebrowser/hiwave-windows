@@ -21,6 +21,7 @@ pub mod fragment;
 pub mod grid;
 pub mod incremental;
 pub mod images;
+pub mod hashers;
 pub mod intrinsic_cache;
 pub mod layout_memo;
 pub mod margin_collapse;
@@ -28,6 +29,10 @@ pub mod multicol;
 pub mod path_data;
 pub mod scroll;
 pub mod table;
+mod pass_memo;
+mod retained_text;
+mod panel;
+pub use panel::PaintCommands;
 pub mod text;
 mod text_memo;
 
@@ -49,6 +54,8 @@ mod flex_resolve_tests;
 mod float_line_wrap_tests;
 #[cfg(test)]
 mod text_memo_step_tests;
+#[cfg(test)]
+mod text_relayout_memo_tests;
 #[cfg(test)]
 mod float_in_items_unit_tests;
 
@@ -109,10 +116,17 @@ mod sizing_equivalence_tests;
 mod table_layout_tests;
 
 #[cfg(test)]
+mod grid_item_collapse_tests;
+#[cfg(test)]
 mod own_context_collapse_tests;
 
 #[cfg(test)]
 mod clip_rect_unit_tests;
+
+#[cfg(test)]
+mod word_shape_cache_tests;
+#[cfg(test)]
+mod wrapped_inline_align_unit_tests;
 
 pub use flex::{layout_flex_container, Axis, FlexItem, FlexLine};
 pub use forms::{
@@ -182,9 +196,10 @@ pub enum LayoutError {
 thread_local! {
     /// Memo for [`normal_line_height`]: shaping a probe glyph per box per layout
     /// pass showed up as real time, and the answer only depends on the font.
+    /// HASHER-SWAP: keyed by a font family string, so seeded.
     static NORMAL_LINE_HEIGHT_CACHE: std::cell::RefCell<
-        std::collections::HashMap<(String, u32, u16, u8), f32>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
+        crate::hashers::SeededMap<(String, u32, u16, u8), f32>,
+    > = std::cell::RefCell::new(crate::hashers::SeededMap::default());
 }
 
 /// The font's own `line-height: normal`, in px, matching Blink's model:
@@ -997,7 +1012,7 @@ pub enum Position {
 pub use rustkit_css::{Clear, Float};
 
 /// Offset values for positioned elements.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PositionOffsets {
     pub top: Option<f32>,
     pub right: Option<f32>,
@@ -1010,6 +1025,19 @@ pub struct PositionOffsets {
 pub struct FloatExclusion {
     pub rect: Rect,
     pub float_type: Float,
+}
+
+/// INLINE-MID-LINE: the line a non-atomic inline starts on, handed down by
+/// the block's inline loop (CSS2 §9.4.2: an inline box is split across line
+/// boxes). `left` and `width` are the line box's absolute left edge and
+/// width, `line_top` its absolute top, and `pen` how far along it the inline
+/// starts. Lines after the first start at `left`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InlineFlow {
+    pub left: f32,
+    pub width: f32,
+    pub line_top: f32,
+    pub pen: f32,
 }
 
 /// Float context for tracking float exclusions.
@@ -1627,7 +1655,7 @@ impl Dimensions {
 }
 
 /// Type of layout box.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BoxType {
     /// Block-level box.
     Block,
@@ -1769,7 +1797,7 @@ fn list_box_row_height(font_size: f32) -> f32 {
 }
 
 /// Stacking context for z-index ordering.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StackingContext {
     /// Z-index value (0 for auto).
     pub z_index: i32,
@@ -1993,6 +2021,43 @@ fn is_zero_length(l: &Length) -> bool {
     }
 }
 
+/// Layout snapshots share the large computed style until a pass actually
+/// changes it. The saved pre-layout tree must never observe those writes.
+#[derive(Clone, PartialEq)]
+pub struct LayoutStyle(std::sync::Arc<ComputedStyle>);
+
+impl From<ComputedStyle> for LayoutStyle {
+    fn from(style: ComputedStyle) -> Self {
+        Self(std::sync::Arc::new(style))
+    }
+}
+
+impl From<Box<ComputedStyle>> for LayoutStyle {
+    fn from(style: Box<ComputedStyle>) -> Self {
+        Self(style.into())
+    }
+}
+
+impl std::ops::Deref for LayoutStyle {
+    type Target = ComputedStyle;
+
+    fn deref(&self) -> &ComputedStyle {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LayoutStyle {
+    fn deref_mut(&mut self) -> &mut ComputedStyle {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl std::fmt::Debug for LayoutStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
 /// A layout box in the layout tree.
 #[derive(Debug, Clone)]
 pub struct LayoutBox {
@@ -2000,10 +2065,8 @@ pub struct LayoutBox {
     pub box_type: BoxType,
     /// Computed dimensions.
     pub dimensions: Dimensions,
-    /// Computed style. Boxed: a style is ~1.5 KB, and a layout box is moved
-    /// by value many times while the tree is built (returns, `Vec` pushes
-    /// and regrowth), so an inline style made every move a ~2 KB copy.
-    pub style: Box<ComputedStyle>,
+    /// Shared across snapshots, copied on the first write.
+    pub style: LayoutStyle,
     /// Child boxes.
     pub children: Vec<LayoutBox>,
     /// CSS position property.
@@ -2031,7 +2094,8 @@ pub struct LayoutBox {
     /// Identity of the originating DOM element, or `None` for anonymous and
     /// text boxes (which have no element and are excluded from oracle joins).
     /// Kept in lockstep with `element_id`; see `ElementIdentity`.
-    pub identity: Option<Box<ElementIdentity>>,
+    /// Tree snapshots share the selector path and tag until a rename or renumber.
+    pub identity: Option<std::sync::Arc<ElementIdentity>>,
     /// Resolved `href` when this box came from an `<a href>`. Hit testing
     /// reports the nearest such ancestor so a click on a link's text (or on
     /// an image inside it) navigates, without the hit path needing DOM
@@ -2070,6 +2134,16 @@ pub struct LayoutBox {
     /// visual line" — a mid-line first fragment must never be re-aligned
     /// as if it owned its whole line.
     pub text_flow_first_offset: Option<f32>,
+    /// INLINE-MID-LINE: set by a block's inline loop just before it lays out
+    /// a non-atomic inline, so the inline's text can start at the current
+    /// pen position and wrap at the line box's width (`layout_inline`).
+    /// Taken (cleared) by the layout that reads it.
+    pub(crate) inline_flow: Option<InlineFlow>,
+    /// INLINE-MID-LINE: what an inline laid out with `inline_flow` left
+    /// behind when its content wrapped: `(line boxes it spans, absolute x
+    /// where its last line ends, the last wrapped run's line height)`.
+    /// `None` when it stayed on one line (or was not laid out in flow).
+    pub(crate) inline_flow_end: Option<(usize, f32, f32)>,
     /// Set by the parent before it lays this box out: the parent's height
     /// depends on its content, so a percentage `height` here computes to
     /// `auto` (CSS 2.1 §10.5) instead of taking the viewport fallback. Only
@@ -2302,9 +2376,21 @@ struct StickyScrollport {
     rect: Rect,
 }
 
+/// The result of an inline box's last-line baseline search.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LineBaseline {
+    /// A baseline at this absolute y.
+    At(f32),
+    /// The search reached a block-flow scroll container: the box has no
+    /// line baseline and stops looking in earlier content.
+    Stop,
+    /// Nothing in this subtree carries a baseline.
+    None,
+}
+
 impl LayoutBox {
     /// Create a new layout box.
-    pub fn new(box_type: BoxType, style: impl Into<Box<ComputedStyle>>) -> Self {
+    pub fn new(box_type: BoxType, style: impl Into<LayoutStyle>) -> Self {
         Self {
             box_type,
             dimensions: Dimensions::default(),
@@ -2328,6 +2414,8 @@ impl LayoutBox {
             node_id: None,
             text_lines: None,
             text_flow_first_offset: None,
+            inline_flow: None,
+            inline_flow_end: None,
             percent_height_is_auto: false,
             children_laid_at: None,
             abspos_cb_hint: None,
@@ -2664,7 +2752,18 @@ impl LayoutBox {
     /// has neither. Callers must NOT call this for anonymous or text boxes.
     pub fn set_identity(&mut self, identity: ElementIdentity) {
         self.element_id = Some(identity.element_id);
-        self.identity = Some(Box::new(identity));
+        self.identity = Some(std::sync::Arc::new(identity));
+    }
+
+    /// Renumber one element without changing an earlier snapshot. Anonymous
+    /// boxes retain their lack of an identity.
+    pub fn renumber(&mut self, number: usize) {
+        if let Some(identity) = &mut self.identity {
+            if identity.element_id != number {
+                std::sync::Arc::make_mut(identity).element_id = number;
+            }
+            self.element_id = Some(number);
+        }
     }
 
     /// Get the originating element's identity, if this box came from an element.
@@ -2757,14 +2856,51 @@ impl LayoutBox {
         // box starts: `(line_count - 1) * line_height`, the largest over the
         // wrapped descendants. `reach` is the bottom of the last line box.
         // `frags` collects the horizontal extents only.
-        fn collect(b: &LayoutBox, frags: &mut Vec<Rect>, drop: &mut f32, reach: &mut f32) {
+        //
+        // A run laid out mid-line (INLINE-MID-LINE) can start on a later line
+        // than the inline's first, after a run before it wrapped, so its
+        // drop is counted from the top of the inline's first run, not its own.
+        //
+        // `skip` is how far the first run's leading EMPTY lines reach below the inline's top: a
+        // run that starts with a forced break at a line end (pre-wrap `1 2 3<span>\n4 5\n</span>`)
+        // has a zero-width fragment on that line, and Chrome's union skips empty rects
+        // (SPAN-UNION-SKIPS-EMPTY: 40 for the span's `4` and `5` lines, where counting the empty
+        // first line gave 60). Empty fragments add nothing horizontally either.
+        fn collect(
+            b: &LayoutBox,
+            frags: &mut Vec<Rect>,
+            drop: &mut f32,
+            reach: &mut f32,
+            top: &mut Option<f32>,
+            skip: &mut Option<f32>,
+        ) {
+            let first_run = matches!(b.box_type, BoxType::Text(_)) && top.is_none();
+            if matches!(b.box_type, BoxType::Text(_)) {
+                top.get_or_insert(b.dimensions.content.y);
+            }
             if let Some(f) = b.text_line_fragments() {
+                let content = b.dimensions.content;
+                let first_top = top.unwrap_or(content.y);
                 if f.len() > 1 {
-                    let content = b.dimensions.content;
-                    let line_height = content.height / f.len() as f32;
-                    *drop = drop.max((f.len() as f32 - 1.0) * line_height);
+                    // The lines step by the run's pitch where SET2 gave it one (the strut union,
+                    // taller than the run's own line-height); the last line is only the run's
+                    // own, so the average of the content height undercounts the drop
+                    // (WRAPPED-SPAN-STRUT: 58.07 for Chrome's 59.375). A run that starts mid-line
+                    // drops by its offset below the first fragment too (INLINE-MID-LINE).
+                    let line_height = b.text_line_pitch.unwrap_or(content.height / f.len() as f32);
+                    let below = (content.y - first_top).max(0.0);
+                    *drop = drop.max(below + (f.len() as f32 - 1.0) * line_height);
                     *reach = reach.max(content.y + content.height);
-                    frags.extend(f);
+                    if first_run {
+                        // One `line_height` per leading empty fragment: they are forced-break
+                        // lines of this run, each one pitch tall. A run whose lines differ in
+                        // height (a taller inline inside one) would need the fragments' own tops.
+                        let lead = f.iter().take_while(|r| r.width <= 0.0).count();
+                        if lead < f.len() {
+                            *skip = Some(lead as f32 * line_height);
+                        }
+                    }
+                    frags.extend(f.into_iter().filter(|r| r.width > 0.0));
                 }
             }
             // Descend through inline formatting only. A block descendant has
@@ -2773,7 +2909,7 @@ impl LayoutBox {
             // too-wide rect instead of removing a too-small one.
             for c in &b.children {
                 if matches!(c.box_type, BoxType::Inline | BoxType::Text(_)) {
-                    collect(c, frags, drop, reach);
+                    collect(c, frags, drop, reach, top, skip);
                 }
             }
         }
@@ -2781,7 +2917,8 @@ impl LayoutBox {
         let mut frags = Vec::new();
         let mut drop = 0.0f32;
         let mut reach = f32::NEG_INFINITY;
-        collect(self, &mut frags, &mut drop, &mut reach);
+        let mut skip = None;
+        collect(self, &mut frags, &mut drop, &mut reach, &mut None, &mut skip);
         if frags.is_empty() {
             return None;
         }
@@ -2811,6 +2948,22 @@ impl LayoutBox {
         // `pre > code`'s width by 1.5e-5px — nothing, but a second rect whose
         // unextended axes are merely almost the first one gives every reader
         // a difference to explain, and this one is avoidable.
+        // An inline whose own fragment is empty (it sits at a line end, its text after a forced
+        // break) is not part of Chrome's union: the rect starts at its first non-empty line and
+        // spans only its fragments (SPAN-UNION-SKIPS-EMPTY).
+        if bb.width <= 0.0 {
+            if let Some(skip) = skip.filter(|s| *s > 0.0) {
+                let left = frags.iter().map(|f| f.x).fold(f32::INFINITY, f32::min);
+                let right = frags.iter().map(|f| f.right()).fold(f32::NEG_INFINITY, f32::max);
+                return Some(Rect {
+                    x: left,
+                    y: bb.y + skip,
+                    width: right - left,
+                    height: bb.height + drop - skip,
+                });
+            }
+        }
+
         let mut left = bb.x;
         let mut right = bb.right();
         let mut widened = false;
@@ -3053,11 +3206,14 @@ impl LayoutBox {
                     flex::layout_flex_container(self, &self.dimensions.clone());
                 } else if self.style.display.is_grid() {
                     self.layout_block_with_definite_height(containing_block, definite_height);
-                    // Grid layout is applied to children
-                    grid::layout_grid_container(
+                    // Grid layout is applied to children, at the height a
+                    // percentage resolved to in the pass above (recorded as
+                    // the base its children were laid out against).
+                    grid::layout_grid_container_at_percent_height(
                         self,
                         self.dimensions.content.width,
                         self.dimensions.content.height,
+                        self.children_laid_at.map(|(_, h)| h),
                     );
                 } else {
                     self.layout_block_with_definite_height(containing_block, definite_height);
@@ -3143,34 +3299,54 @@ impl LayoutBox {
         d.content.x = containing_block.content.x + d.margin.left + d.border.left + d.padding.left;
         d.content.y = containing_block.content.y + containing_block.content.height;
 
+        // `width` / `height` do not apply to a non-replaced inline (CSS 2
+        // §10.3.1, §10.6.1): its box is its content, whatever they say
+        // (Chrome 148; INLINE-SIZE-IGNORED). Only a box whose display IS
+        // `inline` and is not replaced drops them: an atomic inline keeps
+        // them, and so do the replaced elements built as inline boxes here
+        // (`<iframe>` with nested contexts off, `<object>`, `<embed>`; #1444
+        // R1: they kept their CSS size in Chrome and on develop).
+        let replaced = self
+            .identity
+            .as_ref()
+            .is_some_and(|i| matches!(i.tag.as_str(), "iframe" | "object" | "embed"));
+        let sized = self.style.display != rustkit_css::Display::Inline || replaced;
         // Check for explicit CSS width first
-        let explicit_width = match self.style.width {
-            Length::Px(px) if px > 0.0 => Some(px),
-            Length::Percent(pct) if pct > 0.0 => Some(pct / 100.0 * container_width),
-            Length::Em(em) if em > 0.0 => {
-                let font_size = match self.style.font_size {
-                    Length::Px(px) => px,
-                    _ => 16.0,
-                };
-                Some(em * font_size)
+        let explicit_width = if !sized {
+            None
+        } else {
+            match self.style.width {
+                Length::Px(px) if px > 0.0 => Some(px),
+                Length::Percent(pct) if pct > 0.0 => Some(pct / 100.0 * container_width),
+                Length::Em(em) if em > 0.0 => {
+                    let font_size = match self.style.font_size {
+                        Length::Px(px) => px,
+                        _ => 16.0,
+                    };
+                    Some(em * font_size)
+                }
+                _ => None,
             }
-            _ => None,
         };
 
         // Check for explicit CSS height
-        let explicit_height = match self.style.height {
-            Length::Px(px) if px > 0.0 => Some(px),
-            Length::Percent(pct) if pct > 0.0 && containing_block.content.height > 0.0 => {
-                Some(pct / 100.0 * containing_block.content.height)
+        let explicit_height = if !sized {
+            None
+        } else {
+            match self.style.height {
+                Length::Px(px) if px > 0.0 => Some(px),
+                Length::Percent(pct) if pct > 0.0 && containing_block.content.height > 0.0 => {
+                    Some(pct / 100.0 * containing_block.content.height)
+                }
+                Length::Em(em) if em > 0.0 => {
+                    let font_size = match self.style.font_size {
+                        Length::Px(px) => px,
+                        _ => 16.0,
+                    };
+                    Some(em * font_size)
+                }
+                _ => None,
             }
-            Length::Em(em) if em > 0.0 => {
-                let font_size = match self.style.font_size {
-                    Length::Px(px) => px,
-                    _ => 16.0,
-                };
-                Some(em * font_size)
-            }
-            _ => None,
         };
 
         // Layout inline children sequentially
@@ -3180,10 +3356,77 @@ impl LayoutBox {
         let mut max_height = 0.0f32;
         let mut seam: Option<SeamEdge> = None;
 
+        // INLINE-MID-LINE (CSS2 §9.4.2): laid out on a line the block's
+        // inline loop described, the inline's text starts at the pen and
+        // wraps at the line box's width, and what follows a wrapped run
+        // starts where that run's last line ends. Without it a span that did
+        // not fit the rest of the line was moved whole to the next line
+        // (`<b>Lead</b> <span>long text</span>` one line taller than Chrome),
+        // and a run after a wrapped child started every line at the cursor.
+        let flow = self.inline_flow.take();
+        self.inline_flow_end = None;
+        let start_pen = flow.map_or(0.0, |f| self.dimensions.content.x - f.left);
+        let mut pen = start_pen;
+        let mut line_top = flow.map_or(0.0, |f| f.line_top);
+        let mut spanned = 1usize;
+        let mut last_lh = 0.0f32;
+        let mut first_line_end: Option<f32> = None;
+
         for child in &mut self.children {
             // Cross-node shaping inside the inline (`seam_kern`).
-            cursor_x += Self::seam_kern(seam.as_ref(), Self::seam_edge(child, false).as_ref());
+            let kern = Self::seam_kern(seam.as_ref(), Self::seam_edge(child, false).as_ref());
+            cursor_x += kern;
             seam = Self::seam_edge(child, true);
+            if let Some(f) = flow {
+                pen += kern;
+                let mut cb = self.dimensions.clone();
+                cb.content.x = f.left + pen;
+                cb.content.y = line_top;
+                cb.content.width = available_width;
+                cb.content.height = 0.0;
+                if Self::text_splits_inline(child, pen) && child.text_single_line_width() > f.width - pen + 0.01 {
+                    let mut line_cb = cb.clone();
+                    line_cb.content.x = f.left;
+                    line_cb.content.width = f.width;
+                    let (n, last_w) =
+                        child.layout_text_in_flow(&line_cb, line_top, pen, &FloatContext::new(), (0.0, f.width));
+                    if n > 1 {
+                        let first = child.text_lines.as_ref().and_then(|l| l.first()).map_or(0.0, |l| l.width);
+                        first_line_end.get_or_insert(pen + first);
+                        let lh = child.get_line_height();
+                        spanned += n - 1;
+                        line_top += (n - 1) as f32 * lh;
+                        last_lh = lh;
+                        pen = last_w;
+                    } else {
+                        pen += last_w;
+                    }
+                    cursor_x = pen - start_pen;
+                    continue;
+                }
+                if matches!(child.box_type, BoxType::Inline)
+                    && child.style.display == rustkit_css::Display::Inline
+                {
+                    child.inline_flow = Some(InlineFlow { left: f.left, width: f.width, line_top, pen });
+                }
+                child.layout_with_definite_height(&cb, 0.0);
+                if matches!(child.position, Position::Absolute | Position::Fixed) {
+                    continue;
+                }
+                match child.inline_flow_end {
+                    Some((n, end, lh)) => {
+                        let d = &child.dimensions;
+                        first_line_end.get_or_insert(d.content.x - f.left + d.content.width);
+                        spanned += n - 1;
+                        line_top += (n - 1) as f32 * lh;
+                        last_lh = lh;
+                        pen = end - f.left;
+                    }
+                    None => pen += child.dimensions.margin_box().width,
+                }
+                cursor_x = pen - start_pen;
+                continue;
+            }
             let mut cb = self.dimensions.clone();
             cb.content.x = self.dimensions.content.x + cursor_x;
             cb.content.width = available_width; // Pass parent's available width
@@ -3206,8 +3449,18 @@ impl LayoutBox {
         // 1. Use explicit CSS width if specified
         // 2. Otherwise use computed width from children
         // 3. Ensure minimum width for padding/border contribution
+        let wrapped_in_flow = flow.filter(|_| spanned > 1);
+        if let Some(f) = wrapped_in_flow {
+            let d = &self.dimensions;
+            let right = d.padding.right + d.border.right + d.margin.right;
+            self.inline_flow_end = Some((spanned, f.left + pen + right, last_lh));
+        }
         let computed_width = if let Some(w) = explicit_width {
             w
+        } else if let (Some(_), Some(end)) = (wrapped_in_flow, first_line_end) {
+            // The box is its FIRST fragment, as the block-path text it
+            // replaces was; `inline_fragment_union` adds the others.
+            (end - start_pen).max(0.0)
         } else if cursor_x > 0.0 {
             cursor_x
         } else {
@@ -3369,7 +3622,8 @@ impl LayoutBox {
             } else {
                 f32::INFINITY
             };
-            let shaper = TextShaper::new();
+            // Lines fit with their spacing (LETTER-SPACING-BREAK).
+            let shaper = TextShaper::new().with_spacing(letter_spacing, word_spacing);
             let chain = FontFamilyChain::from_css_value(&self.style.font_family);
             if let Ok(lines) = shaper.wrap_text_white_space(
                 &text,
@@ -3387,20 +3641,19 @@ impl LayoutBox {
                 // still line-box text: the break character must not reach
                 // the single-line path's measurement.
                 if lines.len() > 1 || has_segment_breaks {
-                    // Known phase-1 gap: wrap_text shapes without letter/word-
-                    // spacing, so spaced text may break slightly late. Ledgered.
-                    //
                     // IFC Slice A: alignment is a property of the LINE, owned
                     // by the parent's apply_text_align_offset — leaves never
                     // self-align (x_offset stays 0 here; the parent pass sets
                     // per-line offsets). Two alignment sources meant mixed
                     // runs double-shifted or half-shifted depending on which
                     // path a child happened to take.
+                    // Each line's width is its spaced width, as on the in-flow path: it is
+                    // what the parent's `text-align` pass aligns (LETTER-SPACING-BREAK).
                     let text_lines: Vec<TextLine> = lines
                         .iter()
                         .map(|l| TextLine {
                             text: l.text(),
-                            width: l.width,
+                            width: shaper.spaced_width(l),
                             x_offset: 0.0,
                             justify_space: 0.0,
                         })
@@ -3503,7 +3756,46 @@ impl LayoutBox {
         }
         let mut out = None;
         walk(inline, container_left, &mut out);
-        out
+        // Laid out in flow (INLINE-MID-LINE), the inline knows how many line
+        // boxes it spans and where its last line ends, across ALL its wrapped
+        // runs; the last run alone undercounts when two of them wrap. The
+        // pitch still comes from the last run (SET2 writes it there).
+        match inline.inline_flow_end {
+            Some((n, end, lh)) => Some((n, (end - container_left).max(0.0), out.map_or(lh, |o| o.2))),
+            None => out,
+        }
+    }
+
+    /// PRE-WRAP-NEWLINE-AT-INLINE-END: whether `b`, a non-atomic inline in the flow, ends with a
+    /// preserved newline (its last content is text whose `white-space` keeps newlines and which
+    /// ends with one, at any depth). That newline ends the line, so the content after the inline
+    /// starts the next line box, as after a `<br>` (Chrome 148:
+    /// `1 2 3<span>\n4 5\n</span>6 7 8` under pre-wrap is 123 / 45 / 678). With nothing after it,
+    /// it adds no line. PRE-WRAP-NEWLINE-BEFORE-INLINE: a text run in the flow that ends with one
+    /// ends the line the same way (`1 2\n<span>4</span>6 7 8` under pre-wrap is 12 / 4678; the run
+    /// kept the line open when it had room).
+    fn inline_ends_with_preserved_newline(b: &LayoutBox) -> bool {
+        fn ends(b: &LayoutBox) -> bool {
+            match &b.box_type {
+                BoxType::Text(text) => {
+                    matches!(
+                        b.style.white_space,
+                        rustkit_css::WhiteSpace::Pre
+                            | rustkit_css::WhiteSpace::PreWrap
+                            | rustkit_css::WhiteSpace::PreLine
+                            | rustkit_css::WhiteSpace::BreakSpaces
+                    ) && text.ends_with('\n')
+                }
+                BoxType::Inline => b.children.last().is_some_and(ends),
+                _ => false,
+            }
+        }
+        let in_flow = match b.box_type {
+            BoxType::Inline => b.style.display == rustkit_css::Display::Inline,
+            BoxType::Text(_) => true,
+            _ => false,
+        };
+        in_flow && !matches!(b.position, Position::Absolute | Position::Fixed) && ends(b)
     }
 
     /// Whether a text child that does NOT fit the remaining line space
@@ -3630,7 +3922,9 @@ impl LayoutBox {
             _ => 16.0,
         };
 
-        let shaper = TextShaper::new();
+        // Lines fit with their spacing (LETTER-SPACING-BREAK).
+        let (letter, word) = style_spacing_px(&self.style, font_size);
+        let shaper = TextShaper::new().with_spacing(letter, word);
         let chain = FontFamilyChain::from_css_value(&self.style.font_family);
         // A run that starts at an inline cursor past the line start says so
         // explicitly: with a zero-wide container the first and full budgets
@@ -3728,7 +4022,7 @@ impl LayoutBox {
                 .enumerate()
                 .map(|(i, l)| TextLine {
                     text: l.text(),
-                    width: l.width,
+                    width: shaper.spaced_width(l),
                     x_offset: if i == 0 {
                         first_left + first_line_offset
                     } else {
@@ -4097,6 +4391,26 @@ impl LayoutBox {
             + self.dimensions.padding.top;
         self.dimensions.content.width = width;
         self.dimensions.content.height = height;
+        self.layout_replaced_overlay();
+    }
+
+    /// A replaced box's only children are a media element's controls (MEDIA-AVF M1
+    /// step 5, a user-agent shadow tree): they are laid out as blocks in its content
+    /// box, which is final, and never size it. A later move of the box moves them
+    /// (`shift_subtree`).
+    pub(crate) fn layout_replaced_overlay(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let content = self.dimensions.content;
+        // The controls fill the box: their root is as tall as the box's content,
+        // which is definite here whatever the element's own `height` says (an
+        // `<audio>`'s is `auto`).
+        for child in &mut self.children {
+            child.style.height = Length::Px(content.height);
+        }
+        self.layout_block_children(Some(content.height));
+        self.dimensions.content = content;
     }
 
     /// The content width of a replaced box whose `width` is `auto`, where no
@@ -4530,6 +4844,38 @@ impl LayoutBox {
     /// descendant does (bottom-edge fallback). Absolute y in the box's
     /// current geometry — read BEFORE the box is shifted.
     fn inline_block_baseline_y(&self) -> Option<f32> {
+        match self.last_line_baseline() {
+            LineBaseline::At(y) => Some(y),
+            LineBaseline::Stop | LineBaseline::None => None,
+        }
+    }
+
+    /// Whether a block-level child is a block-flow scroll container: an
+    /// `overflow` other than `visible` or `clip`, not a flex or grid
+    /// container, not an atomic inline (those have their own baseline rule).
+    fn is_block_flow_scroll_container(&self) -> bool {
+        !self.style.display.is_atomic_inline()
+            && !self.style.display.is_flex()
+            && !self.style.display.is_grid()
+            && [self.style.overflow_x, self.style.overflow_y]
+                .iter()
+                .any(|o| !matches!(o, rustkit_css::Overflow::Visible | rustkit_css::Overflow::Clip))
+    }
+
+    /// `inline_block_baseline_y`'s search. A scroll container's lines are
+    /// not the box's (Chrome 148). In block flow the search ends at a
+    /// block-flow scroll container, the last in-flow child or one nested in
+    /// it, even an empty one, and even with lines in an earlier child:
+    /// `Stop`, the bottom margin edge. A flex scroll container in block flow
+    /// is passed over. A flex item that is a scroll container keeps its
+    /// content's baseline clamped to its border box; one that ends in a
+    /// block-flow scroll container has none (§8.5 then synthesizes one). netflix's FAQ answers are
+    /// `overflow: hidden; max-height: 0` blocks in an inline-flex column:
+    /// the hidden answers' last line set the baseline 54 px down and the
+    /// line under the FAQ grew by it.
+    fn last_line_baseline(&self) -> LineBaseline {
+        let flex = self.style.display.is_flex();
+        let grid = self.style.display.is_grid();
         for c in self.children.iter().rev() {
             if matches!(c.position, Position::Absolute | Position::Fixed)
                 || c.float != Float::None
@@ -4561,7 +4907,7 @@ impl LayoutBox {
                     // below-baseline part of one line (paint seats each
                     // line at content.y + i * line-height).
                     let bottom = c.dimensions.content.y + c.dimensions.content.height;
-                    return Some(bottom - (half_leading + descent));
+                    return LineBaseline::At(bottom - (half_leading + descent));
                 }
                 BoxType::FormControl(_) => {
                     let mb = c.dimensions.margin_box();
@@ -4570,25 +4916,118 @@ impl LayoutBox {
                     } else {
                         c.form_control_baseline_hang()
                     };
-                    return Some(mb.y + mb.height - hang);
+                    return LineBaseline::At(mb.y + mb.height - hang);
                 }
                 BoxType::Image { .. } => {
                     let mb = c.dimensions.margin_box();
-                    return Some(mb.y + mb.height);
+                    return LineBaseline::At(mb.y + mb.height);
                 }
                 BoxType::LineBreak => continue,
                 _ => {
                     if c.style.display.is_atomic_inline() && c.baseline_is_bottom_edge() {
                         let mb = c.dimensions.margin_box();
-                        return Some(mb.y + mb.height);
+                        return LineBaseline::At(mb.y + mb.height);
                     }
-                    if let Some(b) = c.inline_block_baseline_y() {
-                        return Some(b);
+                    // A flex item that is a scroll container keeps the
+                    // baseline of its content, clamped to its border box
+                    // (an item collapsed to `max-height: 0` sits on its
+                    // bottom edge; youtube's and lyft's flex buttons hold
+                    // an `overflow: hidden` text box and keep its line).
+                    if flex && c.is_scroll_container_style() {
+                        if let LineBaseline::At(y) = c.last_line_baseline() {
+                            let bb = c.dimensions.border_box();
+                            return LineBaseline::At(y.clamp(bb.y, bb.y + bb.height));
+                        }
+                        continue;
+                    }
+                    if !grid && c.is_block_flow_scroll_container() {
+                        return LineBaseline::Stop;
+                    }
+                    // A block-level flex scroll container in block flow is
+                    // passed over. An `inline-flex` one is a member of a
+                    // line box, and its text is that line's (#1801 R2).
+                    if !grid
+                        && c.style.display.is_flex()
+                        && !c.style.display.is_atomic_inline()
+                        && c.is_scroll_container_style()
+                    {
+                        continue;
+                    }
+                    match c.last_line_baseline() {
+                        LineBaseline::At(b) => return LineBaseline::At(b),
+                        LineBaseline::Stop if !flex && !grid => return LineBaseline::Stop,
+                        LineBaseline::Stop | LineBaseline::None => {}
                     }
                 }
             }
         }
-        None
+        match self.synthesized_flex_baseline_y() {
+            Some(y) => LineBaseline::At(y),
+            None => LineBaseline::None,
+        }
+    }
+
+    /// An `overflow` other than `visible` or `clip`.
+    fn is_scroll_container_style(&self) -> bool {
+        [self.style.overflow_x, self.style.overflow_y]
+            .iter()
+            .any(|o| !matches!(o, rustkit_css::Overflow::Visible | rustkit_css::Overflow::Clip))
+    }
+
+    /// A flex container none of whose items has a baseline: css-flexbox-1
+    /// §8.5 synthesizes one from the startmost item's border box, its
+    /// bottom edge (Chrome 148: an inline-flex holding an empty 20px icon
+    /// block sits on the icon's bottom, so a 32px button with a 1px border
+    /// and the icon centred builds a 34px line at 14px, not 37). The
+    /// startmost item is the first in order-modified document order on the
+    /// first line, the last when the main axis is reversed (`row-reverse`,
+    /// `column-reverse`), on the last line when the cross axis is
+    /// (`wrap-reverse`), as Chrome 148 picks them. Lines are read from the
+    /// laid-out geometry: in order, an item that starts before the previous
+    /// one ends along the main axis opens a new line. None for any other
+    /// box, or a flex container without items, which keep the bottom-edge
+    /// baseline.
+    fn synthesized_flex_baseline_y(&self) -> Option<f32> {
+        if !self.style.display.is_flex() {
+            return None;
+        }
+        let mut items: Vec<&LayoutBox> = self
+            .children
+            .iter()
+            .filter(|c| {
+                !matches!(c.position, Position::Absolute | Position::Fixed)
+                    && c.style.display != rustkit_css::Display::None
+                    && !matches!(&c.box_type, BoxType::Text(t) if t.trim().is_empty())
+            })
+            .collect();
+        items.sort_by_key(|c| c.style.order);
+        let row = self.style.flex_direction.is_row();
+        let main_reversed = self.style.flex_direction.is_reverse();
+        let span = |c: &LayoutBox| {
+            let b = c.dimensions.border_box();
+            if row { (b.x, b.x + b.width) } else { (b.y, b.y + b.height) }
+        };
+        let mut lines: Vec<Vec<&LayoutBox>> = Vec::new();
+        let mut prev: Option<(f32, f32)> = None;
+        for item in items {
+            let (start, end) = span(item);
+            let new_line = prev.is_none_or(|(p_start, p_end)| {
+                if main_reversed { end > p_start + 0.01 } else { start + 0.01 < p_end }
+            });
+            if new_line {
+                lines.push(Vec::new());
+            }
+            lines.last_mut().expect("a line was opened").push(item);
+            prev = Some((start, end));
+        }
+        let line = if self.style.flex_wrap == rustkit_css::FlexWrap::WrapReverse {
+            lines.last()?
+        } else {
+            lines.first()?
+        };
+        let item = if main_reversed { line.last()? } else { line.first()? };
+        let border = item.dimensions.border_box();
+        Some(border.y + border.height)
     }
 
     /// A drop-down select's padding + border per side (top, right, bottom, left), from its style:
@@ -4805,15 +5244,70 @@ impl LayoutBox {
             Length::Px(px) => px,
             _ => 16.0,
         };
-        let m = measure_text_advanced("x", &s.font_family, fs, s.font_weight, s.font_style);
-        let (ascent, descent) = if m.ascent > 0.0 {
-            (m.ascent.round(), m.descent.round())
-        } else {
-            ((fs * 0.8).round(), (fs * 0.2).round())
-        };
+        let (ascent, descent) = Self::content_area_extents(s);
         let line_h = resolve_line_height(s, fs);
         let above = ascent + ((line_h - (ascent + descent)) / 2.0).floor();
         (above, (line_h - above).max(0.0))
+    }
+
+    /// The content area of a box in style `s` above and below its baseline:
+    /// its font's ascent and descent in whole pixels, as Blink rounds them
+    /// (SimpleFontData) and as text_line_box_extents seats a line of text.
+    fn content_area_extents(s: &ComputedStyle) -> (f32, f32) {
+        let fs = match s.font_size {
+            Length::Px(px) => px,
+            _ => 16.0,
+        };
+        let m = measure_text_advanced("x", &s.font_family, fs, s.font_weight, s.font_style);
+        if m.ascent > 0.0 {
+            (m.ascent.round(), m.descent.round())
+        } else {
+            ((fs * 0.8).round(), (fs * 0.2).round())
+        }
+    }
+
+    /// `vertical-align: text-top | text-bottom` on an atomic inline (an
+    /// inline-block, inline-flex or inline-grid box, an image or a control):
+    /// its extents above and below the line's baseline. CSS 2.1 §10.8.1:
+    /// `text-top` puts the box's top on the top of the parent's content
+    /// area and `text-bottom` its bottom on the bottom of it; the box's own
+    /// baseline plays no part. `parent` is the style of the inline box the
+    /// member sits in, or of the block (its strut). None for any other
+    /// value or member. The one place every line pass reads the two values
+    /// from: the sizing loops through line_member_baseline_extents, the
+    /// align pass (apply_vertical_align) and seat_atomics_in_inline.
+    /// Either extent may be negative (a box shorter than the ascent ends
+    /// above the baseline); the strut floors the line box.
+    /// The extents are relative to the parent's own baseline, so a parent
+    /// span that is itself shifted (`vertical-align: super`, `sub`, a length)
+    /// carries its text-top edge with it: seat_atomics_in_inline seats the
+    /// atomics on the span's baseline, as far as the align pass shifts spans.
+    fn text_edge_extents(&self, parent: &ComputedStyle) -> Option<(f32, f32)> {
+        if !self.is_atomic_line_member() {
+            return None;
+        }
+        let h = self.dimensions.margin_box().height;
+        let (ascent, descent) = Self::content_area_extents(parent);
+        match self.style.vertical_align {
+            rustkit_css::VerticalAlign::TextTop => Some((ascent, h - ascent)),
+            rustkit_css::VerticalAlign::TextBottom => Some((h - descent, descent)),
+            _ => None,
+        }
+    }
+
+    /// False for a member that does not hang its own baseline on the line's:
+    /// `vertical-align: top|bottom` (from the line box's edges) and
+    /// `text-top|text-bottom` (from the parent's content area,
+    /// text_edge_extents). The block loops extend the strut under a
+    /// bottom-edge box only when this is true.
+    fn aligns_own_baseline(&self) -> bool {
+        !matches!(
+            self.style.vertical_align,
+            rustkit_css::VerticalAlign::Top
+                | rustkit_css::VerticalAlign::Bottom
+                | rustkit_css::VerticalAlign::TextTop
+                | rustkit_css::VerticalAlign::TextBottom
+        )
     }
 
     /// This line member's extents above and below the line's baseline, for
@@ -4825,8 +5319,11 @@ impl LayoutBox {
     /// which hang from the line edge and swallow the strut instead of
     /// stacking on its descent; `middle` keeps the loop's own accounting
     /// (it centres on the container's x-height, not on this box's font).
+    /// An atomic `text-top|text-bottom` member's extents come from `parent`'s
+    /// content area (text_edge_extents); `parent` is the style of the inline
+    /// box or block the member sits in.
     /// Reads the member's current geometry.
-    fn line_member_baseline_extents(&self) -> Option<(f32, f32)> {
+    fn line_member_baseline_extents(&self, parent: &ComputedStyle) -> Option<(f32, f32)> {
         if matches!(
             self.style.vertical_align,
             rustkit_css::VerticalAlign::Top
@@ -4834,6 +5331,9 @@ impl LayoutBox {
                 | rustkit_css::VerticalAlign::Middle
         ) {
             return None;
+        }
+        if let Some(extents) = self.text_edge_extents(parent) {
+            return Some(extents);
         }
         // A non-atomic inline sits on the baseline as a line of text in its
         // own font (its rect is only the content area; the line sees the
@@ -4849,8 +5349,8 @@ impl LayoutBox {
         // block was laid over the image (16 at the default size).
         if matches!(self.box_type, BoxType::Inline) {
             let (mut above, mut below) = Self::text_line_box_extents(&self.style);
-            self.for_each_atomic_in_inline(&mut |atomic| {
-                if let Some((a, b)) = atomic.line_member_baseline_extents() {
+            self.for_each_atomic_in_inline(&mut |atomic, atomic_parent| {
+                if let Some((a, b)) = atomic.line_member_baseline_extents(atomic_parent) {
                     above = above.max(a);
                     below = below.max(b);
                 }
@@ -4870,7 +5370,7 @@ impl LayoutBox {
                 {
                     continue;
                 }
-                if let Some((a, b)) = c.line_member_baseline_extents() {
+                if let Some((a, b)) = c.line_member_baseline_extents(&self.style) {
                     above = above.max(a);
                     below = below.max(b);
                 }
@@ -4900,7 +5400,7 @@ impl LayoutBox {
 
     /// Calls `f` with each atomic inline-level box (inline-block, image,
     /// control) inside this inline box, through any depth of inline boxes.
-    fn for_each_atomic_in_inline(&self, f: &mut dyn FnMut(&LayoutBox)) {
+    fn for_each_atomic_in_inline(&self, f: &mut dyn FnMut(&LayoutBox, &ComputedStyle)) {
         for c in &self.children {
             if c.style.display == rustkit_css::Display::None
                 || c.float != Float::None
@@ -4909,7 +5409,7 @@ impl LayoutBox {
                 continue;
             }
             if c.is_atomic_line_member() {
-                f(c);
+                f(c, &self.style);
             } else if matches!(c.box_type, BoxType::Inline) {
                 c.for_each_atomic_in_inline(f);
             }
@@ -4928,7 +5428,7 @@ impl LayoutBox {
     /// height, as for an atomic inline that is their own child.
     fn tallest_atomic_in_inline(&self) -> f32 {
         let mut tallest = 0.0f32;
-        self.for_each_atomic_in_inline(&mut |atomic| {
+        self.for_each_atomic_in_inline(&mut |atomic, _| {
             tallest = tallest.max(atomic.dimensions.margin_box().height);
         });
         tallest
@@ -4950,7 +5450,7 @@ impl LayoutBox {
                 continue;
             }
             if c.is_atomic_line_member() {
-                let target = match c.line_member_baseline_extents() {
+                let target = match c.line_member_baseline_extents(&self.style) {
                     Some((above, _)) => baseline_y - above,
                     None => line_top,
                 };
@@ -5010,7 +5510,7 @@ impl LayoutBox {
     ) {
         layout_memo::bump_epoch();
         let fixed_before = FIXED_BOXES_PLACED.with(std::cell::Cell::get);
-        self.layout_with_collapse_in(containing_block, margin_context, float_context, None);
+        self.layout_flow_box(containing_block, margin_context, float_context, None, false);
         self.apply_relative_offsets(containing_block);
         // Only a tree that placed a fixed box has one to place again.
         if FIXED_BOXES_PLACED.with(std::cell::Cell::get) != fixed_before {
@@ -5034,6 +5534,19 @@ impl LayoutBox {
         float_context: &mut FloatContext,
         percent_height_base: Option<f32>,
     ) {
+        // Callers outside the single-pass block path (e.g. table cells,
+        // inline wrapping and float clearance) may measure this box again.
+        self.layout_flow_box(containing_block, margin_context, float_context, percent_height_base, true);
+    }
+
+    fn layout_flow_box(
+        &mut self,
+        containing_block: &Dimensions,
+        margin_context: &mut MarginCollapseContext,
+        float_context: &mut FloatContext,
+        percent_height_base: Option<f32>,
+        may_remeasure: bool,
+    ) {
         incremental::count_visit();
         count_layout_visit();
         self.children_laid_at = None;
@@ -5052,6 +5565,7 @@ impl LayoutBox {
                     margin_context,
                     float_context,
                     percent_height_base,
+                    may_remeasure,
                 );
             }
             BoxType::Inline => {
@@ -5121,7 +5635,14 @@ impl LayoutBox {
             margin_context.add_margin(top);
         }
         let collapsed = margin_context.resolve();
-        self.dimensions.content.y += collapsed - top;
+        let dy = collapsed - top;
+        self.dimensions.content.y += dy;
+        // A media element's controls move with its box (`layout_replaced_overlay`).
+        if matches!(self.box_type, BoxType::Image { .. }) {
+            for child in &mut self.children {
+                Self::shift_subtree(child, 0.0, dy);
+            }
+        }
         margin_context.reset();
         margin_context.add_margin(self.dimensions.margin.bottom);
     }
@@ -5138,8 +5659,9 @@ impl LayoutBox {
             "layout_block_with_definite_height called"
         );
 
-        // Calculate width first (depends on containing block)
-        self.calculate_block_width(containing_block);
+        // Calculate width first (depends on containing block; a percentage
+        // height's base matters only to an aspect-ratio width)
+        self.calculate_block_width_based(containing_block, definite_height);
 
         tracing::trace!(
             calculated_width = self.dimensions.content.width,
@@ -5182,9 +5704,11 @@ impl LayoutBox {
         margin_context: &mut MarginCollapseContext,
         float_context: &mut FloatContext,
         percent_height_base: Option<f32>,
+        may_remeasure: bool,
     ) {
-        // Calculate width first (depends on containing block)
-        self.calculate_block_width(containing_block);
+        // Calculate width first (depends on containing block; a percentage
+        // height's base matters only to an aspect-ratio width)
+        self.calculate_block_width_based(containing_block, percent_height_base);
 
         // Calculate margin/padding/border
         self.calculate_block_vertical_box_model(containing_block);
@@ -5292,7 +5816,18 @@ impl LayoutBox {
                 Some(h) if flex::has_percentage(&self.style.height) => {
                     flex::layout_flex_container_at_resolved_percent_height(self, h)
                 }
-                _ => flex::layout_flex_container(self, &self.dimensions.clone()),
+                // An auto-height column's `min-height: <percentage>` floor
+                // against a definite containing block (css-flexbox-1 §9.2
+                // step 4): its items flex into the clamped size.
+                _ => match percent_height_base.filter(|_| {
+                    !self.style.flex_direction.is_row() && matches!(self.style.height, Length::Auto)
+                }) {
+                    Some(base) => match flex::percent_min_inner_main_size(self, base) {
+                        Some(min) => flex::layout_flex_container_with_percent_min_height(self, min),
+                        None => flex::layout_flex_container(self, &self.dimensions.clone()),
+                    },
+                    None => flex::layout_flex_container(self, &self.dimensions.clone()),
+                },
             }
         } else if self.style.display.is_grid() {
             // For grid containers, layout children normally first
@@ -5301,11 +5836,13 @@ impl LayoutBox {
                 float_context,
                 definite_for_children,
             );
-            // Then apply grid layout algorithm
-            grid::layout_grid_container(
+            // Then apply grid layout algorithm, at the height a percentage
+            // resolved to above (or none: it behaves as `auto`).
+            grid::layout_grid_container_at_percent_height(
                 self,
                 self.dimensions.content.width,
                 self.dimensions.content.height,
+                definite_for_children,
             );
         } else if let Some(cols) =
             multicol::column_geometry(&self.style, self.dimensions.content.width)
@@ -5322,12 +5859,24 @@ impl LayoutBox {
             self.dimensions.content.width = full_width;
             multicol::balance_columns(self, &cols);
         } else {
-            // Normal block layout
-            self.layout_block_children_with_collapse(
-                &mut child_margin_context,
-                float_context,
-                definite_for_children,
-            );
+            // A root block and its ordinary in-flow descendants run once.
+            // Snapshotting every subtree here repeatedly copies the same
+            // descendants at each depth, with no second visit to reuse them.
+            // Flex/grid prepasses above and their item passes still memoise.
+            if may_remeasure {
+                self.layout_block_children_with_collapse(
+                    &mut child_margin_context,
+                    float_context,
+                    definite_for_children,
+                );
+            } else {
+                self.layout_block_children_with_collapse_run(
+                    &mut child_margin_context,
+                    float_context,
+                    definite_for_children,
+                    false,
+                );
+            }
             self.children_laid_at =
                 definite_for_children.map(|h| (self.dimensions.content.width, h));
         }
@@ -5591,8 +6140,8 @@ impl LayoutBox {
         percent_height_base: Option<f32>,
     ) {
         let laid_out_at = (self.dimensions.content.x, self.dimensions.content.y);
-        // Calculate dimensions
-        self.calculate_block_width(containing_block);
+        // Calculate dimensions (the base gives a percentage-height aspect-ratio width)
+        self.calculate_block_width_based(containing_block, percent_height_base);
         self.calculate_block_vertical_box_model(containing_block);
 
         // Find position based on float type
@@ -5670,10 +6219,11 @@ impl LayoutBox {
         // side). Lay its grid out again in the float's final box, as the
         // in-flow path does.
         if self.style.display.is_grid() {
-            grid::layout_grid_container(
+            grid::layout_grid_container_at_percent_height(
                 self,
                 self.dimensions.content.width,
                 self.dimensions.content.height,
+                definite_for_children,
             );
         }
     }
@@ -5980,7 +6530,19 @@ impl LayoutBox {
         //
         // Only the lengths that actually depend on the base are recomputed:
         // a `Px` height is already right, and an `auto` one is its content.
+        // Set when the ratio below gives this box another width than the one
+        // its children were laid out at: they are laid out again at it.
+        let mut ratio_rewidth = false;
         if matches!(self.style.height, Length::Percent(_) | Length::Calc(_)) {
+            // With an aspect-ratio the width follows that height: the flow
+            // pass had no base and shrank it to its content (Chrome 148:
+            // `height:50%; aspect-ratio:2` in a 200px positioned parent is
+            // 200x100). The width goes first; the height is resolved after.
+            if self.style.aspect_ratio.is_some() && matches!(self.box_type, BoxType::Block) {
+                self.percent_height_is_auto = false;
+                self.calculate_block_width_based(containing_block, Some(containing_block.content.height));
+                ratio_rewidth = (self.dimensions.content.width - origin_w).abs() > 0.01;
+            }
             self.calculate_block_height(Some(containing_block.content.height));
         }
         // A replaced box is sized by `layout_image_in`, not by
@@ -6040,15 +6602,25 @@ impl LayoutBox {
         // edge. Passing the containing block as well keeps step 11d's
         // re-derivation on the same number.
         let mut relaid = false;
+        // A flex or grid container whose width the ratio re-derived is laid
+        // out again as itself (#1443 delta R1: through the block path its
+        // flex row stacked); a plain block below.
+        let plain_block = matches!(self.box_type, BoxType::Block | BoxType::AnonymousBlock)
+            && !(self.style.display.is_flex() || self.style.display.is_grid() || self.style.display.is_table());
         if self.style.display.is_flex()
-            && self.inset_definite_content_height(containing_block).is_some()
+            && (ratio_rewidth || self.inset_definite_content_height(containing_block).is_some())
         {
             crate::flex::layout_flex_container_in(
                 self,
                 &self.dimensions.clone(),
                 Some(containing_block),
             );
-        } else if self.needs_percent_relayout_after_reanchor(containing_block) {
+        } else if self.style.display.is_grid() && ratio_rewidth {
+            grid::layout_grid_container(self, self.dimensions.content.width, self.dimensions.content.height);
+        } else if (ratio_rewidth && plain_block) || self.needs_percent_relayout_after_reanchor(containing_block) {
+            // (Also when the ratio re-derived a plain block's width: the
+            // children were laid out at the flow pass's width, so a centred
+            // line stayed at x=0 and text did not wrap; #1443 R1 nit 1.)
             // The block path has the same hole for percentages: the children
             // resolved `height: 100%` before this box had a height, so they
             // took the no-base fallback. `inset: 0` > `h-full` > `h-full`
@@ -6165,8 +6737,18 @@ impl LayoutBox {
     /// already carried simply lands in the same place.
     pub(crate) fn reanchor_absolute_children(&mut self) {
         let cb = self.abspos_containing_block();
+        // Only a containing block walks down through the static boxes under it, and its walk stops
+        // at the next containing block: each box is walked once (#1765 R1, the deep-page cost). Any
+        // other box re-anchors through static inlines only, as before; its containing block's own
+        // walk, which runs after it, places what is under its static blocks.
+        let deep = self.is_abspos_containing_block();
         for child in &mut self.children {
             child.reanchor_absolute(&cb);
+            if deep {
+                child.reanchor_absolute_in_flow(&cb);
+            } else {
+                child.reanchor_absolute_in_inline(&cb);
+            }
         }
         // A flex container's out-of-flow children take their static
         // position as the sole flex item (Flexbox 1 §4.1). Step 13 placed
@@ -6191,6 +6773,53 @@ impl LayoutBox {
         }
     }
 
+    /// An abspos box inside a non-positioned box (an inline, `<a><img
+    /// style="position: absolute; width: 100%">`, or a block, `<div
+    /// style="position: relative"><div><span style="position: absolute;
+    /// left: 16px">`) has the nearest positioned ancestor's containing block,
+    /// not that box's (CSS 2.1 §10.1): re-anchor it against `cb` too. The
+    /// box's own layout anchored it to itself: ebay Live's thumbnails were 0
+    /// wide (Chrome 148 245x375), and a Material text field's floating label
+    /// sat 12px right of where Chrome puts it. A box that is a containing
+    /// block itself (`is_abspos_containing_block`) is left alone: its own
+    /// re-anchor covers what it holds.
+    fn reanchor_absolute_in_flow(&mut self, cb: &Dimensions) {
+        if self.is_abspos_containing_block() || matches!(self.box_type, BoxType::Image { .. }) {
+            return;
+        }
+        for child in &mut self.children {
+            child.reanchor_absolute(cb);
+            child.reanchor_absolute_in_flow(cb);
+        }
+    }
+
+    /// An abspos box inside a non-positioned inline (`<a><img style="position:
+    /// absolute; width: 100%">`) under a box that is not a containing block:
+    /// re-anchored against that box's `cb`, as develop did (ebay Live's
+    /// thumbnails). The nearest containing block's `reanchor_absolute_in_flow`
+    /// places it again when its turn comes.
+    fn reanchor_absolute_in_inline(&mut self, cb: &Dimensions) {
+        if !matches!(self.box_type, BoxType::Inline) || self.is_abspos_containing_block() {
+            return;
+        }
+        for child in &mut self.children {
+            child.reanchor_absolute(cb);
+            child.reanchor_absolute_in_inline(cb);
+        }
+    }
+
+    /// Whether this box is the containing block of its absolutely
+    /// positioned descendants: positioned (by its style; `relative` is laid
+    /// out as `Static`, see `transfer_positioning`), or any box that holds
+    /// fixed boxes (`holds_fixed_boxes`: a transform or the `translate` /
+    /// `rotate` / `scale` properties, `perspective`, `preserve-3d`, a filter,
+    /// `will-change` naming one of those, `contain: layout | paint`; #1765 R1).
+    fn is_abspos_containing_block(&self) -> bool {
+        self.style.position != rustkit_css::Position::Static
+            || !matches!(self.position, Position::Static)
+            || self.holds_fixed_boxes()
+    }
+
     /// Apply absolute positioning offsets.
     fn apply_position_offsets_absolute(&mut self, containing_block: &Dimensions) {
         let offsets = self.resolved_offsets(containing_block);
@@ -6210,8 +6839,18 @@ impl LayoutBox {
             let left = offsets.left.unwrap();
             let right = offsets.right.unwrap();
 
-            // Calculate stretched width if width is auto
-            if matches!(self.style.width, Length::Auto) && !replaced_image {
+            // Calculate stretched width if width is auto. A definite height
+            // and an aspect-ratio give the width instead (Chrome 148:
+            // `left:0; right:0; height:100px; aspect-ratio:2` is 200 wide, not
+            // the 600 between the insets); that width was set with the box.
+            let pb_w = self.dimensions.border.left
+                + self.dimensions.border_with_gutter().right
+                + self.dimensions.padding.left
+                + self.dimensions.padding.right;
+            let ratio_width = self
+                .aspect_ratio_width_from_height(containing_block, Some(containing_block.content.height), pb_w)
+                .is_some();
+            if matches!(self.style.width, Length::Auto) && !replaced_image && !ratio_width {
                 let available_width = containing_block.content.width
                     - left
                     - right
@@ -6291,20 +6930,37 @@ impl LayoutBox {
     /// block's height may be indefinite. Under
     /// `border-box` the ratio is the border box's, so this box's horizontal
     /// padding and border (`padding_border_w`) come off the derived width.
-    fn aspect_ratio_width_from_height(&self, containing_block: &Dimensions, padding_border_w: f32) -> Option<f32> {
+    fn aspect_ratio_width_from_height(
+        &self,
+        containing_block: &Dimensions,
+        percent_base: Option<f32>,
+        padding_border_w: f32,
+    ) -> Option<f32> {
         let ratio = self.style.aspect_ratio?;
         if !(ratio > 0.0) || !ratio.is_finite() || !matches!(self.box_type, BoxType::Block) {
             return None;
         }
-        // Lengths only; min()/max()/clamp()/calc() may hold a percentage.
-        if !matches!(
-            self.style.height,
+        // A calc() with no percentage term is a length too (Chrome 148:
+        // `calc(2em + 4px)`, ratio 2, under an auto-height parent is 72x36).
+        let length = match &self.style.height {
             Length::Px(_) | Length::Em(_) | Length::Rem(_) | Length::Vw(_) | Length::Vh(_)
-                | Length::Vmin(_) | Length::Vmax(_) | Length::Zero
-        ) {
-            return None;
-        }
-        let height = self.length_to_px(&self.style.height, containing_block.content.height);
+            | Length::Vmin(_) | Length::Vmax(_) | Length::Zero => true,
+            Length::Calc(sum) => sum.percent == 0.0,
+            _ => false,
+        };
+        // A percentage (bare, or a calc() term) is definite when the parent
+        // hands down a definite base (`percent_base`, the definite height a
+        // block's layout receives) and it does not compute to auto (Chrome
+        // 148: `height:50%; aspect-ratio:2` in a 200px-tall parent is
+        // 200x100). min()/max()/clamp() still fill.
+        let percentage = matches!(self.style.height, Length::Percent(_) | Length::Calc(_))
+            && !self.percent_height_computes_to_auto();
+        let base = match (length, percentage, percent_base) {
+            (true, _, _) => containing_block.content.height,
+            (false, true, Some(base)) => base,
+            _ => return None,
+        };
+        let height = self.length_to_px(&self.style.height, base);
         Some(if self.style.box_sizing == BoxSizing::BorderBox {
             (height * ratio - padding_border_w).max(0.0)
         } else {
@@ -6312,7 +6968,17 @@ impl LayoutBox {
         })
     }
 
+    /// `calculate_block_width_based` with no definite height handed down:
+    /// the tests' entry point (layout itself passes the parent's base).
+    #[cfg(test)]
     fn calculate_block_width(&mut self, containing_block: &Dimensions) {
+        self.calculate_block_width_based(containing_block, None);
+    }
+
+    /// `calculate_block_width` with the definite height the parent hands
+    /// down (`layout_with_percent_base`), which a percentage height needs to
+    /// give an aspect-ratio width.
+    fn calculate_block_width_based(&mut self, containing_block: &Dimensions, percent_base: Option<f32>) {
         let style = &self.style;
 
         // Get values from style
@@ -6339,6 +7005,18 @@ impl LayoutBox {
                     // border-box width, so strip this box's padding and border.
                     let pb = border_left + border_right + padding_left + padding_right;
                     (crate::grid::estimate_max_content_width(self) - pb).max(0.0)
+                } else if let Some(width) = self.aspect_ratio_width_from_height(
+                    containing_block,
+                    percent_base,
+                    border_left + border_right + padding_left + padding_right,
+                ) {
+                    // css-sizing-4 §5.1: with a definite height, the ratio
+                    // gives the auto width, ahead of fill AND of shrink-to-fit:
+                    // a float, inline-block, absolutely positioned box (even
+                    // with left and right) or table with `height:100px;
+                    // aspect-ratio:2` is 200 wide in Chrome 148, and a ratio
+                    // of 10 is 1000 wide in a 600px parent (not clamped).
+                    width
                 } else if style.display.is_atomic_inline() {
                     // CSS2 §10.3.9: an atomic inline (inline-block/-flex/
                     // -grid) with width:auto shrinks to fit —
@@ -6378,15 +7056,17 @@ impl LayoutBox {
                     // An auto-width table does too (§17.5.2.2: its max-content
                     // width, clamped to the containing block).
                     shrink_to_fit_content_width(self, available)
-                } else if let Some(width) = self.aspect_ratio_width_from_height(
-                    containing_block,
-                    border_left + border_right + padding_left + padding_right,
-                ) {
-                    // css-sizing-4 §5.1: with a definite height, the ratio
-                    // gives the auto width instead of the fill (Chrome 148:
-                    // `height:100px; aspect-ratio:1` is 100 wide, and a ratio
-                    // of 10 is 1000 wide in a 600px parent: not clamped to it).
-                    width
+                } else if matches!(self.box_type, BoxType::Block)
+                    && self.identity.as_ref().is_some_and(|id| id.tag == "button")
+                {
+                    // HTML rendering §15.5.3: a `<button>` whose inline size
+                    // is `auto` takes its fit-content size, whatever its
+                    // `display`. A text-only button is a form-control leaf
+                    // sized from its label; one with element children is a
+                    // block, flex or grid box here, and filled its container:
+                    // eBay's `display: flex` header chevron was 2px wide in a
+                    // 2px flyout target (Chrome 148: 73, its min-content).
+                    shrink_to_fit_content_width(self, available)
                 } else {
                     // Fill available space (CSS 2.1 §10.3.3)
                     available
@@ -6783,7 +7463,21 @@ impl LayoutBox {
             return;
         }
         let width = cb.content.width;
-        let (left, right) = floats.available_width(cursor_y, width);
+        // A box with `clear` is laid out below the floats it clears
+        // (`apply_clearance` moves it after its layout): the band beside
+        // it is the one at that level, not at the cursor. Narrowed at the
+        // cursor, a `clear: both; display: flex` box after a 180px float
+        // sat under it at x 180, 620 wide (Chrome: 0, 800).
+        let bottoms = |v: &Vec<FloatExclusion>| v.iter().map(|f| f.rect.bottom()).fold(0.0, f32::max);
+        let y = match child.clear {
+            Clear::None => cursor_y,
+            Clear::Left => cursor_y.max(bottoms(&floats.left_floats)),
+            Clear::Right => cursor_y.max(bottoms(&floats.right_floats)),
+            _ => cursor_y
+                .max(bottoms(&floats.left_floats))
+                .max(bottoms(&floats.right_floats)),
+        };
+        let (left, right) = floats.available_width(y, width);
         if left > 0.0 || right < width {
             // The box's own margins may lie over the floats: only the part of a
             // float that reaches past a margin narrows it (Chrome 148: margin-left
@@ -6819,6 +7513,12 @@ impl LayoutBox {
         let mut line_extents = (0.0_f32, 0.0_f32);
         let container_width = self.dimensions.content.width;
         let text_align = self.style.text_align;
+        // INLINE-MID-LINE: a non-atomic inline starts mid-line and wraps on
+        // left-aligned, left-to-right lines with no floats beside them. Centred
+        // and right-aligned lines, and lines beside floats, keep moving an
+        // inline that does not fit to the next line for now.
+        let inline_flows = matches!(text_align, TextAlign::Left)
+            && self.style.direction == rustkit_css::Direction::Ltr;
         let strut_descent = self.inline_strut_descent();
         let strut = Self::text_line_box_extents(&self.style);
         // A `<br>` on an otherwise empty line still produces a line box of
@@ -6878,7 +7578,34 @@ impl LayoutBox {
         // that opens starts at it, so it is aligned with that line.
         let mut pending_oof: Option<usize> = None;
 
+        // PRE-WRAP-NEWLINE-AT-INLINE-END: the inline before this child ended with a preserved
+        // newline, so this child starts the next line box (`inline_ends_with_preserved_newline`).
+        let mut break_after_inline = false;
         for (i, child) in self.children.iter_mut().enumerate() {
+            if std::mem::take(&mut break_after_inline) {
+                seam = None;
+                if let Some(start) = line_start_index {
+                    lines.push((
+                        start,
+                        i,
+                        line_width,
+                        floats.line_band(cursor_y, empty_line_height, container_width),
+                    ));
+                }
+                cursor_y += if cursor_x > 0.0 || line_height > 0.0 {
+                    line_advance(line_height, line_below_baseline, line_extents, strut)
+                } else {
+                    empty_line_height
+                };
+                cursor_x = 0.0;
+                line_height = 0.0;
+                line_below_baseline = 0.0;
+                line_extents = (0.0, 0.0);
+                line_start_index = None;
+                line_width = 0.0;
+                pending_oof = None;
+            }
+            break_after_inline = Self::inline_ends_with_preserved_newline(child);
             // Skip absolutely/fixed positioned children for flow layout.
             // The stand-in's height is the flow cursor (static position);
             // `bottom`/`inset` are re-resolved against the real padding box
@@ -7048,6 +7775,19 @@ impl LayoutBox {
                 // Children self-position at cb.y + cb.height; the cursor is
                 // already baked into cb.y, so the height term must be zero.
                 cb.content.height = 0.0;
+                if inline_flows
+                    && container_allows_wrap
+                    && floats.is_empty()
+                    && matches!(child.box_type, BoxType::Inline)
+                    && child.style.display == rustkit_css::Display::Inline
+                {
+                    child.inline_flow = Some(InlineFlow {
+                        left: self.dimensions.content.x + line_left,
+                        width: line_avail,
+                        line_top: self.dimensions.content.y + cursor_y,
+                        pen: cursor_x,
+                    });
+                }
                 child.layout_with_percent_base(
                     &cb,
                     definite_height.or((cb.content.height > 0.0).then_some(cb.content.height)),
@@ -7065,7 +7805,13 @@ impl LayoutBox {
                 };
 
                 // Check if child fits on current line (nowrap/pre never soft-wrap)
-                if container_allows_wrap && cursor_x > 0.0 && cursor_x + child_width > line_avail {
+                // An inline that started here and wrapped in flow is already
+                // split across the lines (INLINE-MID-LINE).
+                if container_allows_wrap
+                    && cursor_x > 0.0
+                    && cursor_x + child_width > line_avail
+                    && child.inline_flow_end.is_none()
+                {
                     // Record completed line for text-align
                     if let Some(start) = line_start_index {
                         lines.push((
@@ -7180,6 +7926,18 @@ impl LayoutBox {
                     {
                         // SET2 (see the split run): the strut union per line.
                         let (own, lh, pitch) = wrapped_pitch.unwrap_or(((0.0, 0.0), line_height, line_height));
+                        // WRAPPED-SPAN-STRUT: SET2 steps the lines by the strut union, but each
+                        // line's baseline is also the LARGER ascent below its top, and the span
+                        // was left at its own half-leading. When the strut reaches higher above
+                        // the baseline than the run's box, the run sits that much lower on every
+                        // line (Chrome for Testing 148: a 12.8px span with line-height 1.5 in a
+                        // 16px Segoe UI block sits 17 - 15 = 2 lower; under Arial the two are
+                        // equal). Only an inline that starts its line: one after other content
+                        // shares a baseline the recorded-lines pass seats.
+                        let seat = (strut.0 - own.0).max(0.0);
+                        if wrapped_pitch.is_some() && cursor_x == 0.0 && seat > 0.0 {
+                            crate::flex::translate_subtree(child, 0.0, seat);
+                        }
                         if let Some(start) = line_start_index {
                             lines.push((
                                 start,
@@ -7230,17 +7988,13 @@ impl LayoutBox {
                 // tallest member (n54: `<label>Text:</label><input>` with no
                 // whitespace between built a 19px line for Chrome's 24).
                 let member_extents = match child.float {
-                    Float::None => child.line_member_baseline_extents(),
+                    Float::None => child.line_member_baseline_extents(&self.style),
                     _ => None,
                 };
                 if let Some((above, below)) = member_extents {
                     line_extents = (line_extents.0.max(above), line_extents.1.max(below));
                 }
-                let anchored_to_baseline = !matches!(
-                    child.style.vertical_align,
-                    rustkit_css::VerticalAlign::Top | rustkit_css::VerticalAlign::Bottom
-                );
-                if anchored_to_baseline && child.baseline_is_bottom_edge() {
+                if child.aligns_own_baseline() && child.baseline_is_bottom_edge() {
                     // Box bottom sits ON the baseline; the strut extends the
                     // line box below it (CSS2 §10.8.1).
                     line_below_baseline = line_below_baseline.max(child_height + strut_descent);
@@ -7472,9 +8226,10 @@ impl LayoutBox {
     /// half-leading + ascent, matching the paint emission math exactly)
     /// sits on the line baseline; bottom-edge boxes (images, empty atomic
     /// inlines) put their margin-bottom edge on it (`vertical-align:
-    /// baseline`) or center on baseline − x-height/2 (`middle`). Other
-    /// vertical-align values intentionally fall through to baseline
-    /// (Slice C subset). Text-only lines of one font shift by ZERO by
+    /// baseline`) or center on baseline − x-height/2 (`middle`); atomic
+    /// inlines with `text-top|text-bottom` hang from the container's content
+    /// area (text_edge_extents). Other vertical-align values intentionally
+    /// fall through to baseline (Slice C subset). Text-only lines of one font shift by ZERO by
     /// construction — the pass only moves members when a taller neighbor
     /// raises the line's ascent (a 32px img next to 16px text: Chrome puts
     /// the text baseline at the img bottom; we top-aligned both and the
@@ -7567,9 +8322,11 @@ impl LayoutBox {
             let above = if seats_as_text(c) {
                 // With the atomic inlines inside it, which sit on the same
                 // baseline (line_member_baseline_extents).
-                c.line_member_baseline_extents().map_or(text_extents(&c.style).0, |e| e.0)
+                c.line_member_baseline_extents(container_font).map_or(text_extents(&c.style).0, |e| e.0)
             } else if matches!(c.box_type, BoxType::Text(_)) {
                 text_extents(&c.style).0
+            } else if let Some((above, _)) = c.text_edge_extents(container_font) {
+                above
             } else if matches!(c.box_type, BoxType::FormControl(_)) && !c.baseline_is_bottom_edge()
             {
                 // Bare control, synthetic baseline: the part above it is the
@@ -7608,6 +8365,8 @@ impl LayoutBox {
             // rect and the text inside move together.
             let target_top = if matches!(c.box_type, BoxType::Text(_)) || seats_as_text(c) {
                 baseline_y - text_extents(&c.style).0
+            } else if let Some((above, _)) = c.text_edge_extents(container_font) {
+                baseline_y - above
             } else if matches!(c.box_type, BoxType::FormControl(_)) && !c.baseline_is_bottom_edge()
             {
                 baseline_y
@@ -7788,7 +8547,7 @@ impl LayoutBox {
     /// hold exactly one in-flow box. `None` when `b` is not such an inline,
     /// when the run fits on one line, or when it is a phase-5 mid-line split
     /// (aligned by `align_split_close` and the split branch instead).
-    fn wrapped_text_path(b: &LayoutBox) -> Option<Vec<usize>> {
+    pub(crate) fn wrapped_text_path(b: &LayoutBox) -> Option<Vec<usize>> {
         if !matches!(b.box_type, BoxType::Inline) || b.style.display.is_atomic_inline() {
             return None;
         }
@@ -7828,7 +8587,7 @@ impl LayoutBox {
     /// span: R1 on #1407), aligns with that content as ONE line, which is placed after the
     /// inline's tail. Following content that wraps itself is not taken. Returns the records it
     /// aligned; the rest go through `apply_text_align_offset` as before.
-    fn align_wrapped_inline_records(
+    pub(crate) fn align_wrapped_inline_records(
         children: &mut [LayoutBox],
         records: &[(usize, usize, f32)],
         text_align: TextAlign,
@@ -8013,6 +8772,7 @@ impl LayoutBox {
         margin_context: &mut MarginCollapseContext,
         float_context: &mut FloatContext,
         definite_height: Option<f32>,
+        may_remeasure: bool,
     ) {
         if self.style.display.is_table() {
             return table::layout_table_contents(self);
@@ -8027,6 +8787,12 @@ impl LayoutBox {
         let mut line_extents = (0.0_f32, 0.0_f32);
         let container_width = self.dimensions.content.width;
         let text_align = self.style.text_align;
+        // INLINE-MID-LINE: a non-atomic inline starts mid-line and wraps on
+        // left-aligned, left-to-right lines with no floats beside them. Centred
+        // and right-aligned lines, and lines beside floats, keep moving an
+        // inline that does not fit to the next line for now.
+        let inline_flows = matches!(text_align, TextAlign::Left)
+            && self.style.direction == rustkit_css::Direction::Ltr;
         let strut_descent = self.inline_strut_descent();
         let strut = Self::text_line_box_extents(&self.style);
         // See layout_block_children: a `<br>` on an empty line is a line box.
@@ -8092,7 +8858,33 @@ impl LayoutBox {
         // Once this box is final, reanchor_absolute_children re-resolves the
         // child against the real padding box (CSS 2.1 §10.1).
 
+        // PRE-WRAP-NEWLINE-AT-INLINE-END (see layout_block_children).
+        let mut break_after_inline = false;
         for (i, child) in self.children.iter_mut().enumerate() {
+            if std::mem::take(&mut break_after_inline) {
+                seam = None;
+                if let Some(start) = line_start_index {
+                    lines.push((
+                        start,
+                        i,
+                        line_width,
+                        floats.line_band(cursor_y, empty_line_height, container_width),
+                    ));
+                }
+                cursor_y += if cursor_x > 0.0 || line_height > 0.0 {
+                    line_advance(line_height, line_below_baseline, line_extents, strut)
+                } else {
+                    empty_line_height
+                };
+                cursor_x = 0.0;
+                line_height = 0.0;
+                line_below_baseline = 0.0;
+                line_extents = (0.0, 0.0);
+                line_start_index = None;
+                line_width = 0.0;
+                pending_oof = None;
+            }
+            break_after_inline = Self::inline_ends_with_preserved_newline(child);
             // Skip absolutely/fixed positioned children for flow layout
             if child.position == Position::Absolute || child.position == Position::Fixed {
                 // Out-of-flow boxes do not participate in margin collapsing
@@ -8309,6 +9101,19 @@ impl LayoutBox {
                 // Children self-position at cb.y + cb.height; the cursor is
                 // already baked into cb.y, so the height term must be zero.
                 cb.content.height = 0.0;
+                if inline_flows
+                    && container_allows_wrap
+                    && floats.is_empty()
+                    && matches!(child.box_type, BoxType::Inline)
+                    && child.style.display == rustkit_css::Display::Inline
+                {
+                    child.inline_flow = Some(InlineFlow {
+                        left: self.dimensions.content.x + line_left,
+                        width: line_avail,
+                        line_top: self.dimensions.content.y + cursor_y,
+                        pen: cursor_x,
+                    });
+                }
                 child.layout_with_collapse_in(&cb, margin_context, float_context, definite_height);
 
                 let child_width = child.dimensions.margin_box().width;
@@ -8323,7 +9128,13 @@ impl LayoutBox {
                 };
 
                 // Check if child fits on current line (nowrap/pre never soft-wrap)
-                if container_allows_wrap && cursor_x > 0.0 && cursor_x + child_width > line_avail {
+                // An inline that started here and wrapped in flow is already
+                // split across the lines (INLINE-MID-LINE).
+                if container_allows_wrap
+                    && cursor_x > 0.0
+                    && cursor_x + child_width > line_avail
+                    && child.inline_flow_end.is_none()
+                {
                     // Record completed line for text-align
                     if let Some(start) = line_start_index {
                         lines.push((
@@ -8441,6 +9252,18 @@ impl LayoutBox {
                     {
                         // SET2 (see the split run): the strut union per line.
                         let (own, lh, pitch) = wrapped_pitch.unwrap_or(((0.0, 0.0), line_height, line_height));
+                        // WRAPPED-SPAN-STRUT: SET2 steps the lines by the strut union, but each
+                        // line's baseline is also the LARGER ascent below its top, and the span
+                        // was left at its own half-leading. When the strut reaches higher above
+                        // the baseline than the run's box, the run sits that much lower on every
+                        // line (Chrome for Testing 148: a 12.8px span with line-height 1.5 in a
+                        // 16px Segoe UI block sits 17 - 15 = 2 lower; under Arial the two are
+                        // equal). Only an inline that starts its line: one after other content
+                        // shares a baseline the recorded-lines pass seats.
+                        let seat = (strut.0 - own.0).max(0.0);
+                        if wrapped_pitch.is_some() && cursor_x == 0.0 && seat > 0.0 {
+                            crate::flex::translate_subtree(child, 0.0, seat);
+                        }
                         if let Some(start) = line_start_index {
                             lines.push((
                                 start,
@@ -8491,17 +9314,13 @@ impl LayoutBox {
                 // tallest member (n54: `<label>Text:</label><input>` with no
                 // whitespace between built a 19px line for Chrome's 24).
                 let member_extents = match child.float {
-                    Float::None => child.line_member_baseline_extents(),
+                    Float::None => child.line_member_baseline_extents(&self.style),
                     _ => None,
                 };
                 if let Some((above, below)) = member_extents {
                     line_extents = (line_extents.0.max(above), line_extents.1.max(below));
                 }
-                let anchored_to_baseline = !matches!(
-                    child.style.vertical_align,
-                    rustkit_css::VerticalAlign::Top | rustkit_css::VerticalAlign::Bottom
-                );
-                if anchored_to_baseline && child.baseline_is_bottom_edge() {
+                if child.aligns_own_baseline() && child.baseline_is_bottom_edge() {
                     // Box bottom sits ON the baseline; the strut extends the
                     // line box below it (CSS2 §10.8.1).
                     line_below_baseline = line_below_baseline.max(child_height + strut_descent);
@@ -8586,11 +9405,12 @@ impl LayoutBox {
                         let t = t.clone();
                         child.layout_text_with_zero_wrap(t, &cb, true);
                     }
-                    _ => child.layout_with_collapse_in(
+                    _ => child.layout_flow_box(
                         &cb,
                         margin_context,
                         float_context,
                         definite_height,
+                        may_remeasure || (shared.is_some() && child.clear != Clear::None && !floats.is_empty()),
                     ),
                 }
                 // A cleared block that shares the floats is laid out again
@@ -8810,6 +9630,9 @@ impl LayoutBox {
             && match &self.style.height {
                 Length::Percent(_) => true,
                 Length::Calc(sum) => sum.percent != 0.0,
+                l @ (Length::Min(_) | Length::Max(_) | Length::Clamp(_)) => {
+                    crate::flex::has_percentage(l)
+                }
                 _ => false,
             }
     }
@@ -8855,6 +9678,15 @@ impl LayoutBox {
                 em * font_size
             }
             Length::Rem(rem) => rem * rustkit_css::root_font_px(),
+            // `min()`, `max()` and `clamp()` are definite on the same terms
+            // as `calc()`: a base is needed only for a percentage inside.
+            Length::Min(_) | Length::Max(_) | Length::Clamp(_)
+                if !crate::flex::has_percentage(&self.style.height)
+                    || base_is_definite
+                    || containing_block_height > 0.0 =>
+            {
+                self.length_to_px(&self.style.height, containing_block_height)
+            }
             _ => return None,
         };
         let content = if self.style.box_sizing == BoxSizing::BorderBox {
@@ -8909,8 +9741,30 @@ impl LayoutBox {
         let percent_is_auto = self.percent_height_computes_to_auto();
         match self.style.height {
             // Content-sized parent: the percentage is `auto` (see
-            // `mark_percent_height_bases`); the children already set it.
-            Length::Percent(_) | Length::Calc(_) if percent_is_auto => {}
+            // `mark_percent_height_bases`); the children already set it. As
+            // for `auto`, an aspect-ratio gives the height from the width
+            // (Chrome 148: `height:50%; aspect-ratio:1` in a 600px-wide
+            // auto-height parent is 600x600).
+            Length::Percent(_)
+            | Length::Calc(_)
+            | Length::Min(_)
+            | Length::Max(_)
+            | Length::Clamp(_)
+                if percent_is_auto =>
+            {
+                let padding_border_width = self.dimensions.padding.left
+                    + self.dimensions.padding.right
+                    + self.dimensions.border.left
+                    + self.dimensions.border_with_gutter().right;
+                if let Some(h) = aspect_ratio_content_height(
+                    &self.style,
+                    self.dimensions.content.width,
+                    padding_border_width,
+                    padding_border_height,
+                ) {
+                    self.dimensions.content.height = h;
+                }
+            }
             Length::Px(h) => {
                 // With box-sizing: border-box, specified height includes padding and border
                 self.dimensions.content.height = if is_border_box {
@@ -8988,6 +9842,32 @@ impl LayoutBox {
                 } else {
                     specified
                 };
+            }
+            // The comparison functions are lengths too, resolved like
+            // `calc()`: a percentage inside takes the base a bare percentage
+            // takes (viewport fallback included); without one no base is
+            // needed. They fell to the `auto` arm, so every `height: clamp()`
+            // laid out at its content height (perplexity's empty spacer
+            // `clamp(10rem, calc(60vh - 10rem), 40vh)` stayed 0 tall). A
+            // percentage against a content-sized parent took the
+            // `percent_is_auto` arm above already.
+            Length::Min(_) | Length::Max(_) | Length::Clamp(_) => {
+                let reference_height = match percent_base {
+                    Some(h) => Some(h),
+                    None if !crate::flex::has_percentage(&self.style.height) => Some(0.0),
+                    None if self.viewport.1 > 0.0 => Some(self.viewport.1),
+                    None => None,
+                };
+                if let Some(reference_height) = reference_height {
+                    let specified = self
+                        .length_to_px(&self.style.height, reference_height)
+                        .max(0.0);
+                    self.dimensions.content.height = if is_border_box {
+                        (specified - padding_border_height).max(0.0)
+                    } else {
+                        specified
+                    };
+                }
             }
             // The other viewport units are lengths like `vh`: they fell to
             // the `auto` arm, so `height: 2vw` was content-sized.
@@ -10613,7 +11493,9 @@ impl BorderRadius {
 }
 
 /// A paint command for rendering.
-#[derive(Debug, Clone)]
+/// `PartialEq` (SKIP-IDENTICAL-RENDER): two lists of equal commands draw the same frame. Floats compare
+/// as floats, so a NaN anywhere makes a list unequal to itself: drawn, never wrongly skipped.
+#[derive(Debug, Clone, PartialEq)]
 pub enum DisplayCommand {
     /// Fill a rectangle with a solid color.
     SolidColor(Color, Rect),
@@ -10843,6 +11725,9 @@ pub enum DisplayCommand {
         /// control is focused with a non-collapsed selection: painted in
         /// [`SELECTION_COLOR`] behind the text (`forms::calculate_selection_rects`).
         selection: Option<(usize, usize)>,
+        /// The value's letter-spacing, word-spacing and text-transform; the
+        /// caret and selection indices stay in `value`'s characters.
+        spacing: crate::forms::TextInputSpacing,
     },
     /// Draw a list box (`<select>` with `size > 1` or `multiple`): one row
     /// per option inside the frame, the selected rows highlighted, rows past
@@ -11048,6 +11933,22 @@ pub enum DisplayCommand {
     FillPolygon {
         points: Vec<(f32, f32)>,
         color: Color,
+    },
+    /// Consecutive same-colour convex quadrilaterals of a vector fill.
+    /// Each uses the same two triangles as a four-point FillPolygon.
+    FillQuads {
+        quads: std::sync::Arc<[[(f32, f32); 4]]>,
+        color: Color,
+    },
+    /// Fill a convex polygon whose colour varies linearly across it: one
+    /// colour per point (`colors[i]` at `points[i]`), blended between them
+    /// as the renderer's triangles interpolate, non-premultiplied. An SVG
+    /// linear gradient between two neighbouring stops is exactly this, so a
+    /// gradient fill is a few of these instead of one flat polygon per
+    /// pixel (SVG-GRADIENT-SHADED).
+    GradientPolygon {
+        points: Vec<(f32, f32)>,
+        colors: Vec<Color>,
     },
     /// Stroke a polygon.
     StrokePolygon {
@@ -11372,11 +12273,17 @@ pub fn tint_mask_commands(commands: &mut [DisplayCommand], color: Color) {
             | DisplayCommand::Line { color: c, .. }
             | DisplayCommand::Polyline { color: c, .. }
             | DisplayCommand::FillPolygon { color: c, .. }
+            | DisplayCommand::FillQuads { color: c, .. }
             | DisplayCommand::StrokePolygon { color: c, .. }
             | DisplayCommand::MaskedColor { color: c, .. } => tint(c),
             DisplayCommand::LinearGradient { stops, .. }
             | DisplayCommand::RadialGradient { stops, .. }
             | DisplayCommand::ConicGradient { stops, .. } => tint_stops(stops),
+            DisplayCommand::GradientPolygon { colors, .. } => {
+                for c in colors {
+                    tint(c);
+                }
+            }
             _ => {}
         }
     }
@@ -11447,6 +12354,21 @@ pub fn clip_vector_command(
 
     match command {
         C::FillPolygon { points, color } => fill(points, color, out),
+        C::FillQuads { quads, color } => {
+            for quad in quads.iter() {
+                fill(quad.to_vec(), color, out);
+            }
+        }
+        C::GradientPolygon { points, colors } => {
+            let b = bounds(&points, 0.0);
+            if points.len() < 3 || points.len() != colors.len() || misses(b) {
+                return;
+            }
+            let (points, colors) = if within(b) { (points, colors) } else { clip_gradient_polygon(points, colors, clip) };
+            if points.len() >= 3 {
+                out.push(C::GradientPolygon { points, colors });
+            }
+        }
         C::FillRect { rect, color } => {
             let (x0, y0) = (rect.x.max(left), rect.y.max(top));
             let (x1, y1) = ((rect.x + rect.width).min(right), (rect.y + rect.height).min(bottom));
@@ -11552,6 +12474,51 @@ pub fn clip_polygon(points: Vec<(f32, f32)>, clip: Rect) -> Vec<(f32, f32)> {
         }
     }
     output
+}
+
+/// The part of the convex polygon `points` inside `clip`, as
+/// [`clip_polygon`] cuts it, with a colour carried on each point.
+pub fn clip_gradient_polygon(
+    points: Vec<(f32, f32)>,
+    colors: Vec<Color>,
+    clip: Rect,
+) -> (Vec<(f32, f32)>, Vec<Color>) {
+    // `clip_polygon` with a colour carried on each point: a point made on a
+    // clip edge takes the colour that far along its side, which is the
+    // polygon's own (its colour is linear across it).
+    let lerp = |a: Color, b: Color, t: f32| {
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
+        Color::new(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b), a.a + (b.a - a.a) * t)
+    };
+    let edges = [
+        (true, clip.x, true),
+        (true, clip.x + clip.width, false),
+        (false, clip.y, true),
+        (false, clip.y + clip.height, false),
+    ];
+    let mut output: Vec<((f32, f32), Color)> = points.into_iter().zip(colors).collect();
+    for (vertical, bound, keep_from) in edges {
+        let input = std::mem::take(&mut output);
+        let Some(&last) = input.last() else {
+            break;
+        };
+        let along = |p: (f32, f32)| if vertical { p.0 } else { p.1 };
+        let inside = |p: (f32, f32)| if keep_from { along(p) >= bound } else { along(p) <= bound };
+        let mut previous = last;
+        for &current in &input {
+            if inside(current.0) != inside(previous.0) {
+                let t = (bound - along(previous.0)) / (along(current.0) - along(previous.0));
+                let x = previous.0 .0 + (current.0 .0 - previous.0 .0) * t;
+                let y = previous.0 .1 + (current.0 .1 - previous.0 .1) * t;
+                output.push((if vertical { (bound, y) } else { (x, bound) }, lerp(previous.1, current.1, t)));
+            }
+            if inside(current.0) {
+                output.push(current);
+            }
+            previous = current;
+        }
+    }
+    output.into_iter().unzip()
 }
 
 /// Where each copy of a background image goes: the tiles intersecting
@@ -12018,12 +12985,15 @@ impl std::fmt::Debug for ListGen {
 /// A display list of paint commands.
 #[derive(Debug, Clone)]
 pub struct DisplayList {
+    retained_text: retained_text::RetainedText,
+    backgrounds: retained_text::BackgroundSlots,
     /// In document coordinates, for a page that is not scrolled. Whatever
     /// draws a scrolled page draws this same list with the renderer's
     /// scroll offset set (`Renderer::set_scroll_offset`), which moves the
     /// list and holds the `PushViewportFixed` runs still; a point is
     /// tested with `LayoutBox::hit_test_scrolled`.
-    pub commands: Vec<DisplayCommand>,
+    pub commands: PaintCommands,
+    panels: Vec<panel::Slot>,
     /// Root element font size for rem unit calculations
     root_font_size: f32,
     /// Tree depth of the box being rendered (root = 0). The root's overflow
@@ -12174,7 +13144,10 @@ impl DisplayList {
     /// Create an empty display list.
     pub fn new() -> Self {
         Self {
-            commands: Vec::new(),
+            retained_text: Default::default(),
+            backgrounds: Default::default(),
+            commands: PaintCommands::default(),
+            panels: Vec::new(),
             root_font_size: 16.0,
             depth: 0,
             root_overflow_visible: true,
@@ -12198,7 +13171,10 @@ impl DisplayList {
         // anonymous viewport box, not <html>; the engine publishes <html>'s size.
         let root_font_size = rustkit_css::root_font_px();
         DisplayList {
-            commands: Vec::new(),
+            retained_text: Default::default(),
+            backgrounds: Default::default(),
+            commands: PaintCommands::default(),
+            panels: Vec::new(),
             root_font_size,
             depth: 0,
             root_overflow_visible: root.style.overflow_x == rustkit_css::Overflow::Visible
@@ -12239,6 +13215,29 @@ impl DisplayList {
         list.text_selection = selection;
         list.text_caret = caret;
         list.render_stacking_context(root, 0, &mut 0);
+        list
+    }
+
+    /// Build for a view replacing its last published list. The previous
+    /// list may still be on screen and stays immutable throughout.
+    pub fn build_replacing(
+        root: &LayoutBox,
+        selection: HashMap<usize, (usize, usize)>,
+        caret: Option<(usize, usize)>,
+        previous: Option<std::sync::Arc<Self>>,
+    ) -> Self {
+        let mut list = Self::for_root(root);
+        if selection.is_empty() && caret.is_none() && !paint0_probe() {
+            if text::pass_memo_mode() == text::PassMemoMode::On {
+                list.retained_text.begin(previous);
+            }
+            list.backgrounds.begin();
+        }
+        list.text_selection = selection;
+        list.text_caret = caret;
+        list.render_stacking_context(root, 0, &mut 0);
+        list.retained_text.finish();
+        list.backgrounds.original_len = list.commands.len();
         list
     }
 
@@ -12531,12 +13530,16 @@ impl DisplayList {
         // page's own scroll is one translate around the list.
         let overflow_clip = self.overflow_clip(layout_box);
         let element_scroll = layout_box.element_scroll.get();
+        let mut panel_start = None;
         if let Some((rect, radius)) = overflow_clip {
             if radius.is_zero() {
                 self.commands.push(DisplayCommand::PushClip(rect));
             } else {
                 self.commands
                     .push(DisplayCommand::PushClipRounded { rect, radius });
+            }
+            if layout_box.is_element_scroller() && self.panels.len() <= 128 {
+                panel_start = Some(self.commands.len());
             }
             self.open_scroll_of(element_scroll);
             if !positioned {
@@ -12549,11 +13552,6 @@ impl DisplayList {
         // children taken in when this box is a stacking context (`LayoutBox::stack_entries`, which the
         // hit test reads too, so the picture and the hit agree).
         *layer += layout_box.children.len() as u32;
-        let order = layout_box.paint_stack_order(self.stack_gen.0, lifts, reached);
-        let boxes = order.boxes(layout_box);
-        let (negative_z, normal_flow, positive_z) = order.entries(&boxes);
-        let passes_lift = lifts || reached;
-
         let items_paint_as_units = matches!(
             layout_box.style.display,
             rustkit_css::Display::Flex
@@ -12561,6 +13559,28 @@ impl DisplayList {
                 | rustkit_css::Display::Grid
                 | rustkit_css::Display::InlineGrid
         );
+        // No sorting or child order allocation for a single ordinary
+        // text leaf. The parent's clip, ellipsis and scroll are open.
+        // Hit testing can still compute an order on demand.
+        let (negative_z, normal_flow, positive_z) = match layout_box.children.as_slice() {
+            [] => Default::default(),
+            [child] if Self::plain_text_leaf(child) => {
+                self.render_box_content(child);
+                Default::default()
+            }
+            // The enclosing context already lifted positioned children
+            // and nested contexts. Without floats, the rest are precisely
+            // the normal-flow entries of stack_entries, in child order.
+            children if reached && !lifts && children.iter().all(|c| c.float == Float::None) => {
+                self.render_reached_children(layout_box, z_index, layer, items_paint_as_units);
+                Default::default()
+            }
+            _ => {
+                let order = layout_box.paint_stack_order(self.stack_gen.0, lifts, reached);
+                order.entries(&order.boxes(layout_box))
+            }
+        };
+        let passes_lift = lifts || reached;
 
         // A positioned box with a clip does not list it in `escapable_clips`.
         let unlisted_clip = overflow_clip.filter(|_| positioned);
@@ -12610,7 +13630,17 @@ impl DisplayList {
         }
         // CH2.E7: a scroller's styled scrollbars, over its content, in the
         // border box but outside the padding-box clip.
+        let before_bars = self.commands.len();
         self.commands.extend(scroll::scrollbar_commands(layout_box));
+        if let Some(start) = panel_start {
+            self.panels.push(panel::Slot {
+                node: layout_box.node_id.unwrap(),
+                start,
+                close: before_bars - 1,
+                end: self.commands.len(),
+                offset: element_scroll,
+            });
+        }
         if let Some(outer) = outer_ellipsis {
             self.ellipsis = outer;
         }
@@ -12673,6 +13703,49 @@ impl DisplayList {
                 }
             }
             self.escapable_clips = outer;
+        }
+    }
+
+    /// Paint children in flow once an enclosing stacking context has
+    /// collected the positioned descendants and nested contexts. Ordinary
+    /// inline wrappers keep the same clip, ellipsis and outline scopes, so
+    /// they can paint their own content and continue this walk directly.
+    fn render_reached_children(&mut self, parent: &LayoutBox, z_index: i32, layer: &mut u32, items: bool) {
+        for child in &parent.children {
+            if Self::plain_text_leaf(child) {
+                self.render_box_content(child);
+                continue;
+            }
+            if parent.child_paint_z(child).is_some() || parent.child_forms_stacking_context(child) {
+                continue;
+            }
+            let reached = !child.clips_for_stacking();
+            // child_forms_stacking_context already excludes transforms,
+            // filters and opacity. A named animation can still settle faded.
+            if reached && !items
+                && matches!(child.box_type, BoxType::Inline)
+                && child.style.display == rustkit_css::Display::Inline
+                && child.style.position == rustkit_css::Position::Static
+                && child.style.overflow_x == rustkit_css::Overflow::Visible
+                && child.style.overflow_y == rustkit_css::Overflow::Visible
+                && child.stacking_context.is_none()
+                && child.sticky_rule.get().is_none()
+                && child.style.backdrop_filter.is_empty()
+                && child.style.outline.style == rustkit_css::OutlineStyle::None
+                && Self::group_opacity(child) == 1.0
+                && child.children.iter().all(|c| c.float == Float::None)
+            {
+                self.render_box_content(child);
+                self.depth += 1;
+                *layer += child.children.len() as u32;
+                self.render_reached_children(child, z_index, layer, false);
+                self.depth -= 1;
+            } else {
+                self.next_stacking = (false, reached);
+                self.next_keeps_clips = false;
+                self.painting_item = items;
+                self.render_stacking_context(child, z_index, layer);
+            }
         }
     }
 
@@ -12958,6 +14031,24 @@ impl DisplayList {
             None
         };
         Some(std::mem::replace(&mut self.ellipsis, scope))
+    }
+
+    /// Text has no outline, backdrop, shape clip or group opacity of its
+    /// own. Pseudo-element text can still carry transforms and filters.
+    fn plain_text_leaf(b: &LayoutBox) -> bool {
+        matches!(b.box_type, BoxType::Text(_))
+            && b.children.is_empty()
+            && b.position == Position::Static
+            && b.float == Float::None
+            && b.sticky_rule.get().is_none()
+            && b.stacking_context.is_none()
+            && b.style.filter.is_empty()
+            && b.style.transform.ops.is_empty()
+            && b.style.translate.is_none()
+            && b.style.rotate.is_none()
+            && b.style.scale.is_none()
+            && b.style.overflow_x == rustkit_css::Overflow::Visible
+            && b.style.overflow_y == rustkit_css::Overflow::Visible
     }
 
     /// Render a layout box's own content (shadows, background, borders, text, images).
@@ -13584,12 +14675,21 @@ impl DisplayList {
     }
 
     fn render_background(&mut self, layout_box: &LayoutBox) {
+        let s = &layout_box.style;
+        // A transparent border-box background with no layers emits no
+        // commands. Other clip modes can still emit a clip pair.
+        if s.background_color.a <= 0.0
+            && s.background_layers.is_empty()
+            && s.background_gradient.is_none()
+            && s.background_clip == rustkit_css::BackgroundClip::BorderBox
+        {
+            return;
+        }
         if self.render_masked_background(layout_box) {
             return;
         }
         let d = &layout_box.dimensions;
         let border_rect = d.border_box();
-        let s = &layout_box.style;
 
         // Get font size for relative length calculations
         let font_size = match s.font_size {
@@ -13659,6 +14759,9 @@ impl DisplayList {
         // This must be painted even if there's a gradient, as the gradient may be semi-transparent
         let color = s.background_color;
         if color.a > 0.0 {
+            if let Some(node) = layout_box.node_id {
+                self.backgrounds.record(node, self.commands.len());
+            }
             if radius.is_zero() || needs_clip {
                 // When clipping, use solid rect within the clipped area
                 self.commands
@@ -13750,6 +14853,7 @@ impl DisplayList {
             let size = self.convert_background_size(&layer.size, origin);
             let (position, offset) = self.convert_background_position(&layer.position);
             let repeat = self.convert_background_repeat(layer.repeat);
+            self.backgrounds.has_resources = true;
             self.commands.push(DisplayCommand::MaskedColor {
                 color,
                 url: url.clone(),
@@ -13947,6 +15051,7 @@ impl DisplayList {
                 let (position, offset) = self.convert_background_position(&layer.position);
                 let repeat = self.convert_background_repeat(layer.repeat);
 
+                self.backgrounds.has_resources = true;
                 self.commands.push(DisplayCommand::BackgroundImage {
                     url: url.clone(),
                     rect: container,
@@ -14103,6 +15208,9 @@ impl DisplayList {
     /// Render borders.
     fn render_borders(&mut self, layout_box: &LayoutBox) {
         let d = &layout_box.dimensions;
+        if d.border == EdgeSizes::default() {
+            return;
+        }
         let radius = self.border_radius_px(layout_box);
         let widths = [d.border.top, d.border.right, d.border.bottom, d.border.left];
         self.paint_border_ring(&layout_box.style, d.border_box(), widths, radius);
@@ -14212,9 +15320,6 @@ impl DisplayList {
         if let BoxType::Text(ref raw_text) = layout_box.box_type {
             let style = &layout_box.style;
 
-            // Apply text-transform (uppercase, lowercase, capitalize)
-            let text = apply_text_transform(raw_text, style.text_transform);
-
             let font_size = match &style.font_size {
                 Length::Px(px) => *px,
                 _ => 16.0,
@@ -14227,6 +15332,18 @@ impl DisplayList {
             let x = layout_box.dimensions.content.x;
             let content_y = layout_box.dimensions.content.y;
             let text_width = layout_box.dimensions.content.width;
+
+            let slot = if self.ellipsis.is_none() {
+                self.retained_text.slot(layout_box, raw_text, font_size)
+            } else {
+                None
+            };
+            if let Some(key) = slot {
+                if self.retained_text.replay(key, raw_text, style, font_size, &mut self.commands) {
+                    return;
+                }
+            }
+            let text = apply_text_transform(raw_text, style.text_transform);
 
             // Calculate half-leading for proper baseline alignment
             // CSS line-height creates extra space above and below the text content
@@ -14288,97 +15405,67 @@ impl DisplayList {
                     }
                 }
             }
-            let mut line_index = 0usize;
-            let render_lines: Vec<(String, f32, f32, f32, f32, f32)> = match &layout_box.text_lines {
-                Some(lines) => lines
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, l)| !l.text.is_empty())
-                    .map(|(i, l)| {
-                        // ONE definition of where a fragment sits, shared with
-                        // the layout export's inline union (TextLine::
-                        // fragment_rect). `x`/`content_y` are this box's
-                        // content origin, which is what that rule takes.
-                        let frag = l.fragment_rect(
-                            i,
-                            x,
-                            content_y,
-                            line_height,
-                            layout_box.text_line_pitch.unwrap_or(line_height),
-                        );
-                        (
-                            apply_text_transform(&l.text, style.text_transform),
-                            frag.x,
-                            frag.y + half_leading,
-                            frag.width,
-                            frag.y,
-                            l.justify_space,
-                        )
-                    })
-                    .collect(),
-                None => vec![(
-                    text.clone(),
-                    x,
-                    content_y + half_leading,
-                    text_width,
-                    content_y,
-                    0.0,
-                )],
-            };
+            // Stream fragments directly into the command buffer. An
+            // unwrapped run can give its transformed string to the command.
+            let single = layout_box.text_lines.is_none().then_some((
+                text, x, content_y + half_leading, text_width, content_y, 0.0,
+            ));
+            let fragments = layout_box
+                .text_lines
+                .iter()
+                .flatten()
+                .enumerate()
+                .filter(|(_, l)| !l.text.is_empty())
+                .map(|(i, l)| {
+                    // ONE definition of where a fragment sits, shared with
+                    // the layout export's inline union (TextLine::
+                    // fragment_rect). `x`/`content_y` are this box's
+                    // content origin, which is what that rule takes.
+                    let frag = l.fragment_rect(
+                        i,
+                        x,
+                        content_y,
+                        line_height,
+                        layout_box.text_line_pitch.unwrap_or(line_height),
+                    );
+                    (
+                        apply_text_transform(&l.text, style.text_transform),
+                        frag.x,
+                        frag.y + half_leading,
+                        frag.width,
+                        frag.y,
+                        l.justify_space,
+                    )
+                });
 
             // PAINT-0 seating probe (RUSTKIT_PAINT_PROBE=1): log the layout
             // half of the glyph seating chain so flat-1.2 vs metrics-normal
             // builds can be diffed line-by-line (forensics 2026-07-16 §4.2).
-            if paint0_probe() {
-                for (t, _lx, ly, _lw, _top, _js) in &render_lines {
+            for (line_index, (text, x, y, text_width, line_top, justify_space)) in
+                fragments.chain(single).enumerate()
+            {
+                if paint0_probe() {
                     eprintln!(
                         "PAINT0 layout text={:?} fs={} lh={} asc={} desc={} half={} content_y={} y_cmd={}",
-                        t.chars().take(16).collect::<String>(),
+                        text.chars().take(16).collect::<String>(),
                         font_size,
                         line_height,
                         seat_ascent,
                         seat_descent,
                         half_leading,
                         content_y,
-                        ly
+                        y
                     );
                 }
-            }
-
-            for (text, x, y, text_width, line_top, justify_space) in render_lines {
                 let line_start = line_starts.get(line_index).copied().unwrap_or(0);
-                line_index += 1;
                 // ADVANCE CONTRACT: ONE shape call feeds BOTH command types —
                 // layout's per-char advances and ascent ride the command so
                 // paint places glyphs exactly where layout measured them.
                 // (GradientText was skipped by the old continue-before-shape
                 // and re-owned pitch + baseline in paint — the last dual
                 // text path.)
-                let shaped = shape_line(&text, style, font_size);
-                let mut advances = shaped.as_ref().and_then(char_advances_of);
-                // FACE CONTRACT: the face each character was measured in
-                // rides with its advance; paint draws from it (see
-                // `DisplayCommand::Text::faces`).
-                let faces = shaped.as_ref().and_then(char_faces_of);
-                // SHAPED-RUN CONTRACT (S0): the same shape call, frozen with
-                // the justification slack in it. `advances` above is its
-                // projection onto characters and stays for the old path.
-                let line_run = shaped
-                    .as_ref()
-                    .and_then(|shaped| GlyphRun::freeze(shaped, justify_space));
-                // A justified line widens each word separator by the slack
-                // layout distributed (TextLine::justify_space). Only the
-                // per-char advance path can carry it: when shaping fell back
-                // (ligature clusters) the line paints at natural spacing.
-                if justify_space > 0.0 {
-                    if let Some(adv) = advances.as_mut() {
-                        for (a, c) in adv.iter_mut().zip(text.chars()) {
-                            if TextLine::is_word_separator(c) {
-                                *a += justify_space;
-                            }
-                        }
-                    }
-                }
+                let PaintedLine { advances, faces, run: line_run, .. } =
+                    paint_line(&text, style, font_size, justify_space).unwrap_or_default();
 
                 // The document selection, behind this line's glyphs: from
                 // the advance of the characters before it to the advance
@@ -14460,7 +15547,7 @@ impl DisplayList {
                                 // the kept glyphs, then the ellipsis shaped
                                 // alone in the same face (as its advance was).
                                 let kept = advances.len().saturating_sub(1);
-                                let ellipsis = shape_line("\u{2026}", style, font_size);
+                                let ellipsis = paint_line("\u{2026}", style, font_size, 0.0);
                                 // The faces are cut the same way; the
                                 // ellipsis carries the face it was shaped in.
                                 let faces = faces.map(|f| {
@@ -14468,7 +15555,7 @@ impl DisplayList {
                                     cut.push(
                                         ellipsis
                                             .as_ref()
-                                            .and_then(|e| e.glyphs.first().map(|g| g.face))
+                                            .and_then(|e| e.first_face)
                                             .unwrap_or(rustkit_text::GlyphFace::Primary),
                                     );
                                     cut
@@ -14476,8 +15563,9 @@ impl DisplayList {
                                 let line_run = line_run.and_then(|run| {
                                     ellipsis
                                         .as_ref()
-                                        .and_then(|tail| GlyphRun::freeze(tail, 0.0))
-                                        .and_then(|tail| run.cut_with_tail(kept, &tail))
+                                        .and_then(|tail| tail.run.as_deref())
+                                        .and_then(|tail| run.cut_with_tail(kept, tail))
+                                        .map(std::sync::Arc::new)
                                 });
                                 (text, Some(advances), faces, width, line_run)
                             }
@@ -14495,7 +15583,7 @@ impl DisplayList {
                     // Emit gradient text command
                     if let Some(gradient) = &style.background_gradient {
                         self.commands.push(DisplayCommand::GradientText {
-                            text: text.clone(),
+                            text,
                             x,
                             y,
                             font_size,
@@ -14516,8 +15604,21 @@ impl DisplayList {
                     }
                 }
 
+                let decoration_line = style.text_decoration_line;
+                let decorated = decoration_line.underline
+                    || decoration_line.overline
+                    || decoration_line.line_through;
+                let decoration_metrics = decorated.then(|| {
+                    measure_text_advanced(
+                        &text,
+                        &style.font_family,
+                        font_size,
+                        style.font_weight,
+                        style.font_style,
+                    )
+                });
                 self.commands.push(DisplayCommand::Text {
-                    text: text.clone(),
+                    text,
                     x,
                     y,
                     color: style.color,
@@ -14531,17 +15632,16 @@ impl DisplayList {
                     },
                     advances,
                     ascent: Some(seat_ascent),
-                    run: line_run.map(std::sync::Arc::new),
+                    run: line_run,
                     faces,
                     undilated: !style.text_dilated(),
                 });
+                if let Some(key) = slot {
+                    self.retained_text.record(key, half_leading, &self.commands);
+                }
 
                 // Draw text decorations
-                let decoration_line = style.text_decoration_line;
-                if decoration_line.underline
-                    || decoration_line.overline
-                    || decoration_line.line_through
-                {
+                if let Some(metrics) = decoration_metrics {
                     let decoration_color = style.text_decoration_color.unwrap_or(style.color);
                     let decoration_style = match style.text_decoration_style {
                         rustkit_css::TextDecorationStyle::Solid => TextDecorationStyleValue::Solid,
@@ -14556,15 +15656,6 @@ impl DisplayList {
                         }
                         rustkit_css::TextDecorationStyle::Wavy => TextDecorationStyleValue::Wavy,
                     };
-
-                    // Get actual font metrics for accurate decoration positioning
-                    let metrics = measure_text_advanced(
-                        &text,
-                        &style.font_family,
-                        font_size,
-                        style.font_weight,
-                        style.font_style,
-                    );
 
                     // Calculate thickness from style or font metrics
                     let thickness = match style.text_decoration_thickness {
@@ -14679,6 +15770,7 @@ impl DisplayList {
                 };
 
                 // Generate image display command
+                self.backgrounds.has_resources = true;
                 let cmd = crate::images::render_image(
                     url,
                     container,
@@ -14866,6 +15958,7 @@ impl DisplayList {
                     focused: layout_box.focused_caret.is_some(),
                     caret_position: layout_box.focused_caret,
                     selection: layout_box.focused_selection.filter(|_| layout_box.focused_caret.is_some()),
+                    spacing: text_input_spacing(&layout_box.style, font_size),
                 });
             }
             FormControlType::TextArea {
@@ -14897,6 +15990,7 @@ impl DisplayList {
                     focused: layout_box.focused_caret.is_some(),
                     caret_position: layout_box.focused_caret,
                     selection: layout_box.focused_selection.filter(|_| layout_box.focused_caret.is_some()),
+                    spacing: text_input_spacing(&layout_box.style, font_size),
                 });
             }
             FormControlType::Button { label, .. } => {
@@ -15063,9 +16157,30 @@ impl DisplayList {
                     focused: false,
                     caret_position: None,
                     selection: None,
+                    spacing: crate::forms::TextInputSpacing::default(),
                 });
             }
         }
+    }
+}
+
+/// Per-character pair kerning for `text` in `font_family` (a CSS family list), as page text
+/// is kerned (`TextShaper::pair_kerning`); zeros where it is not measured (not macOS). Text
+/// controls add it to their per-character advances (INPUT-PAIR-KERNING).
+pub fn text_pair_kerning(text: &str, font_family: &str, font_size: f32, font_weight: u16) -> Vec<f32> {
+    #[cfg(target_os = "macos")]
+    {
+        TextShaper::new().pair_kerning(
+            text,
+            &FontFamilyChain::from_css_value(font_family),
+            rustkit_css::FontWeight(font_weight),
+            font_size,
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (font_family, font_size, font_weight);
+        vec![0.0; text.chars().count()]
     }
 }
 
@@ -15099,6 +16214,64 @@ pub fn measure_text_advanced(
 /// strings.
 pub(crate) const TEXT_MEASURE_MEMO_CAP: usize = 16384;
 
+/// The text-measure memo's key (TEXT-MEMO-KEY): the text, the family name
+/// and the numbers that select a measurement. Owned only when stored; a
+/// lookup borrows the strings ([`MeasureKeyLike`]).
+#[derive(PartialEq, Eq)]
+struct MeasureKey {
+    text: String,
+    family: String,
+    nums: MeasureNums,
+}
+
+/// Size, weight, style, letter and word spacing, as bits.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MeasureNums(u32, u16, u8, u32, u32);
+
+/// One view of a measure key, owned or borrowed: both hash and compare
+/// through `parts`, so a borrowed probe finds the owned entry.
+trait MeasureKeyLike {
+    fn parts(&self) -> (&str, &str, MeasureNums);
+}
+
+impl MeasureKeyLike for MeasureKey {
+    fn parts(&self) -> (&str, &str, MeasureNums) {
+        (&self.text, &self.family, self.nums)
+    }
+}
+
+impl MeasureKeyLike for (&str, &str, MeasureNums) {
+    fn parts(&self) -> (&str, &str, MeasureNums) {
+        *self
+    }
+}
+
+impl std::hash::Hash for MeasureKey {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.parts().hash(h)
+    }
+}
+
+impl std::hash::Hash for dyn MeasureKeyLike + '_ {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.parts().hash(h)
+    }
+}
+
+impl PartialEq for dyn MeasureKeyLike + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn MeasureKeyLike + '_ {}
+
+impl<'a> std::borrow::Borrow<dyn MeasureKeyLike + 'a> for std::rc::Rc<MeasureKey> {
+    fn borrow(&self) -> &(dyn MeasureKeyLike + 'a) {
+        &**self
+    }
+}
+
 /// Measure text using the text shaper with letter-spacing and word-spacing.
 ///
 /// This provides accurate text measurement using DirectWrite on Windows,
@@ -15122,30 +16295,33 @@ pub fn measure_text_with_spacing(
 ) -> TextMetrics {
     use std::cell::RefCell;
 
-    type Key = (String, String, u32, u16, u8, u32, u32);
     thread_local! {
-        static MEMO: RefCell<text_memo::TextMemo<Key, TextMetrics>> =
+        static MEMO: RefCell<text_memo::TextMemo<MeasureKey, TextMetrics>> =
             RefCell::new(text_memo::TextMemo::new(TEXT_MEASURE_MEMO_CAP));
     }
 
     let generation = rustkit_text::webfonts::generation();
-    let key: Key = (
-        text.to_string(),
-        font_family.to_string(),
+    let nums = MeasureNums(
         font_size.to_bits(),
         font_weight.0,
         font_style as u8,
         letter_spacing.to_bits(),
         word_spacing.to_bits(),
     );
+    // Looked up by the borrowed text and family name: only a miss builds the
+    // owned key it stores (TEXT-MEMO-KEY).
+    let probe = (text, font_family, nums);
     let cached = MEMO.with(|m| {
         let mut m = m.borrow_mut();
         m.sync_generation(generation);
-        m.get(&key)
+        m.get_by(&probe as &dyn MeasureKeyLike)
     });
     if let Some(metrics) = cached {
         return metrics;
     }
+    #[cfg(test)]
+    TEXT_MEASURE_KEYS.with(|n| n.set(n.get() + 1));
+    let key = MeasureKey { text: text.to_string(), family: font_family.to_string(), nums };
     let metrics = shape_text_metrics(
         text,
         font_family,
@@ -15164,6 +16340,13 @@ thread_local! {
     /// Uncached text measurements on this thread (see
     /// `measure_text_with_spacing`).
     static TEXT_SHAPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Owned memo keys `measure_text_with_spacing` built on this thread (a
+    /// copy of the text and of the family name each): TEXT-MEMO-KEY.
+    pub(crate) static TEXT_MEASURE_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Shape `text` and return its metrics (uncached; see
@@ -15210,25 +16393,199 @@ fn shape_text_metrics(
     }
 }
 
+/// A text control's [`forms::TextInputSpacing`]: its style's spacing in px
+/// at `font_size`, and its `text-transform`.
+fn text_input_spacing(style: &rustkit_css::ComputedStyle, font_size: f32) -> crate::forms::TextInputSpacing {
+    let (letter_spacing, word_spacing) = style_spacing_px(style, font_size);
+    crate::forms::TextInputSpacing { letter_spacing, word_spacing, text_transform: style.text_transform }
+}
+
+/// `style`'s `letter-spacing` and `word-spacing` in px at `font_size`.
+fn style_spacing_px(style: &rustkit_css::ComputedStyle, font_size: f32) -> (f32, f32) {
+    let px = |l: &Length| match *l {
+        Length::Px(px) => px,
+        Length::Em(em) => em * font_size,
+        Length::Rem(rem) => rem * rustkit_css::root_font_px(),
+        _ => 0.0,
+    };
+    (px(&style.letter_spacing), px(&style.word_spacing))
+}
+
+/// The position-independent part of a text command. Retain this instead
+/// of the shaper's temporary glyphs. Placement, selection, ellipsis,
+/// decoration and colour still come from the current display list.
+#[derive(Clone, Debug, Default)]
+struct PaintedLine {
+    advances: Option<Vec<f32>>,
+    faces: Option<Vec<rustkit_text::GlyphFace>>,
+    run: Option<std::sync::Arc<GlyphRun>>,
+    // Ellipsis uses the first glyph even when there is no 1:1 projection.
+    first_face: Option<rustkit_text::GlyphFace>,
+}
+
+impl PaintedLine {
+    fn new(text: &str, shaped: &ShapedRun, justify_space: f32) -> Self {
+        let mut advances = char_advances_of(shaped);
+        if justify_space > 0.0 {
+            if let Some(adv) = advances.as_mut() {
+                for (a, c) in adv.iter_mut().zip(text.chars()) {
+                    if TextLine::is_word_separator(c) {
+                        *a += justify_space;
+                    }
+                }
+            }
+        }
+        Self {
+            advances,
+            faces: char_faces_of(shaped),
+            run: GlyphRun::freeze(shaped, justify_space).map(std::sync::Arc::new),
+            first_face: shaped.glyphs.first().map(|g| g.face),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        self.advances.as_ref().map_or(0, |v| v.capacity() * size_of::<f32>())
+            + self.faces.as_ref().map_or(0, |v| v.capacity() * size_of::<rustkit_text::GlyphFace>())
+            + self.run.as_ref().map_or(0, |r| {
+                size_of::<GlyphRun>() + 2 * size_of::<usize>() + r.face.postscript_name.capacity()
+                    + r.glyphs.capacity() * size_of::<RunGlyph>()
+                    + r.variations.capacity() * size_of::<(u32, f32)>()
+                    + r.language.as_ref().map_or(0, String::capacity)
+            })
+    }
+}
+
+/// `paint_line`'s whole input and the web-font generation.
+struct LineRunKey {
+    text: String,
+    family: String,
+    weight: u16,
+    style: rustkit_css::FontStyle,
+    stretch: rustkit_css::FontStretch,
+    size: u32,
+    letter_spacing: u32,
+    word_spacing: u32,
+    justify_space: u32,
+    generation: u64,
+}
+
+thread_local! {
+    pub(crate) static LINE_RUN_MEMO: std::cell::RefCell<pass_memo::PassMemo<LineRunKey, PaintedLine>> =
+        std::cell::RefCell::new(pass_memo::PassMemo::new(&text::TEXT_PASS_MEMO_BUDGET));
+}
+
+/// The view whose display list is built now (PASS-MEMO): painted lines it does not repeat from
+/// its last list are dropped after this one. The engine calls it once per display list.
+pub fn begin_paint_pass(owner: u64) {
+    LINE_RUN_MEMO.with(|m| m.borrow_mut().begin(owner));
+}
+
+/// The view whose layout pass starts now (PASS-MEMO); see [`text::begin_layout_pass`].
+pub fn begin_layout_pass(owner: u64) {
+    text::begin_layout_pass(owner);
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let (bytes, evictions) = text::pass_memo_budget();
+        let (wrap_hits, wrap_misses) = text::wrap_memo_counts();
+        let (line_hits, line_misses) = line_run_memo_counts();
+        tracing::debug!(
+            owner, bytes, evictions, wrap_hits, wrap_misses, line_hits, line_misses,
+            "pass memo: layout pass begins"
+        );
+    }
+}
+
+/// This thread's line-run memo hits and misses so far (PASS-MEMO).
+pub fn line_run_memo_counts() -> (u64, u64) {
+    LINE_RUN_MEMO.with(|m| m.borrow().counts())
+}
+
 /// One line of `text` shaped in `style`, letter/word-spacing applied: the
 /// single shape call behind `shape_line_advances` and `shape_line_run`.
-fn shape_line(
+/// Kept between display lists (PASS-MEMO, TEXT-RELAYOUT): a line a relayout
+/// did not change is not shaped again; the key is compared in full.
+fn paint_line(
+    text: &str,
+    style: &rustkit_css::ComputedStyle,
+    font_size: f32,
+    justify_space: f32,
+) -> Option<PaintedLine> {
+    let fresh = || {
+        shape_line_uncached(text, style, font_size)
+            .map(|s| PaintedLine::new(text, &s, justify_space))
+    };
+    if !text::pass_memo_on() {
+        return fresh();
+    }
+    use std::hash::{Hash, Hasher};
+    let (letter_spacing, word_spacing) = style_spacing_px(style, font_size);
+    let generation = rustkit_text::webfonts::generation();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    style.font_family.hash(&mut h);
+    style.font_weight.0.hash(&mut h);
+    std::mem::discriminant(&style.font_style).hash(&mut h);
+    std::mem::discriminant(&style.font_stretch).hash(&mut h);
+    font_size.to_bits().hash(&mut h);
+    letter_spacing.to_bits().hash(&mut h);
+    word_spacing.to_bits().hash(&mut h);
+    justify_space.to_bits().hash(&mut h);
+    generation.hash(&mut h);
+    let hash = h.finish();
+    let matches = |k: &LineRunKey| {
+        k.text == text
+            && k.family == style.font_family
+            && k.weight == style.font_weight.0
+            && k.style == style.font_style
+            && k.stretch == style.font_stretch
+            && k.size == font_size.to_bits()
+            && k.letter_spacing == letter_spacing.to_bits()
+            && k.word_spacing == word_spacing.to_bits()
+            && k.justify_space == justify_space.to_bits()
+            && k.generation == generation
+    };
+    if let Some(run) = LINE_RUN_MEMO.with(|m| m.borrow_mut().get(hash, matches)) {
+        if text::pass_memo_mode() == text::PassMemoMode::Verify {
+            match fresh() {
+                Some(fresh) => text::verify_pass_memo_hit("line-run", text, &run, &fresh),
+                None => panic!(
+                    "PASS-MEMO verify: the line-run memo answered {text:?} but the uncached shape \
+                     failed"
+                ),
+            }
+        }
+        return Some(run);
+    }
+    let run = fresh()?;
+    if rustkit_text::webfonts::generation() == generation {
+        use std::mem::size_of;
+        let bytes = size_of::<LineRunKey>() + text.len() + style.font_family.len() + 64
+            + size_of::<PaintedLine>() + run.heap_bytes();
+        let key = LineRunKey {
+            text: text.to_owned(),
+            family: style.font_family.clone(),
+            weight: style.font_weight.0,
+            style: style.font_style,
+            stretch: style.font_stretch,
+            size: font_size.to_bits(),
+            letter_spacing: letter_spacing.to_bits(),
+            word_spacing: word_spacing.to_bits(),
+            justify_space: justify_space.to_bits(),
+            generation,
+        };
+        if text::pass_memo_room(bytes) {
+            LINE_RUN_MEMO.with(|m| m.borrow_mut().insert(hash, key, run.clone(), bytes));
+        }
+    }
+    Some(run)
+}
+
+fn shape_line_uncached(
     text: &str,
     style: &rustkit_css::ComputedStyle,
     font_size: f32,
 ) -> Option<ShapedRun> {
-    let letter_spacing = match style.letter_spacing {
-        Length::Px(px) => px,
-        Length::Em(em) => em * font_size,
-        Length::Rem(rem) => rem * rustkit_css::root_font_px(),
-        _ => 0.0,
-    };
-    let word_spacing = match style.word_spacing {
-        Length::Px(px) => px,
-        Length::Em(em) => em * font_size,
-        Length::Rem(rem) => rem * rustkit_css::root_font_px(),
-        _ => 0.0,
-    };
+    let (letter_spacing, word_spacing) = style_spacing_px(style, font_size);
     let shaper = TextShaper::new();
     let chain = FontFamilyChain::from_css_value(&style.font_family);
     let mut run = shaper
@@ -15272,9 +16629,7 @@ pub fn shape_line_advances(
     style: &rustkit_css::ComputedStyle,
     font_size: f32,
 ) -> Option<Vec<f32>> {
-    shape_line(text, style, font_size)
-        .as_ref()
-        .and_then(char_advances_of)
+    paint_line(text, style, font_size, 0.0)?.advances
 }
 
 /// The frozen run for one line of `text` in `style` (SHAPED-RUN CONTRACT,
@@ -15288,9 +16643,9 @@ pub fn shape_line_run(
     font_size: f32,
     justify_space: f32,
 ) -> Option<GlyphRun> {
-    shape_line(text, style, font_size)
-        .as_ref()
-        .and_then(|run| GlyphRun::freeze(run, justify_space))
+    paint_line(text, style, font_size, justify_space)?
+        .run
+        .map(std::sync::Arc::unwrap_or_clone)
 }
 
 /// Simple text measurement (fallback when shaping is unavailable).
@@ -15913,7 +17268,7 @@ mod tests {
         small.font_size = Length::Px(11.0);
         let span = LayoutBox::new(BoxType::Inline, small.clone());
         assert_eq!(
-            span.line_member_baseline_extents(),
+            span.line_member_baseline_extents(&body),
             Some(LayoutBox::text_line_box_extents(&small))
         );
     }
@@ -16913,7 +18268,7 @@ mod tests {
         // propagates to the viewport instead — `body { overflow: hidden }`
         // must not cut the page at body's padding box.
         let mut body = rounded_overflow_parent(0.0, true);
-        body.identity = Some(Box::new(ElementIdentity {
+        body.identity = Some(std::sync::Arc::new(ElementIdentity {
             element_id: 1,
             tag: "body".to_string(),
             selector: "body".to_string(),
@@ -16926,7 +18281,7 @@ mod tests {
 
         // But with the root's overflow non-visible, body keeps its own.
         let mut body = rounded_overflow_parent(0.0, true);
-        body.identity = Some(Box::new(ElementIdentity {
+        body.identity = Some(std::sync::Arc::new(ElementIdentity {
             element_id: 1,
             tag: "body".to_string(),
             selector: "body".to_string(),
@@ -17374,6 +18729,7 @@ mod tests {
                 weight: 400,
                 italic: false,
                 data: std::sync::Arc::new(vec![0u8; 64]),
+                unicode_range: Vec::new(),
             }],
         );
         measure();
@@ -17509,6 +18865,30 @@ mod tests {
         let mb = d.margin_box();
         assert_eq!(mb.width, 132.0);
         assert_eq!(mb.height, 82.0);
+    }
+
+    #[test]
+    fn snapshot_identity_is_shared_until_renumbered() {
+        let mut original = LayoutBox::new(BoxType::Block, ComputedStyle::new());
+        original.set_identity(ElementIdentity { element_id: 8, tag: "div".into(), selector: "body > div".into() });
+        let mut snapshot = original.clone();
+        snapshot.renumber(8);
+        assert!(std::ptr::eq(snapshot.identity().unwrap(), original.identity().unwrap()));
+        snapshot.renumber(12);
+        assert_eq!(original.identity().unwrap().element_id, 8);
+        assert_eq!(snapshot.identity().unwrap().element_id, 12);
+        assert_eq!(snapshot.element_id(), Some(12));
+    }
+
+    #[test]
+    fn cloning_a_tree_shares_styles_until_a_box_is_edited() {
+        let mut original = LayoutBox::new(BoxType::Block, ComputedStyle::new());
+        original.children.push(LayoutBox::new(BoxType::Block, ComputedStyle::new()));
+        let mut copy = original.clone();
+        assert!(std::ptr::eq(&*original.children[0].style, &*copy.children[0].style));
+        copy.children[0].style.width = Length::Px(80.0);
+        assert_ne!(original.children[0].style.width, copy.children[0].style.width);
+        assert!(std::ptr::eq(&*original.style, &*copy.style));
     }
 
     #[test]
@@ -18504,17 +19884,39 @@ mod tests {
         );
 
         // Inline span with an explicit 50px width is centered: (200-50)/2 = 75.
+        // An inline-block with `width: 50px` is centred: (200-50)/2 = 75. A
+        // plain inline ignores `width` (INLINE-SIZE-IGNORED): empty, it is a
+        // zero-width box at the centre, 100. Chrome for Testing 148
+        // (docs/diagnostics/2026-11-24/inline_size_ignored_center_cft148.txt):
+        // inline-block x=75 w=50; plain span x=100 w=0.
         let mut span_style = ComputedStyle::new();
         span_style.text_align = TextAlign::Center;
         span_style.width = Length::Px(50.0);
+        span_style.display = rustkit_css::Display::InlineBlock;
         let mut block2 = LayoutBox::new(BoxType::Block, block_style.clone());
         block2
             .children
-            .push(LayoutBox::new(BoxType::Inline, span_style));
+            .push(LayoutBox::new(BoxType::Inline, span_style.clone()));
         block2.layout(&cb);
         assert_eq!(
             block2.children[0].dimensions.content.x, 75.0,
-            "inline box should be centered"
+            "inline-block box should be centered"
+        );
+        span_style.display = rustkit_css::Display::Inline;
+        let mut block2b = LayoutBox::new(BoxType::Block, block_style.clone());
+        block2b
+            .children
+            .push(LayoutBox::new(BoxType::Inline, span_style));
+        block2b.layout(&cb);
+        // It is zero-width, as in Chrome. LIMIT, pinned so it is seen: RustKit
+        // leaves an EMPTY inline at the line's start (x=0) in a centred line,
+        // where Chrome puts it at the centre (100). That is the same box as an
+        // empty span with no width, on develop too: row EMPTY-INLINE-ALIGN,
+        // not this one's.
+        assert_eq!(
+            (block2b.children[0].dimensions.content.x, block2b.children[0].dimensions.content.width),
+            (0.0, 0.0),
+            "a plain inline ignores width (zero-width); its x is the EMPTY-INLINE-ALIGN limit"
         );
 
         // Realistic <div center><span>Hi</span></div>: the span box and its
@@ -18792,6 +20194,43 @@ mod tests {
         assert_eq!(frame(Length::Px(0.0)), 0.0, "border-width: 0px");
         // Unset (Length::Zero) keeps the 1px UA stand-in.
         assert_eq!(frame(Length::Zero), 1.0, "UA default");
+    }
+
+    /// TEXTINPUT-SPACING: the control's command carries its letter-spacing
+    /// and word-spacing in px (em against its font size) and its
+    /// text-transform, for a text field and a textarea; the value stays as
+    /// typed.
+    #[test]
+    fn a_text_control_carries_its_spacing_and_transform() {
+        let spacing_of = |control: FormControlType| {
+            let mut field = n53_control(control);
+            field.style.letter_spacing = Length::Em(0.075);
+            field.style.word_spacing = Length::Px(8.0);
+            field.style.text_transform = rustkit_css::TextTransform::Uppercase;
+            field.dimensions.content = Rect::new(0.0, 0.0, 149.0, 19.0);
+            DisplayList::build(&field)
+                .commands
+                .iter()
+                .find_map(|c| match c {
+                    DisplayCommand::TextInput { value, spacing, .. } => Some((value.clone(), *spacing)),
+                    _ => None,
+                })
+                .expect("a TextInput command")
+        };
+        let want = crate::forms::TextInputSpacing {
+            letter_spacing: 0.075 * 13.333,
+            word_spacing: 8.0,
+            text_transform: rustkit_css::TextTransform::Uppercase,
+        };
+        let input = FormControlType::TextInput {
+            value: "straße".to_string(),
+            placeholder: String::new(),
+            input_type: "text".to_string(),
+            size: 20,
+        };
+        let area = FormControlType::TextArea { value: "straße".to_string(), placeholder: String::new(), rows: 2, cols: 20 };
+        assert_eq!(spacing_of(input), ("straße".to_string(), want));
+        assert_eq!(spacing_of(area), ("straße".to_string(), want));
     }
 
     #[test]
@@ -20689,10 +22128,10 @@ mod tests {
         a_style.display = rustkit_css::Display::Inline;
         a_style.line_height = rustkit_css::LineHeight::Number(1.5);
         a_style.font_size = Length::Px(16.0);
-        // Width so the line has content and flushes; inline width is not
-        // spec-honored but the advance mechanism under test does not care.
-        a_style.width = Length::Px(50.0);
-        let a = LayoutBox::new(BoxType::Inline, a_style);
+        // A text child so the line has content and flushes (a plain inline's
+        // `width` is not honoured: INLINE-SIZE-IGNORED).
+        let mut a = LayoutBox::new(BoxType::Inline, a_style.clone());
+        a.children.push(LayoutBox::new(BoxType::Text("x".to_string()), a_style));
         let (content, half) = a.inline_content_area();
         assert!(
             content < 24.0 * 0.9,
@@ -22650,6 +24089,49 @@ mod tests {
     }
 
     #[test]
+    fn inline_wrappers_keep_text_clips_and_lifted_children_in_paint_order() {
+        let make = |kind| {
+            let mut b = LayoutBox::new(kind, ComputedStyle::new());
+            b.dimensions.content = Rect::new(0.0, 0.0, 90.0, 20.0);
+            b
+        };
+        let inline = || {
+            let mut b = make(BoxType::Inline);
+            b.style.display = rustkit_css::Display::Inline;
+            b
+        };
+        let mut nested = inline();
+        nested.style.background_color = Color::from_rgb(20, 30, 40);
+        nested.dimensions.border.bottom = 1.0;
+        nested.children.push(make(BoxType::Text("nested".into())));
+        let mut lifted = make(BoxType::Block);
+        lifted.position = Position::Absolute;
+        lifted.set_z_index(2);
+        lifted.style.background_color = Color::from_rgb(0, 0, 255);
+        nested.children.push(lifted);
+        let mut clipped = inline();
+        clipped.style.overflow_x = rustkit_css::Overflow::Hidden;
+        clipped.children.push(make(BoxType::Text("clipped".into())));
+        let mut wrapper = inline();
+        wrapper.children.extend([nested, clipped]);
+        let mut block = make(BoxType::Block);
+        block.children.push(wrapper);
+        let mut root = make(BoxType::Block);
+        root.children.push(block);
+
+        let commands = DisplayList::build(&root).commands;
+        assert_eq!(commands.iter().filter(|c| matches!(c, DisplayCommand::Text { .. })).count(), 2);
+        assert!(commands.iter().any(|c| matches!(c, DisplayCommand::PushClip(_))));
+        assert_eq!(commands.iter().filter(|c| matches!(c, DisplayCommand::PushStackingContext { .. })).count(), 1);
+        // An inactive stacking record forces the ordinary wrapper path
+        // without changing its paint or creating a stacking context.
+        let wrapper = &mut root.children[0].children[0];
+        wrapper.stacking_context = Some(StackingContext::default());
+        wrapper.children[0].stacking_context = Some(StackingContext::default());
+        assert_eq!(commands, DisplayList::build(&root).commands);
+    }
+
+    #[test]
     fn text_run_paints_no_background_of_its_own() {
         // The engine copies box decorations onto text children (the gradient
         // for gradient text; a pseudo-element's whole style). Only the
@@ -24354,4 +25836,20 @@ pub fn margin_walks() -> u64 {
 /// The number of box layouts on this thread since the last call, and a fresh count.
 pub fn take_layout_visits() -> u64 {
     LAYOUT_VISITS.with(|n| n.replace(0))
+}
+
+thread_local! {
+    /// Flex containers laid out on this thread since the last [`take_flex_layouts`] (FLEX-MEMO):
+    /// each run of the flex algorithm counts one; a layout the memo restores does not.
+    static FLEX_LAYOUTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+pub(crate) fn count_flex_layout() {
+    FLEX_LAYOUTS.with(|n| n.set(n.get() + 1));
+}
+
+/// The number of flex-container layouts on this thread since the last call, and a fresh count.
+pub fn take_flex_layouts() -> u64 {
+    FLEX_LAYOUTS.with(|n| n.replace(0))
 }

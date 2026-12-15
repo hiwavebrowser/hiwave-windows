@@ -15,7 +15,7 @@
 use crate::text::{
     shape_memo_misses, shaped_memo_bytes, FontFamilyChain, TextShaper, SHAPED_TEXT_MEMO_BYTES,
 };
-use crate::{measure_text_with_spacing, TEXT_MEASURE_MEMO_CAP, TEXT_SHAPES};
+use crate::{measure_text_with_spacing, TEXT_MEASURE_KEYS, TEXT_MEASURE_MEMO_CAP, TEXT_SHAPES};
 use rustkit_css::{FontStretch, FontStyle, FontWeight};
 
 /// Distinct strings beyond the cap.
@@ -237,5 +237,69 @@ fn geometry_is_the_same_with_the_text_memos_bypassed_cold_and_warm() {
     }
     for (i, (u, w)) in uncached.iter().zip(&warm).enumerate() {
         assert_eq!(u, w, "box {i}: uncached vs second cached pass");
+    }
+}
+
+/// TEXT-MEMO-KEY: a measurement the memo already holds is answered without
+/// building an owned key (two `String` copies). NewsSite-Nuxt makes 8.7
+/// million such lookups in one Speedometer run, all hits
+/// (docs/diagnostics/2026-11-24/STRESS-SPEED-newssite.md). Only a miss builds
+/// the key it stores; the answer is the same either way.
+#[test]
+fn a_measure_memo_hit_builds_no_key() {
+    let measure = || {
+        measure_text_with_spacing("key copy probe", "sans-serif", 15.0, FontWeight(400), FontStyle::Normal, 0.0, 0.0)
+    };
+    let first = measure();
+    let before = TEXT_MEASURE_KEYS.with(std::cell::Cell::get);
+    let again: Vec<_> = (0..3).map(|_| measure()).collect();
+    assert_eq!(TEXT_MEASURE_KEYS.with(std::cell::Cell::get) - before, 0, "a hit builds no owned key");
+    for m in again {
+        assert_eq!(m.width, first.width);
+        assert_eq!(m.height, first.height);
+    }
+}
+
+/// ALLOC-SOURCES: a shape the memo already holds is answered without building an owned key (a copy
+/// of the text and of every family name). The Mac's NewsSite-Next profile put 51 ms of allocation
+/// in that key (`shaped_key`), nearly every lookup a hit. Only a miss builds the key it stores; the
+/// shaped run is the same either way.
+#[test]
+fn a_shape_memo_hit_builds_no_key() {
+    let shaper = TextShaper::new();
+    let chain = FontFamilyChain::from_css_value("probe-face, sans-serif");
+    let shape = || {
+        shaper
+            .shape("shape key copy probe", &chain, FontWeight(400), FontStyle::Normal, FontStretch::Normal, 15.0)
+            .expect("shape")
+    };
+    let first = shape();
+    let before = crate::text::shaped_keys_built();
+    let again: Vec<_> = (0..3).map(|_| shape()).collect();
+    assert_eq!(crate::text::shaped_keys_built() - before, 0, "a hit builds no owned key");
+    for run in again {
+        assert_eq!(run.width(), first.width());
+        assert_eq!(run.glyphs.len(), first.glyphs.len());
+    }
+}
+
+/// ALLOC-SOURCES: a caller that only reads a shaped run (its metrics, its width) takes the memo's
+/// run as it is, without a copy of its glyphs and text. The Mac's NewsSite-Next profile put 80 ms
+/// of String/Vec copies in `TextShaper::shape`, most of them hits copied out of the memo for a
+/// width read: line breaking probes one prefix per break opportunity.
+#[test]
+fn reading_a_shaped_runs_metrics_copies_no_run() {
+    let shaper = TextShaper::new();
+    let measure = || {
+        shaper
+            .measure("metrics copy probe", "sans-serif", FontWeight(400), FontStyle::Normal, FontStretch::Normal, 15.0)
+            .expect("measure")
+    };
+    let first = measure();
+    let before = crate::text::shaped_run_copies();
+    let again: Vec<_> = (0..3).map(|_| measure()).collect();
+    assert_eq!(crate::text::shaped_run_copies() - before, 0, "a metrics read copies no run");
+    for m in again {
+        assert_eq!(m.width, first.width);
     }
 }

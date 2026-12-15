@@ -22,7 +22,7 @@ fn read(engine: &mut Engine, view: EngineViewId, expr: &str) -> String {
 }
 
 fn commands(engine: &Engine, view: EngineViewId) -> Vec<DisplayCommand> {
-    engine.views[&view].display_list.as_ref().expect("display list").commands.clone()
+    engine.views[&view].display_list.as_ref().expect("display list").commands.to_vec()
 }
 
 /// The selection rects painted, as `(x, y, width, height)`.
@@ -400,4 +400,156 @@ fn non_ascii_get_selection_to_string_returns_the_dragged_substring() {
     let rects = highlight(&engine, view);
     assert_eq!(rects.len(), 1, "{rects:?}");
     assert!((rects[0].0 - x1).abs() < 0.5, "{rects:?} from {x1}");
+}
+
+/// The caret reaches the painter as a CHARACTER index, as the selection
+/// does: the edit state counts UTF-8 bytes, and the painter takes that many
+/// characters, so after `é` (two bytes) the caret sat one character right of
+/// where it is. CARET-ONE-RUN (ZeuzGb's side note, 12-06).
+#[test]
+fn the_painted_caret_is_a_character_index_after_non_ascii() {
+    let (mut engine, view) = page(
+        "<html><body style='margin:0'><input id=f value='café au lait' style='font-size:16px;width:300px'></body></html>",
+    );
+    engine.execute_script(view, "f.focus(); f.setSelectionRange(4, 4)").unwrap();
+    engine.relayout(view).unwrap();
+    let caret = commands(&engine, view)
+        .into_iter()
+        .find_map(|c| match c {
+            DisplayCommand::TextInput { caret_position, .. } => Some(caret_position),
+            _ => None,
+        })
+        .expect("a text input");
+    assert_eq!(caret, Some(4), "after \"café\": 4 characters (5 bytes)");
+}
+
+/// CARET-ONE-RUN: the focused-or-not text field's painted geometry, from
+/// its display command: where its text starts, the middle of its line, and
+/// the advance each character is painted at (the shared measure paint and
+/// the hit test both use).
+fn painted_field(engine: &Engine, view: EngineViewId) -> (f32, f32, Vec<f32>) {
+    commands(engine, view)
+        .into_iter()
+        .find_map(|c| match c {
+            DisplayCommand::TextInput {
+                rect, border_width, padding, value, font_size, font_family, font_weight, text_color, ..
+            } => {
+                let x = rustkit_renderer::text_control_origin_x(rect, border_width, padding);
+                let advances =
+                    rustkit_renderer::text_control_advances(&value, x, text_color, font_size, &font_family, font_weight);
+                Some((x, rect.y + rect.height / 2.0, advances))
+            }
+            _ => None,
+        })
+        .expect("a text input")
+}
+
+/// The focused field's caret, in characters.
+fn caret_char(engine: &Engine, view: EngineViewId) -> usize {
+    let (value, caret) = engine.edit_value_in(view, engine.focused_node(view).expect("focused").raw()).expect("edit state");
+    value[..caret].chars().count()
+}
+
+/// CARET-ONE-RUN: a click 0.3 into a painted glyph puts the caret before
+/// it, and a drag selects the glyphs it crosses, in a bold field, a field
+/// whose first family lacks Latin glyphs, and CJK text in a Latin font. The
+/// hit test measured each character alone in layout's font while paint
+/// draws per character in the face that has it, at its weight.
+#[test]
+fn a_click_and_a_drag_land_on_the_painted_glyphs_in_any_font() {
+    let mut wrong = Vec::new();
+    for (style, value) in [
+        ("font: 700 16px Arial", "Wide bold WWW mmm text 0123"),
+        ("font: 17px 'Geeza Pro', sans-serif", "quick brown fox jumps 0123"),
+        ("font: 14px 'Helvetica Neue'", "abc 漢字かな def 中文 ghi 日本語 jkl"),
+    ] {
+        let html = format!("<html><body style='margin:0'><input id=f value='{value}' style=\"{style}; width:560px\"></body></html>");
+        let (mut engine, view) = page(&html);
+        let (x0, y, adv) = painted_field(&engine, view);
+        let at = |f: usize, frac: f32| x0 + adv[..f].iter().sum::<f32>() + frac * adv[f];
+        for f in [1, 5, 10, 15, 20] {
+            engine.mouse_down_at_point(view, at(f, 0.3), y);
+            engine.click_at_point(view, at(f, 0.3), y);
+            let caret = caret_char(&engine, view);
+            if caret != f {
+                wrong.push(format!("{style}: click 0.3 into glyph {f} put the caret at {caret}"));
+            }
+        }
+        engine.mouse_down_at_point(view, at(2, 0.3), y);
+        engine.mouse_move_at_point(view, at(12, 0.7), y);
+        let selection = text_input(&engine, view).1;
+        engine.click_at_point(view, at(12, 0.7), y);
+        if selection != Some((2, 13)) {
+            wrong.push(format!("{style}: drag from glyph 2 to 12 selected {selection:?}, not (2, 13)"));
+        }
+    }
+    assert!(wrong.is_empty(), "clicks off the painted glyphs:\n{}", wrong.join("\n"));
+}
+
+/// TEXTINPUT-SPACING: the field's painted geometry as drawn with its
+/// spacing and transform: where its text starts, the middle of its line,
+/// and the advance of each DRAWN character (uppercase `ß` draws two).
+fn painted_spaced_field(engine: &Engine, view: EngineViewId) -> (f32, f32, Vec<f32>) {
+    commands(engine, view)
+        .into_iter()
+        .find_map(|c| match c {
+            DisplayCommand::TextInput {
+                rect, border_width, padding, value, font_size, font_family, font_weight, text_color, spacing, ..
+            } => {
+                let x = rustkit_renderer::text_control_origin_x(rect, border_width, padding);
+                let (shown, _) = spacing.display(&value);
+                let mut advances =
+                    rustkit_renderer::text_control_advances(&shown, x, text_color, font_size, &font_family, font_weight);
+                spacing.space(&shown, &mut advances);
+                Some((x, rect.y + rect.height / 2.0, advances))
+            }
+            _ => None,
+        })
+        .expect("a text input")
+}
+
+/// TEXTINPUT-SPACING (Prometheus's HOLD on #1739): a click and a drag map
+/// onto the glyphs as drawn with letter-spacing, word-spacing and an
+/// uppercase transform, back to the value's characters. The hit test walked
+/// the raw value at unspaced advances: in a 12px letter-spaced field a
+/// click 0.3 into glyph 1, 2, 4, 6 put the caret at 3, 5, 9, 10.
+#[test]
+fn a_click_and_a_drag_land_on_glyphs_drawn_with_spacing_and_transform() {
+    let mut wrong = Vec::new();
+    // (style, value, clicks as (drawn glyph, fraction into it, caret), drag
+    // as (from glyph, fraction, to glyph, fraction, selection))
+    type Click = (usize, f32, usize);
+    let cases: [(&str, &str, &[Click], (usize, f32, usize, f32, (usize, usize))); 3] = [
+        ("letter-spacing: 12px", "oooooooooo", &[(1, 0.3, 1), (2, 0.3, 2), (4, 0.3, 4), (6, 0.3, 6)], (1, 0.3, 6, 0.7, (1, 7))),
+        // The spaces are 20px wider: 0.7 into one is after it.
+        ("word-spacing: 20px", "ab cd ef gh ij", &[(3, 0.3, 3), (9, 0.3, 9), (2, 0.7, 3), (5, 0.3, 5)], (0, 0.3, 8, 0.7, (0, 9))),
+        // Drawn "STRASSE STRASSE": the ß is drawn glyphs 4 and 5. A point
+        // inside it snaps to the nearer side of the ß (value 4 or 5), and
+        // drawn glyph 8 is value character 7.
+        ("text-transform: uppercase", "straße straße", &[(4, 0.3, 4), (5, 0.3, 5), (6, 0.3, 5), (3, 0.3, 3)], (1, 0.3, 8, 0.7, (1, 8))),
+    ];
+    for (style, value, clicks, (from, ff, to, tf, selected)) in cases {
+        let html = format!(
+            "<html><body style='margin:0'><input id=f value='{value}' style=\"font: 16px Arial; width:560px; {style}\"></body></html>"
+        );
+        let (mut engine, view) = page(&html);
+        let (x0, y, adv) = painted_spaced_field(&engine, view);
+        let at = |g: usize, frac: f32| x0 + adv[..g].iter().sum::<f32>() + frac * adv[g];
+        for &(g, frac, want) in clicks {
+            engine.mouse_down_at_point(view, at(g, frac), y);
+            engine.click_at_point(view, at(g, frac), y);
+            let caret = caret_char(&engine, view);
+            if caret != want {
+                wrong.push(format!("{style}: click {frac} into drawn glyph {g} put the caret at {caret}, not {want}"));
+            }
+        }
+        engine.mouse_down_at_point(view, at(from, ff), y);
+        engine.mouse_move_at_point(view, at(to, tf), y);
+        let selection = text_input(&engine, view).1;
+        engine.click_at_point(view, at(to, tf), y);
+        if selection != Some(selected) {
+            wrong.push(format!("{style}: drag from drawn glyph {from} to {to} selected {selection:?}, not {selected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "clicks off the drawn glyphs:\n{}", wrong.join("\n"));
 }

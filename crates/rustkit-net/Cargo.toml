@@ -34,6 +34,9 @@ tracing = "0.1"
 # Bytes
 bytes = "1.9"
 
+# Legacy text encodings for documents that are not UTF-8 (WHATWG Encoding Standard)
+encoding_rs = "0.8"
+
 # Headers
 http = "1.2"
 

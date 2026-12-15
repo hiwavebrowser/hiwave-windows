@@ -956,7 +956,10 @@ impl Compositor {
 
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Render the display list to the offscreen texture
+        // Render the display list to the offscreen texture, every glyph at
+        // its exact size: a capture is compared with Chrome, whatever sizes
+        // the live frames before it were changing (CAPTURE-EXACT-GLYPHS).
+        renderer.draw_next_frame_exact();
         renderer.execute(commands, &texture_view)
             .map_err(|e| CompositorError::Render(format!("Renderer error: {}", e)))?;
 

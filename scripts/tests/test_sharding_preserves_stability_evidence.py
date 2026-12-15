@@ -40,8 +40,15 @@ from parity_swarm import WorkUnit, shard_work_units  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
-# The PR lane's real geometry: 4 shards, scout at the stability minimum.
-SHARD_COUNT = 4
+# The PR lane's real geometry, read from the workflow so the two stay in step (4 shards until
+# 2026-11-30, then 2 when macOS runners ran short), scout at the stability minimum.
+def _pr_swarm_shards():
+    import yaml
+    jobs = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "parity.yml").read_text(encoding="utf-8"))["jobs"]
+    return len(jobs["pr-swarm"]["strategy"]["matrix"]["shard"])
+
+
+SHARD_COUNT = _pr_swarm_shards()
 
 
 def build_units(case_count, iterations, viewports=("800x600",)):
@@ -77,9 +84,9 @@ def cell(unit):
 
 
 def test_every_iteration_of_a_cell_lands_in_one_shard():
-    """The defect, stated directly. With iterations=3 and 4 shards the old
-    modulo scattered each cell across three shards, because 3 and 4 are
-    coprime — the two numbers the PR lane actually uses."""
+    """The defect, stated directly. With iterations=3 and 4 shards (the PR lane
+    until 2026-11-30; 2 since) the old modulo scattered each cell across three
+    shards, because 3 and 4 are coprime."""
     units = build_units(case_count=26, iterations=STABILITY_MIN_RUNS)
     shards = shard_all(units)
 
@@ -155,7 +162,7 @@ def test_single_iteration_runs_are_unaffected():
     """commit-gate still scouts once; that lane must shard exactly as before."""
     units = build_units(case_count=12, iterations=1)
     shards = shard_all(units)
-    assert [len(s) for s in shards] == [3, 3, 3, 3]
+    assert [len(s) for s in shards] == [12 // SHARD_COUNT] * SHARD_COUNT
     assert sum(len(s) for s in shards) == 12
 
 

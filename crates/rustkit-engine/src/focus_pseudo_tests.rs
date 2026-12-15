@@ -339,3 +339,18 @@ fn star_hover_matches_the_hovered_chain() {
     assert_eq!(css(&mut engine, id, "w", "background-color"), "rgb(255, 0, 0)", "its parent");
     assert_eq!(css(&mut engine, id, "e", "background-color"), "rgba(0, 0, 0, 0)", "not its sibling");
 }
+
+/// NODE-MATCHES-NO-COPY: the ancestor keys one script query shares carry the element-state
+/// marks (`:focus-within` here) and die with it, so a focus change, which leaves the DOM as it
+/// is, gives the next query the new answer. Chrome for Testing 148.0.7778.216: 1, then 0, then 1.
+#[test]
+fn a_query_after_a_focus_change_reads_the_new_focus() {
+    let (mut engine, id) = page();
+    let count = |engine: &mut Engine| js(engine, id, "document.querySelectorAll('#f:focus-within input').length");
+    js(&mut engine, id, "$('i').focus(); 0");
+    assert_eq!(count(&mut engine), "1", "focus in the form");
+    js(&mut engine, id, "$('b').focus(); 0");
+    assert_eq!(count(&mut engine), "0", "focus on the button");
+    js(&mut engine, id, "$('i').focus(); 0");
+    assert_eq!(count(&mut engine), "1", "focus back in the form");
+}

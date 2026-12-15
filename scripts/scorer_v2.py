@@ -52,6 +52,17 @@ except ImportError:
         read_image = None
 
 BLANK_MIN_FRACTION = 0.02
+BLANK_CHROME_RATIO = 0.5  # same rule as realsite_board.frame_is_blank (docs/GATES.md)
+
+
+def frame_is_blank(frac: float, chrome_frac: Optional[float] = None) -> bool:
+    """Blank: under BLANK_MIN_FRACTION and, when Chrome's fraction is known and clears that floor
+    too (a blank Chrome frame is no reference: "oracle-blank"), under half of it."""
+    if frac >= BLANK_MIN_FRACTION:
+        return False
+    if chrome_frac is None or chrome_frac < BLANK_MIN_FRACTION:
+        return True
+    return frac < BLANK_CHROME_RATIO * chrome_frac
 # READABLE / LOOKS RIGHT thresholds live in realsite_board.py only (docs/GATES.md);
 # scorer v2 never used its copies, so they are gone rather than left to drift.
 
@@ -302,11 +313,13 @@ def classify_frame(
     # 2. BLANK_SHELL
     # Very low ink (< 2.0%) or zero words (rw == 0) with flat palette (< 500 colors),
     # or ink confined only to top header bar (skeleton strip).
-    if frac < BLANK_MIN_FRACTION or (rw == 0 and rk_colors < 1000 and dl.get("image_ops", 0) == 0):
+    ch_frac = ch_feat.get("non_bg_fraction") if ch_feat else None
+    blank = frame_is_blank(frac, ch_frac)
+    if blank or (rw == 0 and rk_colors < 1000 and dl.get("image_ops", 0) == 0):
         if rk_feat and rk_feat["v_span"] < 0.25 and rk_feat["region_fractions"]["top"] > 0.005:
             meta["v2_loads_override"] = False
             return "BLANK_SHELL", "unhydrated top skeleton / header bar only", meta
-        if rw == 0 and frac < BLANK_MIN_FRACTION:
+        if rw == 0 and blank:
             meta["v2_loads_override"] = False
             return "BLANK_SHELL", "empty DOM / unhydrated container", meta
 

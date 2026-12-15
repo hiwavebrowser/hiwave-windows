@@ -76,6 +76,7 @@ where
     let mut visitor = BindingEscapeAnalyzer {
         scope,
         direct_eval: in_eval,
+        eval_code: in_eval,
         with: false,
         interner,
     };
@@ -89,6 +90,9 @@ where
 struct BindingEscapeAnalyzer<'interner> {
     scope: Scope,
     direct_eval: bool,
+    /// HIWAVE PATCH (eval-function-locals): the visitor is in the eval code's own body, outside every
+    /// function in it, where `direct_eval` starts true because the code is eval code.
+    eval_code: bool,
     with: bool,
     interner: &'interner Interner,
 }
@@ -552,7 +556,18 @@ impl BindingEscapeAnalyzer<'_> {
         contains_direct_eval: bool,
     ) -> ControlFlow<&'static str> {
         let direct_eval_old = self.direct_eval;
-        self.direct_eval = contains_direct_eval || self.direct_eval;
+        let eval_code_old = self.eval_code;
+        // HIWAVE PATCH (eval-function-locals): a function written in eval code keeps its own
+        // bindings out of an environment unless it has a direct eval (or one of its enclosing
+        // functions does). Upstream carried the eval code's flag into every function in it, so each
+        // of their locals lived in a declarative environment and every read was a run-time name
+        // lookup: an asm.js module loaded through `eval` (JetStream's octane-zlib) ran about twice as
+        // slowly as the same code from `new Function`. Code outside the function cannot reach its
+        // locals: an eval elsewhere in the eval code adds `var`s to the eval's own variable scope
+        // (all of whose bindings escape), and the function's free names are resolved as before.
+        let inherited = if self.eval_code { false } else { self.direct_eval };
+        self.eval_code = false;
+        self.direct_eval = contains_direct_eval || inherited;
         if self.direct_eval {
             scopes.escape_all_bindings();
         }
@@ -574,6 +589,7 @@ impl BindingEscapeAnalyzer<'_> {
         }
         scopes.reorder_binding_indices();
         self.direct_eval = direct_eval_old;
+        self.eval_code = eval_code_old;
         ControlFlow::Continue(())
     }
 }

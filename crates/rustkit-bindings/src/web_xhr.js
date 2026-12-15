@@ -6,9 +6,13 @@
 // one allow/deny layer). It is installed only after the bridge, so a page the
 // engine did not enable the bridge on has no XMLHttpRequest at all.
 //
-// Stated limits: asynchronous requests only (a synchronous one would have to
-// block the engine's pump, so open(..., false) throws NotSupportedError);
-// the body arrives whole, so there is one progress event; responseType
+// A synchronous request (open(..., false), SYNC-XHR) is answered by
+// __rk.net.requestSync, which blocks the page's script until the engine has
+// the outcome; no other task runs meanwhile. As in Chrome 148 on a window it
+// takes no responseType or timeout, fires no loadstart or upload events, and a
+// network error is thrown from send(). A Blob or FormData body (read
+// asynchronously here) fails it as a network error.
+// Stated limits: the body arrives whole, so there is one progress event; responseType
 // 'document' / responseXML are not supported (the response is null); no
 // cookies (the policy sends none).
 (function (g) {
@@ -45,7 +49,7 @@
     // ---- a small event target (the DOM one is for nodes)
     var TYPES = ['readystatechange', 'loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend'];
     function initTarget(target) {
-        var listeners = {};
+        var listeners = Object.create(null);
         Object.defineProperty(target, L, { value: listeners });
         TYPES.forEach(function (t) { target['on' + t] = null; });
     }
@@ -99,8 +103,10 @@
         'cookie2': 1, 'date': 1, 'dnt': 1, 'expect': 1, 'host': 1, 'keep-alive': 1, 'origin': 1,
         'referer': 1, 'te': 1, 'trailer': 1, 'transfer-encoding': 1, 'upgrade': 1, 'via': 1
     };
+    Object.setPrototypeOf(FORBIDDEN, null);
     var TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
     var RESPONSE_TYPES = { '': 1, 'text': 1, 'json': 1, 'arraybuffer': 1, 'blob': 1, 'document': 1 };
+    Object.setPrototypeOf(RESPONSE_TYPES, null);
 
     function normalizeMethod(method) {
         var m = String(method);
@@ -178,13 +184,22 @@
             if (s.state === LOADING || s.state === DONE) {
                 throw domError("Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be set if the object's state is LOADING or DONE.", 'InvalidStateError');
             }
+            if (s.sync) {
+                throw domError("Failed to set the 'responseType' property on 'XMLHttpRequest': The response type cannot be changed for synchronous requests made from a document.", 'InvalidAccessError');
+            }
             s.responseType = v;
         },
         enumerable: true, configurable: true
     });
     Object.defineProperty(XMLHttpRequest.prototype, 'timeout', {
         get: function () { return st(this).timeout; },
-        set: function (v) { st(this).timeout = Math.max(0, Math.floor(Number(v)) || 0); },
+        set: function (v) {
+            var s = st(this);
+            if (s.sync) {
+                throw domError("Failed to set the 'timeout' property on 'XMLHttpRequest': Timeouts cannot be set for synchronous requests made from a document.", 'InvalidAccessError');
+            }
+            s.timeout = Math.max(0, Math.floor(Number(v)) || 0);
+        },
         enumerable: true, configurable: true
     });
     Object.defineProperty(XMLHttpRequest.prototype, 'withCredentials', {
@@ -250,15 +265,20 @@
         var abs;
         try { abs = new g.URL(String(url), g.document && g.document.baseURI ? g.document.baseURI : g.location.href).href; }
         catch (_) { throw domError("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL", 'SyntaxError'); }
-        if (async !== undefined && !async) {
-            __rk.unsupported('XMLHttpRequest', 'open(async=false)');
-            throw domError("Failed to execute 'open' on 'XMLHttpRequest': synchronous requests are not supported", 'NotSupportedError');
+        // SYNC-XHR: a window's synchronous request takes no timeout and no response type.
+        var sync = async !== undefined && !async;
+        if (sync && s.timeout !== 0) {
+            throw domError("Failed to execute 'open' on 'XMLHttpRequest': Synchronous requests must not set a timeout.", 'InvalidAccessError');
+        }
+        if (sync && s.responseType !== '') {
+            throw domError("Failed to execute 'open' on 'XMLHttpRequest': Synchronous requests from a document must not set a response type.", 'InvalidAccessError');
         }
         // open() restarts: abandon anything in flight without events.
         endRequest(s);
         s.method = method; s.url = abs.split('#')[0]; s.headers = []; s.sendFlag = false;
         s.status = 0; s.statusText = ''; s.resHeaders = []; s.bytes = null; s.responseURL = ''; s.cache = undefined; s.mime = null;
         s.state = UNSENT;
+        s.sync = sync;
         setState(this, s, OPENED);
     };
 
@@ -296,7 +316,11 @@
     }
 
     // The request body as bytes (and the Content-Type to default to), or a
-    // promise of them when they are not at hand.
+    // promise of them when they are not at hand. A promise carries its
+    // Content-Type as `type` at once (FETCH-FORMDATA-CONTENT-TYPE): a Blob's
+    // is known, and a form's boundary is chosen before its parts are read, so
+    // a Request or Response shows its type at construction, as in Chromium.
+    function typed(promise, type) { promise.type = type; return promise; }
     function encodeBody(body) {
         if (body === null || body === undefined) return null;
         if (typeof body === 'string') return { bytes: utf8(body), type: 'text/plain;charset=UTF-8' };
@@ -308,7 +332,7 @@
             return { bytes: new Uint8Array(body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)), type: null };
         }
         if (typeof g.Blob === 'function' && body instanceof g.Blob) {
-            return body.arrayBuffer().then(function (buf) { return { bytes: new Uint8Array(buf), type: body.type || null }; });
+            return typed(body.arrayBuffer().then(function (buf) { return { bytes: new Uint8Array(buf), type: body.type || null }; }), body.type || null);
         }
         if (typeof g.FormData === 'function' && body instanceof g.FormData) return encodeForm(body);
         return { bytes: utf8(String(body)), type: 'text/plain;charset=UTF-8' };
@@ -329,14 +353,14 @@
             }
             return Promise.resolve({ head: '--' + boundary + '\r\nContent-Disposition: form-data; name="' + esc(name) + '"\r\n\r\n', data: utf8(String(value).replace(/\r\n|\r|\n/g, '\r\n')) });
         });
-        return Promise.all(pending).then(function (parts) {
+        return typed(Promise.all(pending).then(function (parts) {
             parts.forEach(function (p) { chunks.push(utf8(p.head), p.data, utf8('\r\n')); });
             chunks.push(utf8('--' + boundary + '--\r\n'));
             var total = 0; chunks.forEach(function (c) { total += c.length; });
             var bytes = new Uint8Array(total), at = 0;
             chunks.forEach(function (c) { bytes.set(c, at); at += c.length; });
             return { bytes: bytes, type: 'multipart/form-data; boundary=' + boundary };
-        });
+        }), 'multipart/form-data; boundary=' + boundary);
     }
 
     function endRequest(s) {
@@ -355,9 +379,20 @@
             throw domError("Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
         }
         if (s.method === 'GET' || s.method === 'HEAD') body = null;
+        var blobUrl = /^blob:/i.test(s.url);
+        if (s.sync) return sendSync(x, s, body, blobUrl);
+        if (blobUrl && s.method !== 'GET') {
+            // A blob URL answers GET only (Fetch "scheme fetch"): anything else is a network error,
+            // which Chrome 148 reports as error and loadend with no loadstart before them.
+            s.sendFlag = true;
+            var failing = ++s.token;
+            Promise.resolve().then(function () { if (s.token === failing) finish(x, s, 'error', false); });
+            return;
+        }
         var encoded = encodeBody(body);
         s.sendFlag = true;
         var token = ++s.token;
+        var ord = net.note();
         var hasBody = encoded !== null;
         fire(x, 'loadstart', 0, 0);
         if (hasBody) fire(s.upload, 'loadstart', 0, 0);
@@ -370,6 +405,18 @@
         }
         Promise.resolve(encoded).then(function (enc) {
             if (s.token !== token) return; // aborted or reopened meanwhile
+            if (net.stopped(ord)) { XMLHttpRequest.prototype.abort.call(x); return; } // window.stop() came first
+            if (blobUrl) {
+                // XHR-BLOB-URL: answered from the blob store, never from the network, as fetch
+                // answers it; a URL nothing stands behind (revoked, another origin's) is a network
+                // error. s.url has no fragment, so neither has responseURL.
+                var blob = blobBehind(s.url);
+                if (!blob) { finish(x, s, 'error', hasBody); return; }
+                var bh = [['content-length', String(blob.bytes.length)]];
+                if (blob.type) bh.push(['content-type', blob.type]);
+                deliver(x, s, { status: 200, status_text: 'OK', url: s.url, headers: bh, bytes: blob.bytes }, hasBody);
+                return;
+            }
             var headers = s.headers.map(function (h) { return [h[0], h[1]]; });
             if (enc && enc.type && !hasHeader(s, 'content-type')) headers.push(['Content-Type', enc.type]);
             var id = net.request({
@@ -380,6 +427,7 @@
             }, function (r) {
                 if (s.token !== token) return;
                 s.id = 0;
+                if (r.aborted) { XMLHttpRequest.prototype.abort.call(x); return; } // window.stop()
                 if (!r.ok) { finish(x, s, 'error', hasBody); return; }
                 deliver(x, s, r, hasBody);
             });
@@ -389,6 +437,57 @@
             if (s.token === token) finish(x, s, 'error', hasBody);
         });
     };
+
+    // SYNC-XHR: send() for a synchronous request. The outcome is in hand when
+    // requestSync returns; then, as in Chrome 148, the state goes straight to
+    // DONE (one readystatechange), and load and loadend follow (total 0, so
+    // not lengthComputable). A failure throws NetworkError with no event.
+    function sendSync(x, s, body, blobUrl) {
+        var encoded = encodeBody(body);
+        if (encoded && typeof encoded.then === 'function') {
+            __rk.unsupported('XMLHttpRequest', 'send(sync, Blob or FormData body)');
+            syncFailed(s);
+        }
+        s.sendFlag = true;
+        var r;
+        if (blobUrl) {
+            var blob = s.method === 'GET' ? blobBehind(s.url) : null;
+            if (!blob) syncFailed(s);
+            var bh = [['content-length', String(blob.bytes.length)]];
+            if (blob.type) bh.push(['content-type', blob.type]);
+            r = { ok: true, status: 200, status_text: 'OK', url: s.url, headers: bh, bytes: blob.bytes };
+        } else {
+            var headers = s.headers.map(function (h) { return [h[0], h[1]]; });
+            if (encoded && encoded.type && !hasHeader(s, 'content-type')) headers.push(['Content-Type', encoded.type]);
+            r = net.requestSync({
+                method: s.method, url: s.url, headers: headers,
+                body_b64: encoded ? toBase64(encoded.bytes) : null,
+                mode: 'cors', credentials: s.withCredentials ? 'include' : 'same-origin',
+                redirect: 'follow', destination: 'xhr'
+            });
+            if (!r || !r.ok) syncFailed(s);
+        }
+        s.sendFlag = false;
+        s.status = r.status;
+        s.statusText = r.status_text || '';
+        s.responseURL = r.url || s.url;
+        s.resHeaders = (r.headers || []).map(function (h) { return [String(h[0]).toLowerCase(), String(h[1])]; });
+        s.bytes = bodyBytes(r);
+        s.cache = undefined;
+        if (r.kind === 'opaque' || r.kind === 'opaqueredirect') { s.status = 0; s.statusText = ''; s.resHeaders = []; s.bytes = new Uint8Array(0); }
+        var token = s.token, n = s.bytes.length;
+        setState(x, s, DONE);
+        if (s.token !== token) return;
+        fire(x, 'load', n, 0);
+        if (s.token !== token) return;
+        fire(x, 'loadend', n, 0);
+    }
+    function syncFailed(s) {
+        s.sendFlag = false;
+        s.status = 0; s.statusText = ''; s.resHeaders = []; s.bytes = null; s.responseURL = ''; s.cache = undefined;
+        s.state = DONE; // no readystatechange: the exception is the report
+        throw domError("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '" + s.url + "'.", 'NetworkError');
+    }
 
     function deliver(x, s, r, hasBody) {
         var token = s.token;
@@ -448,7 +547,12 @@
             fire(x, 'abort', 0, 0);
             fire(x, 'loadend', 0, 0);
         }
-        if (s.state === DONE) s.state = UNSENT; // back to UNSENT, without an event
+        // Back to UNSENT, without an event, and the response is a network error (as in Chrome 148,
+        // for a request that had finished as for one that failed): status 0, no text, no headers.
+        if (s.state === DONE) {
+            s.state = UNSENT;
+            s.status = 0; s.statusText = ''; s.resHeaders = []; s.bytes = null; s.responseURL = ''; s.cache = undefined;
+        }
     };
 
     XMLHttpRequest.prototype.getResponseHeader = function (name) {

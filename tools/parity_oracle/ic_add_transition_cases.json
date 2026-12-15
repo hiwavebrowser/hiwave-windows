@@ -1,0 +1,61 @@
+{
+ "note": "IC-ADD-TRANSITION: an add site warmed on 50 objects, then the chain or receiver changes. Chrome for Testing 148.0.7778.216 via js_cases_log.mjs --write.",
+ "cases": [
+  {
+   "name": "dictionary_mode_prototype_gains_a_setter",
+   "js": "(function(){ var p = {}; for (var i = 0; i < 1100; i++) p['k' + i] = i; function C() { this.x = 1; } C.prototype = p; var log = []; for (var j = 0; j < 50; j++) new C(); Object.defineProperty(p, 'x', { set: function (v) { log.push('set' + v); }, configurable: true }); var c = new C(); return log.join(',') + '|' + Object.prototype.hasOwnProperty.call(c, 'x'); })()",
+   "chrome": "set1|false"
+  },
+  {
+   "name": "shared_prototype_gains_a_setter",
+   "js": "(function(){ var p = { a: 1 }; function C() { this.x = 1; } C.prototype = p; var log = []; for (var j = 0; j < 50; j++) new C(); Object.defineProperty(p, 'x', { set: function (v) { log.push('set' + v); }, configurable: true }); var c = new C(); return log.join(',') + '|' + Object.prototype.hasOwnProperty.call(c, 'x'); })()",
+   "chrome": "set1|false"
+  },
+  {
+   "name": "read_only_on_the_chain_sloppy",
+   "js": "(function(){ function C() { this.x = 1; } for (var j = 0; j < 50; j++) new C(); Object.defineProperty(C.prototype, 'x', { value: 7, writable: false, configurable: true }); var c = new C(); return c.x + '|' + Object.prototype.hasOwnProperty.call(c, 'x'); })()",
+   "chrome": "7|false"
+  },
+  {
+   "name": "read_only_on_the_chain_strict",
+   "js": "(function(){ 'use strict'; function C() { this.x = 1; } for (var j = 0; j < 50; j++) new C(); Object.defineProperty(C.prototype, 'x', { value: 7, writable: false, configurable: true }); try { new C(); return 'no throw'; } catch (e) { return e.constructor.name; } })()",
+   "chrome": "TypeError"
+  },
+  {
+   "name": "proxy_enters_the_chain",
+   "js": "(function(){ function C() { this.x = 1; } var log = []; for (var j = 0; j < 50; j++) new C(); Object.setPrototypeOf(C.prototype, new Proxy({}, { set: function (t, k, v, r) { log.push('trap ' + String(k)); return Reflect.set(t, k, v, r); } })); var c = new C(); return log.join(',') + '|' + Object.prototype.hasOwnProperty.call(c, 'x'); })()",
+   "chrome": "trap x|true"
+  },
+  {
+   "name": "non_extensible_receiver_sloppy",
+   "js": "(function(){ function add(o) { o.x = 1; } for (var j = 0; j < 50; j++) add({}); var n = Object.preventExtensions({}); add(n); return String('x' in n); })()",
+   "chrome": "false"
+  },
+  {
+   "name": "non_extensible_receiver_strict",
+   "js": "(function(){ 'use strict'; function add(o) { o.x = 1; } for (var j = 0; j < 50; j++) add({}); var n = Object.preventExtensions({}); try { add(n); return 'no throw'; } catch (e) { return e.constructor.name; } })()",
+   "chrome": "TypeError"
+  },
+  {
+   "name": "frozen_receiver_sloppy",
+   "js": "(function(){ function add(o) { o.x = 1; } for (var j = 0; j < 50; j++) add({}); var f = Object.freeze({}); add(f); return String('x' in f); })()",
+   "chrome": "false"
+  },
+  {
+   "name": "setter_on_object_prototype_after_warm",
+   "js": "(function(){ function add(o) { o.zzAdd = 1; } for (var j = 0; j < 50; j++) add({}); var log = []; Object.defineProperty(Object.prototype, 'zzAdd', { set: function (v) { log.push('set' + v); }, configurable: true }); var o = {}; add(o); delete Object.prototype.zzAdd; return log.join(',') + '|' + Object.prototype.hasOwnProperty.call(o, 'zzAdd'); })()",
+   "chrome": "set1|false"
+  },
+  {
+   "name": "prototype_swapped_for_one_with_a_setter",
+   "js": "(function(){ function C() { this.x = 1; } var log = []; for (var j = 0; j < 50; j++) new C(); var q = {}; Object.defineProperty(q, 'x', { set: function (v) { log.push('q' + v); } }); Object.setPrototypeOf(C.prototype, q); var c = new C(); return log.join(',') + '|' + Object.prototype.hasOwnProperty.call(c, 'x'); })()",
+   "chrome": "q1|false"
+  },
+  {
+   "name": "plain_adds_keep_their_order_and_values",
+   "js": "(function(){ function C(a) { this.p = a; this.q = a + 1; this.r = a + 2; } var s = 0, last; for (var j = 0; j < 100; j++) { last = new C(j); s += last.p + last.q + last.r; } return s + '|' + Object.keys(last).join(','); })()",
+   "chrome": "15150|p,q,r"
+  }
+ ],
+ "chrome_version": "148.0.7778.216"
+}

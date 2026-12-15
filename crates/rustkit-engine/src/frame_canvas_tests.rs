@@ -106,15 +106,11 @@ fn a_frames_canvas_that_drew_another_origins_image_cannot_be_read_as_in_chrome()
     let pin = pin();
     assert_eq!(pin["framed"]["other_origin"]["getImageData"], "SecurityError");
     let fragment = format!("#other={}", STORED.replace(':', "%3A").replace('/', "%2F"));
-    let mut top = record(true, "frame_canvas_inner.html", &fragment, true).expect("the document on its own reports");
-    let mut framed = record(true, "frame_canvas.html", &fragment, true).expect("the frame reports");
-    // Known difference, in a frame as at top level: `canvas.toDataURL` does
-    // not exist yet (web_canvas.js lists it), so the call is a TypeError
-    // where Chrome's is a SecurityError. Nothing is read either way. When
-    // it lands this turns red and the two lines go.
-    for (got, level) in [(&mut top, "top"), (&mut framed, "framed")] {
-        assert_eq!(got[level]["other_origin"]["toDataURL"], "TypeError", "{level}");
-        got[level]["other_origin"]["toDataURL"] = "SecurityError".into();
+    let top = record(true, "frame_canvas_inner.html", &fragment, true).expect("the document on its own reports");
+    let framed = record(true, "frame_canvas.html", &fragment, true).expect("the frame reports");
+    // `canvas.toDataURL` (#1680) refuses a tainted canvas with a
+    // SecurityError, as Chrome does, in a frame as at top level.
+    for (got, level) in [(&top, "top"), (&framed, "framed")] {
         assert_eq!(got[level]["other_origin"], pin[level]["other_origin"], "{level}");
     }
 }

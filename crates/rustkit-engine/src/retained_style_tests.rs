@@ -93,8 +93,12 @@ const TUNE: &str = "var N = document.querySelectorAll('.tile').length; \
                     a.style.display = ''; b.style.display = 'none'; c.style.left = (n * 3 % 700) + 'px';";
 
 /// Every element's computed style (a few properties of each kind), as script reads it.
+/// Every element's computed style, outside svg content (`svg *`) or inside it (`SVG`): svg content
+/// has no boxes and is styled for script on its first read (SVG-CHILD-COMPUTED-STYLE), a build of
+/// its own, so it is read after the rest, which a clean document answers without one.
 const DUMP: &str = "(function () { var out = []; var all = document.querySelectorAll('*'); \
-    for (var i = 0; i < all.length; i++) { var s = getComputedStyle(all[i]); \
+    for (var i = 0; i < all.length; i++) { if (all[i].closest('svg *') !== null !== SVG) continue; \
+    var s = getComputedStyle(all[i]); \
     out.push([all[i].tagName, all[i].id, s.display, s.color, s.fontSize, s.left, s.marginTop, \
     s.backgroundColor, s.width].join('|')); } return out.join('\\n'); })()";
 
@@ -113,8 +117,14 @@ struct Run {
 /// `frames - 2` frames only (`window.STOP`), so the last frame's relayout takes the last writes and
 /// script reads the styles of a clean document: a read between frames would force a build of its
 /// own, which retained styles do not serve.
+///
+/// FORCED-LAYOUT-REUSE is off in every arm: with retained styles off it would paint a task's
+/// forced tree instead of building again (`forced_reuse`), so the off arm would no longer be the
+/// full cascade per build that the retained arms are measured against (on a page that writes then
+/// reads it halves the off arm's cascades). The retained arms keep no forced trees either way.
 fn run(page: &str, frames: usize, mode: RetainedStyles) -> Run {
     set_retained_styles_for_test(Some(mode));
+    forced_reuse::set_mode_for_test(Some(forced_reuse::Mode::Off));
     let (mut engine, view, _server) = load(page);
     // The arms are compared frame by frame, so each must start from the same point of the page's
     // writes: none written during the load, whose frame count follows the machine's speed (300 idle,
@@ -146,13 +156,16 @@ fn run(page: &str, frames: usize, mode: RetainedStyles) -> Run {
         ));
     }
     let before = cascades_for_test();
-    let styles = format!("{:?}", engine.execute_script(view, DUMP).expect("dump"));
+    let html = engine.execute_script(view, &DUMP.replace("SVG", "false")).expect("dump");
     assert_eq!(
         cascades_for_test(),
         before,
         "the read of a clean document built nothing"
     );
+    let svg = engine.execute_script(view, &DUMP.replace("SVG", "true")).expect("dump svg content");
+    let styles = format!("{html:?}\n{svg:?}");
     set_retained_styles_for_test(None);
+    forced_reuse::set_mode_for_test(None);
     let (now, miss) = splices_for_test();
     Run {
         lists,
@@ -558,6 +571,23 @@ fn a_written_block_emptied_and_filled_matches_a_full_build() {
     );
 }
 
+/// #1611 R1 item 2: an inline split around a block (CSS 2.1 §9.2.1.1) is several boxes in the kept
+/// tree: its pieces and the hoisted block beside them. A dropdown toggled closed builds its inline
+/// whole, and a splice that put the fresh box over the first piece left the old hoisted items
+/// painted. Toggled both ways each frame, every arm matches a full build.
+#[test]
+fn an_inline_split_around_a_block_and_unsplit_matches_a_full_build() {
+    assert_same_as_a_full_build(
+        "dropdown opened and closed",
+        &page(
+            ".menu .items{display:none}.menu.open .items{display:block;height:20px}",
+            "<div id=u><span id=m class='menu open'>Menu<div class=items>items</div></span><div id=b>b</div></div>",
+            "document.getElementById('m').className = n % 2 ? 'menu' : 'menu open';",
+        ),
+        None,
+    );
+}
+
 /// BOXES-DIFF item 1 (the board's element-number-only differences): a full build numbers a box a
 /// parent then drops, here a `display: contents` wrapper, so its later elements' numbers have a gap a
 /// splice cannot know of. With the box tree kept, a full build numbers in tree order as a splice
@@ -852,7 +882,8 @@ fn a_script_animation_started_after_the_kept_build_leaves_no_value_behind() {
 /// TREE-REUSE step (1): a task that writes and then reads geometry. The read forces a full build;
 /// the end-of-task relayout built the whole document again (`no kept tree`: the forced build let the
 /// kept tree go). With the forced build's tree kept, the relayout splices into it: one full build
-/// per frame, not two.
+/// per frame, not two. FORCED-SUBTREE-BUILD: the forced read splices too, so a frame builds only
+/// the written tiles, and none of the stage's 1,002 elements twice.
 const TUNE_THEN_READ: &str = "var N = document.querySelectorAll('.tile').length; \
     var a = document.getElementById('t' + (10 + n) % N), b = document.getElementById('t' + n % N), \
     c = document.getElementById('t' + (n + 5) % N); \
@@ -860,7 +891,7 @@ const TUNE_THEN_READ: &str = "var N = document.querySelectorAll('.tile').length;
     window.R = c.offsetLeft;";
 
 #[test]
-fn a_tune_frame_that_reads_geometry_builds_the_document_once() {
+fn a_tune_frame_that_reads_geometry_builds_only_the_written_tiles() {
     set_retained_styles_for_test(Some(RetainedStyles::Boxes));
     let (mut engine, view, _server) = load(&tiles(1_000, 10, TUNE_THEN_READ));
     for _ in 0..3 {
@@ -874,9 +905,10 @@ fn a_tune_frame_that_reads_geometry_builds_the_document_once() {
     }
     let miss = splices_for_test().1;
     set_retained_styles_for_test(None);
-    // One full build walks the stage's 1,002 elements; the splice adds the written tiles.
+    // A full build walks the stage's 1,002 elements; each splice builds the written tiles and
+    // the path down to them.
     assert!(
-        per_frame.iter().all(|&b| b > 1_000 && b <= 1_030),
+        per_frame.iter().all(|&b| b > 0 && b <= 30),
         "elements built per frame (a forced read, then the relayout): {per_frame:?} (last miss {miss:?})"
     );
 }
@@ -968,5 +1000,350 @@ fn a_paint_only_miss_cooldown_keeps_the_box_tree() {
         built_the_page.is_empty(),
         "elements built per frame (3 tiles written of 1,000):\n{}",
         built_the_page.join("\n")
+    );
+}
+
+/// RETAINED-STYLES-SPLICE cluster A (D2 boxes-verify: the mask-image and clip-path WPT pages, x,
+/// bing): an element inside an inline `<svg>` has no box of its own; the `<svg>`'s one box draws it,
+/// keyed by the markup of the whole subtree. A splice that builds only the written element leaves
+/// that box as it was. WPT css-masking/clip-path/clip-path-transform-mutated-001.html's write.
+#[test]
+fn a_style_write_inside_an_inline_svg_matches_a_full_build() {
+    assert_same_as_a_full_build(
+        "clipPath transform",
+        &page(
+            "#target{width:100px;height:100px;background-color:green;clip-path:url(#clip)}",
+            r#"<div id="target"></div><svg><clipPath id="clip"><rect width="1" height="1"/></clipPath></svg>"#,
+            "document.getElementById('clip').style.transform = 'scale(' + (n % 7 + 1) * 10 + ')';",
+        ),
+        None,
+    );
+}
+
+/// Cluster A: an attribute of a shape.
+#[test]
+fn an_attribute_write_on_an_svg_shape_matches_a_full_build() {
+    assert_same_as_a_full_build(
+        "rect width",
+        &page(
+            "",
+            "<svg width=100 height=100><rect id=r width=10 height=10 fill=green /></svg>",
+            "document.getElementById('r').setAttribute('width', n % 9 * 10 + 10);",
+        ),
+        None,
+    );
+}
+
+/// Cluster A: a class written on HTML inside a `<foreignObject>` (WPT css-masking/mask-image/
+/// mask-clip-5.html's markup).
+#[test]
+fn a_class_write_inside_a_foreign_object_matches_a_full_build() {
+    assert_same_as_a_full_build(
+        "foreignObject content class",
+        &page(
+            "foreignObject.mask{mask-repeat:no-repeat;mask-image:url(nothere.svg)} \
+             foreignObject.mask > div.content{background-color:blue;width:100%;height:100%} .zz{color:red;width:33px}",
+            r#"<svg width="200" height="200"><foreignObject class="mask" x="50" y="50" width="150" height="150"><div class="content"></div></foreignObject></svg>"#,
+            "document.querySelector('.content').classList.toggle('zz');",
+        ),
+        None,
+    );
+}
+
+/// Cluster A, the same shape outside SVG: a `<select>` draws its options' labels, and an option has
+/// no box of its own.
+#[test]
+fn an_option_text_write_matches_a_full_build() {
+    assert_same_as_a_full_build(
+        "option label",
+        &page("", "<select><option id=o>a</option></select>", "document.getElementById('o').textContent = 'opt' + n;"),
+        None,
+    );
+}
+
+/// RETAINED-STYLES-SPLICE cluster B (D2 boxes-verify: list-marker-symbol-bidi, text-transform-
+/// tailoring-003, walmart, shopify): a box's identity selector (the geometry oracle's join key) is
+/// its element's path of tag, class and `:nth-of-type` segments. A class no rule reads restyles
+/// nothing, so the splice keeps the element and its subtree, and their selectors name the old class.
+#[test]
+fn a_class_no_rule_reads_renames_the_kept_subtree_like_a_full_build() {
+    assert_same_as_a_full_build(
+        "unread class on an ancestor",
+        &page(
+            "#u .h{height:10px}",
+            "<div id=u><div class=w><div class=h></div></div><div class=h id=b></div></div>",
+            "document.querySelector('.w').classList.toggle('zz'); \
+             document.getElementById('b').style.width = (n % 50 + 10) + 'px';",
+        ),
+        Some(true),
+    );
+}
+
+/// Cluster B: an id no rule reads (an element with an id reports `#id`).
+#[test]
+fn an_id_no_rule_reads_renames_the_kept_box_like_a_full_build() {
+    assert_same_as_a_full_build(
+        "unread id",
+        &page(
+            "#u .h{height:10px}",
+            "<div id=u><div class=h></div><div class=h id=b></div></div>",
+            "var e = document.querySelector('#u > .h'); if (n % 2) e.id = 'named'; else e.removeAttribute('id'); \
+             document.getElementById('b').style.width = (n % 50 + 10) + 'px';",
+        ),
+        Some(true),
+    );
+}
+
+/// Cluster B: an element inserted before same-tag siblings renumbers their `:nth-of-type`
+/// segments, and every selector under them.
+#[test]
+fn an_insert_renumbers_the_later_siblings_selectors_like_a_full_build() {
+    assert_same_as_a_full_build(
+        "insert before same-tag siblings",
+        &page(
+            "#u div{height:10px}",
+            "<div id=u><div><p></p></div><div><p></p></div></div><div id=b></div>",
+            "var u = document.getElementById('u'); \
+             if (n % 2) u.insertBefore(document.createElement('div'), u.firstChild); else u.removeChild(u.firstChild); \
+             document.getElementById('b').style.width = (n % 50 + 10) + 'px';",
+        ),
+        None,
+    );
+}
+
+/// Cluster D (yahoojp, instagram): an inline svg's paint moved with no write reaching it (there, an
+/// ancestor link in the focus chain with a `:focus` paint rule, between a forced build and the
+/// relayout that spliced into its tree). The kept svg box kept the key, and so the raster, of its
+/// old paint. Whatever moves the paint map, a kept svg box whose key is not its current styled
+/// markup's is built again: the test moves the focus chain itself, with nothing marked.
+#[test]
+fn a_kept_svg_whose_paint_moved_is_built_again() {
+    set_retained_styles_for_test(Some(RetainedStyles::BoxesVerify));
+    forced_reuse::set_mode_for_test(Some(forced_reuse::Mode::Off));
+    let p = page(
+        "a{display:block;width:100px;height:30px} a:focus svg path{fill:red} svg path{fill:green} #b{height:10px}",
+        "<a id=a href=#><svg width=24 height=24><path d='M0 0h24v24H0z'/></svg></a><div id=b></div>",
+        "document.getElementById('b').style.width = (n % 50 + 10) + 'px';",
+    );
+    let (mut engine, view, _server) = load(&p);
+    let (before, spliced) = (splice_mismatches_for_test(), splices_for_test().0);
+    for i in 0..8 {
+        if i == 3 {
+            let state = engine.views.get(&view).expect("view");
+            let document = state.document.clone().expect("document");
+            let mut chain = Vec::new();
+            let mut at = document.get_element_by_id("a");
+            while let Some(n) = at {
+                chain.push(n.id.raw());
+                at = n.parent();
+            }
+            *state.lay.focus_chain.borrow_mut() = chain;
+        }
+        frame(&mut engine, view);
+    }
+    let (mismatches, spliced) = (splice_mismatches_for_test() - before, splices_for_test().0 - spliced);
+    set_retained_styles_for_test(None);
+    forced_reuse::set_mode_for_test(None);
+    assert!(spliced >= 4, "the frames spliced ({spliced})");
+    assert_eq!(mismatches, 0, "a kept svg box kept its old paint");
+}
+
+/// Cluster E (chatgpt): a class write took `display: contents` off an element. Its kept box was
+/// a contents box with its children's boxes beside it in the parent; the splice put the new block
+/// (with the children inside) in its place and left the old children beside it: 3 children where
+/// a full build has 1.
+#[test]
+fn an_element_that_stops_being_display_contents_matches_a_full_build() {
+    assert_same_as_a_full_cascade(
+        "contents off",
+        &page(
+            ".c{display:contents} #w{height:10px} #p > div{min-height:5px}",
+            "<div id=w></div><div id=p><div id=r class=c><div>a</div><div>b</div></div></div>",
+            "if (n == 3) document.getElementById('r').classList.remove('c'); \
+             if (n == 6) document.getElementById('r').classList.add('c'); \
+             document.getElementById('w').style.width = (n % 50 + 10) + 'px';",
+        ),
+    );
+}
+
+/// #1791 R1 finding 1: the svg of [`a_kept_svg_whose_paint_moved_is_built_again`], slotted into a
+/// shadow host. Cluster D makes it a root, but the plan walked DOM parents (host, ..., body) and
+/// the build walks the flat tree (host, its shadow root's slot, the svg): the build never reached
+/// the svg, and the splice took "no fresh box" as "the box went" and removed it from the host's.
+#[test]
+fn a_slotted_svg_whose_paint_moved_is_built_again() {
+    set_retained_styles_for_test(Some(RetainedStyles::BoxesVerify));
+    forced_reuse::set_mode_for_test(Some(forced_reuse::Mode::Off));
+    let p = page(
+        "a{display:block;width:100px;height:30px} x-i{display:block} svg{display:block} \
+         a:focus svg path{fill:red} svg path{fill:green} #b{height:10px}",
+        "<a id=a href=#><x-i id=h><svg width=24 height=24><path d='M0 0h24v24H0z'/></svg></x-i></a><div id=b></div>\
+         <script>document.getElementById('h').attachShadow({mode:'open'}).innerHTML = '<slot></slot>';</script>",
+        "document.getElementById('b').style.width = (n % 50 + 10) + 'px';",
+    );
+    let (mut engine, view, _server) = load(&p);
+    let (before, spliced) = (splice_mismatches_for_test(), splices_for_test().0);
+    for i in 0..8 {
+        if i == 3 {
+            let state = engine.views.get(&view).expect("view");
+            let document = state.document.clone().expect("document");
+            let mut chain = Vec::new();
+            let mut at = document.get_element_by_id("a");
+            while let Some(n) = at {
+                chain.push(n.id.raw());
+                at = n.parent();
+            }
+            *state.lay.focus_chain.borrow_mut() = chain;
+        }
+        frame(&mut engine, view);
+    }
+    let (mismatches, spliced) = (splice_mismatches_for_test() - before, splices_for_test().0 - spliced);
+    set_retained_styles_for_test(None);
+    forced_reuse::set_mode_for_test(None);
+    assert!(spliced >= 4, "the frames spliced ({spliced})");
+    assert_eq!(mismatches, 0, "a slotted svg's kept box went missing or kept its old paint");
+}
+
+/// #1791 R1 finding 1, the same path for other elements: a class write on an element inside a
+/// subtree slotted into a shadow host makes it a root the plan reached by DOM parents. (A write on
+/// the slotted element itself, or in the shadow tree, takes the full path in the dirty set.)
+/// Replaced elements and form controls, and a plain div, each in a slotted block whose box holds
+/// only block boxes (where the splice removes a box it takes as gone).
+#[test]
+fn a_write_to_a_slotted_element_matches_a_full_build() {
+    for (name, element) in [
+        ("div", "<div id=e></div>"),
+        ("img", "<img id=e src='about:blank' alt=''>"),
+        ("video", "<video id=e></video>"),
+        ("canvas", "<canvas id=e></canvas>"),
+        ("iframe", "<iframe id=e></iframe>"),
+        ("input", "<input id=e>"),
+        ("select", "<select id=e><option>a</option></select>"),
+        ("textarea", "<textarea id=e></textarea>"),
+        ("button", "<button id=e>b</button>"),
+    ] {
+        assert_same_as_a_full_build(
+            &format!("slotted {name}"),
+            &page(
+                "x-i{display:block} #w{display:block} #w > *{display:block;width:40px;height:20px;margin:0;border:0;padding:0} \
+                 #w > .big{width:60px} #b{height:10px}",
+                &format!(
+                    "<x-i id=h><div id=w>{element}</div></x-i><div id=b></div>\
+                     <script>document.getElementById('h').attachShadow({{mode:'open'}}).innerHTML = '<slot></slot>';</script>"
+                ),
+                "if (n % 2) document.getElementById('e').classList.toggle('big'); \
+                 document.getElementById('b').style.width = (n % 50 + 10) + 'px';",
+            ),
+            Some(true),
+        );
+    }
+}
+
+/// #1791 R1 finding 2: cluster B's identity refresh walked DOM children and parents, so a class
+/// or id write on an ancestor of a shadow host left the shadow tree's boxes with the old class in their
+/// selector, and gave the host's light children DOM paths where a full build spells slot paths.
+#[test]
+fn a_class_or_id_write_above_a_shadow_host_renames_its_flat_tree_like_a_full_build() {
+    assert_same_as_a_full_build(
+        "class above a host",
+        &page(
+            "#b{height:10px} .w{min-height:1px} .in{min-height:2px}",
+            "<div id=u><div class=w><x-c id=h><p class=q></p></x-c></div><div class=h id=b></div></div>\
+             <script>document.getElementById('h').attachShadow({mode:'open'}).innerHTML = \
+             '<div class=in><slot></slot></div>';</script>",
+            "if (n == 3) document.querySelector('.w').classList.add('zz'); \
+             if (n == 6) document.querySelector('.w').classList.remove('zz'); \
+             document.getElementById('b').style.width = (n % 50 + 10) + 'px';",
+        ),
+        None,
+    );
+    assert_same_as_a_full_build(
+        "id above a host",
+        &page(
+            "#b{height:10px} .w{min-height:1px} .in{min-height:2px}",
+            "<div id=u><div class=w><x-c id=h><p class=q></p></x-c></div><div class=h id=b></div></div>\
+             <script>document.getElementById('h').attachShadow({mode:'open'}).innerHTML = \
+             '<div class=in><slot></slot></div>';</script>",
+            "if (n == 3) document.querySelector('.w').id = 'zz'; \
+             if (n == 6) document.querySelector('.w').removeAttribute('id'); \
+             document.getElementById('b').style.width = (n % 50 + 10) + 'px';",
+        ),
+        None,
+    );
+}
+
+/// #2945 case (1): a geometry write, a forced read, then a paint-only write in the same frame. The
+/// frame's log is relative to the published tree, so the width written before the forced read
+/// still reaches the frame's build.
+#[test]
+fn a_paint_write_after_a_forced_read_keeps_the_width_written_before_it() {
+    assert_same_as_a_full_cascade(
+        "width, read, colour",
+        &page(
+            "#e{height:20px;background:#08f}",
+            "<div id=e></div>",
+            "var e = document.getElementById('e'); e.style.width = (100 + n * 7) + 'px'; e.offsetWidth; \
+             e.style.color = n % 2 ? 'red' : 'blue';",
+        ),
+    );
+}
+
+/// #2945 case (2): `style` A (published), B, a forced read, then C. A rule on `[style*=A]` must be
+/// tested against A to C, not B to C.
+#[test]
+fn an_attribute_rule_is_tested_against_the_published_value_across_a_forced_read() {
+    assert_same_as_a_full_cascade(
+        "style A, B, read, C",
+        &page(
+            "#e{height:20px;background:#08f} #e[style*=\"30px\"]{background:#f00}",
+            "<div id=e style=\"width: 30px\"></div>",
+            "var e = document.getElementById('e'); e.style.width = '40px'; e.offsetWidth; \
+             e.style.width = n % 2 ? '30px' : '50px';",
+        ),
+    );
+}
+
+/// #1840 R2: svg content styled for a read, then more than `HIDDEN_WALK_GRACE_BUILDS` restyle
+/// builds with no read of it (its svg leaves `svg_walked`), then a paint-only theme write on the
+/// svg (`style.color`). The restyle builds the svg again but neither styled its content nor dropped
+/// the old notes: the path read the old black. Chrome 148.0.7778.216 reads `rgb(0, 0, 0)` then
+/// `rgb(255, 0, 0)` (the same page with timers for frames, `--dump-dom`).
+#[test]
+fn svg_content_read_after_a_quiet_spell_follows_a_restyle() {
+    set_retained_styles_for_test(Some(RetainedStyles::On));
+    // 50 filler elements: a restyle build builds a handful, a full build every one. The frames
+    // write paint alone (LPF1's restyle path).
+    let body = format!(
+        "<div id=t><svg width=20 height=20><path id=p d=\"M0 0h10v10z\"/></svg></div><div id=m></div>{}",
+        "<p>x</p>".repeat(50)
+    );
+    let (mut engine, view, _server) = load(&page(
+        "#t{color:rgb(0,0,0)} #t.dark{color:rgb(255,0,0)} #m{position:relative}",
+        &body,
+        "document.getElementById('m').style.backgroundColor = 'rgb(' + n + ',0,0)';",
+    ));
+    let read = |engine: &mut Engine| {
+        engine
+            .execute_script(view, "getComputedStyle(document.getElementById('p')).color")
+            .expect("read")
+    };
+    let before = read(&mut engine);
+    let restyle = |engine: &mut Engine| {
+        let built = built_elements_for_test();
+        frame(engine, view);
+        (1..20).contains(&(built_elements_for_test() - built))
+    };
+    let partial = (0..(HIDDEN_WALK_GRACE_BUILDS as usize + 4)).filter(|_| restyle(&mut engine)).count();
+    engine
+        .execute_script(view, "document.querySelector('svg').style.color = 'rgb(255, 0, 0)'")
+        .expect("svg colour");
+    let restyled = restyle(&mut engine);
+    let after = read(&mut engine);
+    set_retained_styles_for_test(None);
+    assert!(partial > HIDDEN_WALK_GRACE_BUILDS as usize && restyled, "restyle builds: {partial}, theme {restyled}");
+    assert_eq!(
+        (before.as_str(), after.as_str()),
+        ("String(\"rgb(0, 0, 0)\")", "String(\"rgb(255, 0, 0)\")"),
+        "the path's colour before and after the svg's colour write"
     );
 }

@@ -48,6 +48,6 @@ pub(crate) fn install(runtime: &mut JsRuntime) -> Result<(), JsError> {
         }),
     )?;
     runtime
-        .evaluate_with_host(include_str!("web_match_media.js"))
+        .install_with_host(include_str!("web_match_media.js"))
         .map(|_| ())
 }

@@ -6,7 +6,17 @@ description = "JavaScript-to-DOM bindings for RustKit browser engine"
 authors = ["HiWave Team"]
 license = "AGPL-3.0-or-later"
 
+[features]
+# FLIGHT-RECORDER: compile the event recorder in (rustkit-flight).
+flight-recorder = ["rustkit-js/flight-recorder", "rustkit-flight/enabled"]
+profile-bundle = ["rustkit-js/script-phase-tracing"]
+
+[[example]]
+name = "profile_bundle"
+required-features = ["profile-bundle"]
+
 [dependencies]
+rustkit-flight = { path = "../rustkit-flight" }
 # Core crates
 rustkit-common = { path = "../rustkit-common" }
 rustkit-dom = { path = "../rustkit-dom" }
@@ -16,6 +26,10 @@ rustkit-core = { path = "../rustkit-core" }
 rustkit-css = { path = "../rustkit-css" }
 # Canvas 2D recording (getContext('2d'), web_canvas.rs)
 rustkit-canvas = { path = "../rustkit-canvas" }
+# PNG for canvas.toDataURL (web_canvas.rs)
+rustkit-codecs = { path = "../rustkit-codecs" }
+# MediaSource's coded-frame state (web_mse.js through web_media.rs).
+rustkit-media = { path = "../rustkit-media" }
 
 # Error handling
 thiserror = "1.0"
@@ -34,5 +48,8 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [dev-dependencies]
+rustkit-flight = { path = "../rustkit-flight", features = ["enabled"] }
+# Only to force a collection in child_realm_release_tests and node_table_release_tests.
+boa_gc = "0.22"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

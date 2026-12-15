@@ -3020,6 +3020,8 @@ impl Pieces {
 /// `index_of` skips `fromIndex` positions one by one before it compares anything, so a loop that searches
 /// on from each match (`replaceAll`, `split`) was quadratic in the string's length. This takes the
 /// substring from `fromIndex` (no copy) and searches that.
+// `crate::JsStr` is redundant only when `annex-b` imports `JsStr` (line 39); plain `JsStr` breaks builds without it.
+#[allow(unused_qualifications)]
 pub(crate) fn index_of_from(
     string: &JsString,
     search_value: crate::JsStr<'_>,

@@ -113,9 +113,9 @@ fn drawing_members_are_there_and_the_rest_absent() {
                 var have = ['save','restore','scale','rotate','translate','transform','setTransform','resetTransform','fillRect','clearRect','strokeRect', \
                 'beginPath','moveTo','lineTo','arc','arcTo','bezierCurveTo','quadraticCurveTo','rect','closePath','fill','stroke','clip', \
                 'setLineDash','getLineDash','fillText','strokeText','measureText','createLinearGradient','getImageData','putImageData','createImageData','drawImage','createPattern','createRadialGradient'].filter(function (m) { return typeof x[m] !== 'function'; }); \
-                var absent = ['isPointInPath','shadowBlur','globalCompositeOperation'].filter(function (m) { return m in x; }); \
+                var absent = ['shadowBlur','globalCompositeOperation'].filter(function (m) { return m in x; }); \
                 JSON.stringify([have, absent, typeof document.getElementById('c').toDataURL])"),
-        "[[],[],\"undefined\"]"
+        "[[],[],\"function\"]"
     );
 }
 
@@ -456,5 +456,144 @@ fn a_canvas_path_member_converts_only_its_own_arguments() {
                 x.quadraticCurveTo(1, 2, 3, 4, o); \
                 x.save(); x.scale(1, 1, o); x.rotate(0, o); x.translate(0, 0, o); x.restore(); String(read)"),
         "0"
+    );
+}
+
+/// The bytes of a `data:image/png;base64,...` URL.
+fn png_bytes(url: &str) -> Vec<u8> {
+    let b64 = url.strip_prefix("data:image/png;base64,").unwrap_or_else(|| panic!("not a png data URL: {}", &url[..url.len().min(40)]));
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => panic!("not base64: {c}"),
+    };
+    let body = b64.trim_end_matches('=').bytes().map(value).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    for chunk in body.chunks(4) {
+        let n = chunk.iter().fold(0u32, |n, v| n << 6 | *v as u32) << (6 * (4 - chunk.len()) + 8);
+        out.extend_from_slice(&n.to_be_bytes()[..chunk.len() * 6 / 8]);
+    }
+    out
+}
+
+/// CANVAS-TODATAURL: icloud, me.com and pinterest call it at load. Values
+/// from Chrome for Testing 148.0.7778.216
+/// (`tools/parity_oracle/canvas_todataurl_log.mjs`): the PNG is the real
+/// bitmap, unpremultiplied RGBA8, and the pixels survive a round trip.
+#[test]
+fn to_data_url_encodes_the_bitmap_as_a_png() {
+    let doc = Rc::new(Document::parse_html("<!DOCTYPE html><html><body><canvas id=c width=4 height=3></canvas></body></html>").unwrap());
+    let b = bound_with(doc);
+    let url = ev(&b, "var c = document.getElementById('c'); var x = c.getContext('2d'); x.fillStyle = 'rgb(255, 0, 0)'; x.fillRect(0, 0, 2, 3); \
+                      x.fillStyle = 'rgba(10, 20, 30, 0.5)'; x.fillRect(3, 2, 1, 1); c.toDataURL()");
+    let png = png_bytes(&url);
+    assert_eq!(&png[1..4], b"PNG");
+    let image = rustkit_codecs::decode_png(&png).expect("a decodable png");
+    assert_eq!((image.width(), image.height()), (4, 3));
+    let px = |x: usize, y: usize| image.data()[(y * 4 + x) * 4..][..4].to_vec();
+    assert_eq!(px(0, 0), [255, 0, 0, 255]);
+    assert_eq!(px(1, 2), [255, 0, 0, 255]);
+    assert_eq!(px(2, 0), [0, 0, 0, 0]);
+    assert_eq!(px(3, 2), [10, 20, 30, 128], "unpremultiplied, as getImageData reads it");
+}
+
+#[test]
+fn to_data_url_types_quality_and_empty_canvases() {
+    let b = bound_with(Rc::new(Document::parse_html("<!DOCTYPE html><html><body><canvas id=c width=4 height=3></canvas></body></html>").unwrap()));
+    // The default, an unsupported type, a quality, no context at all, and a
+    // canvas with nothing in it are all a png of the canvas's size
+    // (image/jpeg and image/webp are Chrome's own encodings; HiWave has no
+    // encoder for them, so they fall back to png as an unsupported type
+    // does).
+    assert_eq!(
+        ev(&b, "var c = document.getElementById('c'), head = function (u) { return u.slice(0, 22); }, \
+                size = function (u) { var s = atob(u.slice(u.indexOf(',') + 1)), n = function (i) { return (s.charCodeAt(i) << 24 | s.charCodeAt(i + 1) << 16 | s.charCodeAt(i + 2) << 8 | s.charCodeAt(i + 3)) >>> 0; }; return n(16) + 'x' + n(20) + ',' + s.charCodeAt(24) + ',' + s.charCodeAt(25); }, \
+                r = [head(c.toDataURL()), size(c.toDataURL()), size(c.toDataURL('image/png', 0.1)), head(c.toDataURL('image/gif')), head(c.toDataURL('text/plain')), \
+                head(c.toDataURL(null)), head(c.toDataURL(undefined)), head(c.toDataURL('IMAGE/PNG')), size(document.createElement('canvas').toDataURL()), \
+                c.toDataURL('image/png', 0.1) === c.toDataURL('image/png')]; \
+                c.width = 0; r.push(c.toDataURL()); c.width = 4; c.height = 0; r.push(c.toDataURL('image/png')); c.height = 3; r.push(size(c.toDataURL())); \
+                r.push(c.toDataURL.length, Object.prototype.hasOwnProperty.call(HTMLCanvasElement.prototype, 'toDataURL')); \
+                try { HTMLCanvasElement.prototype.toDataURL.call({}); r.push('none'); } catch (e) { r.push(e.name + ': ' + e.message); } \
+                JSON.stringify(r)"),
+        "[\"data:image/png;base64,\",\"4x3,8,6\",\"4x3,8,6\",\"data:image/png;base64,\",\"data:image/png;base64,\",\
+\"data:image/png;base64,\",\"data:image/png;base64,\",\"data:image/png;base64,\",\"300x150,8,6\",true,\"data:,\",\"data:,\",\"4x3,8,6\",0,true,\"TypeError: Illegal invocation\"]"
+    );
+}
+
+/// CANVAS-ISPOINTINPATH: every expected value below is Chrome for Testing
+/// 148.0.7778.216's (`tools/parity_oracle/canvas_ispointinpath_log.mjs`).
+/// The AWS WAF challenge on amazon, booking and binance calls it and dies on
+/// "not a callable function" when it is absent.
+#[test]
+fn is_point_in_path_answers_as_chrome_148_does() {
+    let b = bound();
+    assert_eq!(
+        ev(&b, "var x = document.getElementById('c').getContext('2d'), r = [], t = function (v) { r.push(v); }; \
+                x.beginPath(); x.rect(10, 10, 50, 50); \
+                t(x.isPointInPath(30, 30)); t(x.isPointInPath(70, 30)); t(x.isPointInPath(10, 30)); t(x.isPointInPath(10, 10)); t(x.isPointInPath(60, 30)); \
+                x.beginPath(); x.rect(0, 0, 80, 80); x.rect(20, 20, 40, 40); \
+                t(x.isPointInPath(40, 40)); t(x.isPointInPath(40, 40, 'evenodd')); t(x.isPointInPath(40, 40, 'nonzero')); \
+                x.beginPath(); x.rect(0, 0, 80, 80); x.moveTo(20, 20); x.lineTo(20, 60); x.lineTo(60, 60); x.lineTo(60, 20); x.closePath(); \
+                t(x.isPointInPath(40, 40)); t(x.isPointInPath(40, 40, 'evenodd')); \
+                x.beginPath(); x.scale(2, 2); x.rect(10, 10, 10, 10); t(x.isPointInPath(30, 30)); t(x.isPointInPath(15, 15)); x.setTransform(1, 0, 0, 1, 0, 0); \
+                x.beginPath(); x.moveTo(0, 0); x.lineTo(40, 0); x.lineTo(0, 40); t(x.isPointInPath(10, 10)); t(x.isPointInPath(35, 35)); \
+                x.beginPath(); x.rect(0, 0, 50, 50); t(x.isPointInPath(NaN, 5)); t(x.isPointInPath(Infinity, 5)); t(x.isPointInPath('5', '5')); \
+                x.beginPath(); x.arc(50, 50, 20, 0, Math.PI * 2); t(x.isPointInPath(50, 50)); t(x.isPointInPath(75, 50)); \
+                x.beginPath(); t(x.isPointInPath(5, 5)); \
+                JSON.stringify(r)"),
+        "[true,false,true,true,true,true,false,true,false,false,true,false,true,false,false,false,true,true,false,false]"
+    );
+}
+
+#[test]
+fn to_data_url_of_a_tainted_canvas_is_a_security_error() {
+    let doc = Rc::new(Document::parse_html("<!DOCTYPE html><html><body><canvas id=c width=4 height=3></canvas><img id=o></body></html>").unwrap());
+    let b = DomBindings::new(JsRuntime::new().unwrap()).unwrap();
+    b.set_location(&url::Url::parse("https://a.test/").unwrap()).unwrap();
+    b.set_document(doc.clone()).unwrap();
+    b.set_canvas_image_loader(Some(Box::new(|_url: &str, _size: (u32, u32)| {
+        rustkit_canvas::CanvasBitmap::from_rgba(1, 1, &[255, 0, 0, 255]).map(|b| (b, Vec::new()))
+    })));
+    let id = doc.get_element_by_id("o").unwrap().id.raw();
+    b.fire_image_load(id, 1, 1, "https://b.test/img.png").unwrap();
+    assert_eq!(
+        ev(&b, "var c = document.getElementById('c'); c.getContext('2d').drawImage(document.getElementById('o'), 0, 0); \
+                try { c.toDataURL(); 'none'; } catch (e) { e.name + ': ' + e.message; }"),
+        "SecurityError: Failed to execute 'toDataURL' on 'HTMLCanvasElement': Tainted canvases may not be exported."
+    );
+}
+
+#[test]
+fn is_point_in_path_checks_its_arguments_as_chrome_148_does() {
+    let b = bound();
+    assert_eq!(
+        ev(&b, "var x = document.getElementById('c').getContext('2d'); x.beginPath(); x.rect(0, 0, 50, 50); \
+                var m = function (f) { try { return String(f()); } catch (e) { return e.name + ': ' + e.message; } }; \
+                JSON.stringify([m(function () { return x.isPointInPath(5, 5, 'bogus'); }), m(function () { return x.isPointInPath(5); }), \
+                m(function () { return x.isPointInPath(); }), m(function () { return x.isPointInStroke(5); }), x.isPointInPath.length, x.isPointInStroke.length])"),
+        "[\"TypeError: Failed to execute 'isPointInPath' on 'CanvasRenderingContext2D': The provided value 'bogus' is not a valid enum value of type CanvasFillRule.\",\
+\"TypeError: Failed to execute 'isPointInPath' on 'CanvasRenderingContext2D': 2 arguments required, but only 1 present.\",\
+\"TypeError: Failed to execute 'isPointInPath' on 'CanvasRenderingContext2D': 2 arguments required, but only 0 present.\",\
+\"TypeError: Failed to execute 'isPointInStroke' on 'CanvasRenderingContext2D': 2 arguments required, but only 1 present.\",2,2]"
+    );
+}
+
+#[test]
+fn is_point_in_stroke_answers_as_chrome_148_does() {
+    let b = bound();
+    assert_eq!(
+        ev(&b, "var x = document.getElementById('c').getContext('2d'), r = [], t = function (v) { r.push(v); }; \
+                x.beginPath(); x.moveTo(10, 50); x.lineTo(90, 50); x.lineWidth = 10; \
+                t(x.isPointInStroke(50, 53)); t(x.isPointInStroke(50, 57)); t(x.isPointInStroke(50, 55)); t(x.isPointInStroke(11, 50)); t(x.isPointInStroke(8, 50)); \
+                x.lineWidth = 1; x.beginPath(); x.moveTo(10, 10); x.lineTo(60, 10); x.lineTo(60, 60); t(x.isPointInStroke(35, 35)); \
+                x.beginPath(); x.moveTo(10, 10); x.lineTo(60, 10); x.lineTo(60, 60); x.closePath(); t(x.isPointInStroke(35, 35)); t(x.isPointInStroke(40, 20)); \
+                x.lineWidth = 10; x.lineCap = 'square'; x.beginPath(); x.moveTo(10, 80); x.lineTo(90, 80); t(x.isPointInStroke(7, 80)); \
+                x.lineCap = 'round'; t(x.isPointInStroke(6, 84)); t(x.isPointInStroke(6, 80)); \
+                x.lineCap = 'butt'; t(x.isPointInStroke(NaN, 80)); \
+                JSON.stringify(r)"),
+        "[true,false,true,true,false,false,true,false,true,false,true,false]"
     );
 }

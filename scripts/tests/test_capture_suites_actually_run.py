@@ -13,7 +13,10 @@ This guard holds the `capture-suites` lane (F2c) to:
 1. It exists and invokes `cargo test -p parity-capture` (binary crate, no `--lib`).
 2. It does not pass `--no-run`.
 3. It is BLOCKING: no `continue-on-error`.
-4. It runs on macos-15 (same CoreText / headless surface as F2/F2b).
+4. It runs on macos-15 (same CoreText / headless surface as F2/F2b). Since
+   2026-12-02 `runs-on` may be the PR routing expression: its fallback
+   must be macos-15 and its self-hosted branch (macOS arm64, same surface)
+   must be behind the conditions batch_runner_routing.py names.
 5. It publishes receipts to `$GITHUB_STEP_SUMMARY`.
 6. It is not conditioned away on pull requests.
 
@@ -23,6 +26,9 @@ import sys
 from pathlib import Path
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from batch_runner_routing import github_hosted_runner, lane_run_steps  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "parity.yml"
@@ -43,7 +49,9 @@ def _lane():
 
 
 def _lane_step():
-    steps = [s for s in _lane()["steps"] if "run" in s]
+    # One run step, the self-hosted runner's target-dir step aside (matched
+    # exactly in batch_runner_routing.py, so nothing else is excused).
+    steps = lane_run_steps(_lane())
     assert len(steps) == 1, f"expected one run step in capture-suites, got {len(steps)}"
     return steps[0]
 
@@ -78,7 +86,11 @@ def test_the_lane_is_blocking():
 
 
 def test_the_lane_runs_on_macos15():
-    assert _lane()["runs-on"] == "macos-15", "capture-suites must run on macos-15"
+    # A plain label is compared as it is; the PR routing expression is
+    # checked (three conditions, self-hosted labels) and its fallback compared.
+    assert github_hosted_runner(_lane()["runs-on"], "capture-suites") == "macos-15", (
+        "capture-suites must run on macos-15"
+    )
 
 
 def test_the_receipt_reaches_the_job_summary():

@@ -748,10 +748,28 @@ fn a_removed_element_is_not_in_the_dom() {
     let (engine, view) = engine_with_page();
     let raw = diag(&engine, view, "#wide")["identity"]["node_id"].as_u64().unwrap() as usize;
     let doc = engine.views.get(&view).unwrap().document.clone().unwrap();
-    doc.get_node(rustkit_dom::NodeId::new(raw)).unwrap().remove_from_parent();
+    // DOM-NODE-TABLE: a removed node lives while something holds it; here the caller does.
+    let held = doc.get_node(rustkit_dom::NodeId::new(raw)).unwrap();
+    held.remove_from_parent();
     let r = target(&engine, view, DiagnosticTarget::Node(raw));
     assert_eq!(r["tree"]["connected"], false);
     assert_eq!(r["tree"]["in_dom"], false);
+    drop(held);
+}
+
+/// DOM-NODE-TABLE: the id of a removed node nothing holds names no node any more; diagnostics
+/// answers "no element", as for an id that never existed, and does not fail.
+#[test]
+fn a_freed_nodes_id_names_no_element() {
+    let (engine, view) = engine_with_page();
+    let raw = diag(&engine, view, "#wide")["identity"]["node_id"].as_u64().unwrap() as usize;
+    let doc = engine.views.get(&view).unwrap().document.clone().unwrap();
+    doc.get_node(rustkit_dom::NodeId::new(raw)).unwrap().remove_from_parent();
+    let freed = doc.get_node(rustkit_dom::NodeId::new(raw)).is_none();
+    let r = engine.element_diagnostics(view, &DiagnosticTarget::Node(raw), &opts()).expect("diagnostics");
+    if freed {
+        assert!(r.is_none(), "a freed id answered an element");
+    }
 }
 
 #[test]

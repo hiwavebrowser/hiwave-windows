@@ -867,3 +867,22 @@ fn a_lost_script_is_one_chromium_would_have_run() {
     )]));
     assert_eq!(FetchFailure::Status(404).to_string(), "HTTP 404 Not Found");
 }
+
+/// IDLE-RELAYOUT F2: which sheet texts can read an element's `style` attribute.
+#[test]
+fn a_sheet_reads_the_style_attribute_by_any_attribute_selector_naming_it() {
+    use crate::shadow_tree::text_reads_style_attribute as reads;
+    for yes in [
+        ":host([style]) .bar{}",
+        "::slotted([ style*=red ]){}",
+        "[STYLE~=x]{}",
+        "[*|style]{}",
+        "a[style=\"x\"]{}",
+        ":host-context([style]){}",
+    ] {
+        assert!(reads(yes), "{yes}");
+    }
+    for no in [".style{}", "[styles]{}", "[data-style]{}", "[style-x]{}", "div{color:red}", "[x]{}", ""] {
+        assert!(!reads(no), "{no}");
+    }
+}

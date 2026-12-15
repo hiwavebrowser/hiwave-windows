@@ -275,3 +275,65 @@ fn attribute_names_toggle_and_has_attributes() {
         "class data-user-id data-x id,0,true,false,true,true,true,,false,false,true,true,false,true,InvalidCharacterError"
     );
 }
+
+/// NODE-MATCHES-NO-COPY: one script query runs its matcher inside one `rustkit_dom::QueryScope`,
+/// so the engine may share what it derives from the tree between the elements of that query and
+/// nothing past it. Every call of one `querySelectorAll` has the same scope; the next query, and
+/// each `matches`, has its own; outside a query there is none.
+#[test]
+fn each_query_runs_its_matcher_inside_its_own_query_scope() {
+    let bindings = DomBindings::new(JsRuntime::new().unwrap()).unwrap();
+    bindings.set_document(Rc::new(Document::parse_html(PAGE).unwrap())).unwrap();
+    let seen: Rc<RefCell<Vec<Option<u64>>>> = Rc::default();
+    let log = seen.clone();
+    bindings.set_selector_matcher(Rc::new(move |node, sel, _| {
+        log.borrow_mut().push(rustkit_dom::query_scope());
+        let class = sel.strip_prefix('.');
+        Some(node.get_attribute("class").is_some_and(|v| v.split_whitespace().any(|t| Some(t) == class)))
+    }));
+    let scopes = |script: &str| {
+        seen.borrow_mut().clear();
+        ev(&bindings, script);
+        seen.borrow().clone()
+    };
+    let first = scopes("String(document.querySelectorAll('.x').length)");
+    assert!(first.len() > 1, "the matcher ran once per element: {first:?}");
+    assert!(first[0].is_some() && first.iter().all(|s| *s == first[0]), "one query, one scope: {first:?}");
+    let second = scopes("String(document.querySelectorAll('.x').length)");
+    assert!(second[0].is_some() && second[0] != first[0], "the next query has its own scope");
+    let matches = scopes("String(document.getElementById('p1').matches('.x'))");
+    assert_eq!(matches.len(), 1);
+    assert!(matches[0].is_some() && matches[0] != second[0], "a matches call is a query of its own");
+    assert_eq!(rustkit_dom::query_scope(), None, "no scope outlives its query");
+}
+
+/// A scope entered inside another is part of the outer query: same number, and only the outer
+/// one's end ends it.
+#[test]
+fn a_nested_query_scope_is_part_of_the_outer_query() {
+    assert_eq!(rustkit_dom::query_scope(), None);
+    let outer = rustkit_dom::QueryScope::enter();
+    let n = rustkit_dom::query_scope().expect("inside a query");
+    {
+        let _inner = rustkit_dom::QueryScope::enter();
+        assert_eq!(rustkit_dom::query_scope(), Some(n), "a nested scope is the outer query");
+    }
+    assert_eq!(rustkit_dom::query_scope(), Some(n), "the inner scope's end does not end the query");
+    drop(outer);
+    assert_eq!(rustkit_dom::query_scope(), None);
+    let next = rustkit_dom::QueryScope::enter();
+    assert_ne!(rustkit_dom::query_scope(), Some(n), "the next query has a new number");
+    drop(next);
+}
+
+/// A tree that changes while a query's scope lives is a bug the scope reports (debug builds):
+/// whatever the matcher shared would be the tree as it was.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "a DOM tree changed inside a script query's QueryScope")]
+fn a_tree_change_inside_a_query_scope_fails_loudly() {
+    let doc = Document::parse_html("<p id=a></p>").unwrap();
+    let scope = rustkit_dom::QueryScope::enter();
+    doc.root().append_child(doc.create_node(rustkit_dom::NodeType::Text("x".to_string())));
+    drop(scope);
+}

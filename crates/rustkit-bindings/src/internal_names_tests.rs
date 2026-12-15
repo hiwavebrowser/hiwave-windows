@@ -64,6 +64,8 @@ fn reachable() -> Vec<String> {
     b.set_document(Rc::new(Document::parse_html(PAGE).unwrap())).unwrap();
     b.set_location(&Url::parse("https://example.test/page").unwrap()).unwrap();
     b.enable_net_bridge().unwrap();
+    // WEB-STORAGE-ORIGIN: the engine's storage, installed as for a page with an origin.
+    b.set_web_storage(Box::new(|_, _, _, _| JsValue::Null)).unwrap();
     match b.evaluate(WALK).unwrap() {
         JsValue::String(names) => names.split(' ').filter(|n| !n.is_empty()).map(str::to_string).collect(),
         other => panic!("the walk answered {other:?}"),

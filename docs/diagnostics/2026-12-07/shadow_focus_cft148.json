@@ -1,0 +1,178 @@
+{
+ "chrome": "148.0.7778.216",
+ "generated_by": "tools/parity_oracle/shadow_focus_log.mjs",
+ "cases": {
+  "open": {
+   "html": "<!doctype html><body style=\"margin:0\">\n<button id=a>a</button><div id=h ></div><button id=z>z</button>\n<script>\nwindow.roots = [];\nvar h = document.getElementById('h');\nvar r = h.attachShadow({\"mode\":\"open\"});\nr.innerHTML = \"<button id=s1>s1</button><button id=s2>s2</button>\";\nroots.push(r);\nvar h2 = r.getElementById ? r.getElementById('h2') : r.querySelector('#h2');\nif (h2) { var r2 = h2.attachShadow({ mode: 'open' }); r2.innerHTML = '<button id=t1>t1</button>'; roots.push(r2); }\nwindow.deep = function () {\n  var el = document.activeElement;\n  for (;;) {\n    var inner = null;\n    for (var i = 0; i < roots.length; i++) if (roots[i].host === el && roots[i].activeElement) inner = roots[i].activeElement;\n    if (!inner) break;\n    el = inner;\n  }\n  return el ? (el.id || el.localName) : null;\n};\n</script>",
+   "forward": [
+    "a/a",
+    "s1/h",
+    "s2/h",
+    "z/z",
+    "body/body"
+   ],
+   "backward": [
+    "z/z",
+    "s2/h",
+    "s1/h",
+    "a/a",
+    "body/body"
+   ]
+  },
+  "closed": {
+   "html": "<!doctype html><body style=\"margin:0\">\n<button id=a>a</button><div id=h ></div><button id=z>z</button>\n<script>\nwindow.roots = [];\nvar h = document.getElementById('h');\nvar r = h.attachShadow({\"mode\":\"closed\"});\nr.innerHTML = \"<button id=s1>s1</button><button id=s2>s2</button>\";\nroots.push(r);\nvar h2 = r.getElementById ? r.getElementById('h2') : r.querySelector('#h2');\nif (h2) { var r2 = h2.attachShadow({ mode: 'open' }); r2.innerHTML = '<button id=t1>t1</button>'; roots.push(r2); }\nwindow.deep = function () {\n  var el = document.activeElement;\n  for (;;) {\n    var inner = null;\n    for (var i = 0; i < roots.length; i++) if (roots[i].host === el && roots[i].activeElement) inner = roots[i].activeElement;\n    if (!inner) break;\n    el = inner;\n  }\n  return el ? (el.id || el.localName) : null;\n};\n</script>",
+   "forward": [
+    "a/a",
+    "s1/h",
+    "s2/h",
+    "z/z",
+    "body/body"
+   ],
+   "backward": [
+    "z/z",
+    "s2/h",
+    "s1/h",
+    "a/a",
+    "body/body"
+   ]
+  },
+  "host_focusable": {
+   "html": "<!doctype html><body style=\"margin:0\">\n<button id=a>a</button><div id=h tabindex=0></div><button id=z>z</button>\n<script>\nwindow.roots = [];\nvar h = document.getElementById('h');\nvar r = h.attachShadow({\"mode\":\"open\"});\nr.innerHTML = \"<button id=s1>s1</button><button id=s2>s2</button>\";\nroots.push(r);\nvar h2 = r.getElementById ? r.getElementById('h2') : r.querySelector('#h2');\nif (h2) { var r2 = h2.attachShadow({ mode: 'open' }); r2.innerHTML = '<button id=t1>t1</button>'; roots.push(r2); }\nwindow.deep = function () {\n  var el = document.activeElement;\n  for (;;) {\n    var inner = null;\n    for (var i = 0; i < roots.length; i++) if (roots[i].host === el && roots[i].activeElement) inner = roots[i].activeElement;\n    if (!inner) break;\n    el = inner;\n  }\n  return el ? (el.id || el.localName) : null;\n};\n</script>",
+   "forward": [
+    "a/a",
+    "h/h",
+    "s1/h",
+    "s2/h",
+    "z/z",
+    "body/body"
+   ],
+   "backward": [
+    "z/z",
+    "s2/h",
+    "s1/h",
+    "h/h",
+    "a/a",
+    "body/body"
+   ]
+  },
+  "host_negative": {
+   "html": "<!doctype html><body style=\"margin:0\">\n<button id=a>a</button><div id=h tabindex=-1></div><button id=z>z</button>\n<script>\nwindow.roots = [];\nvar h = document.getElementById('h');\nvar r = h.attachShadow({\"mode\":\"open\"});\nr.innerHTML = \"<button id=s1>s1</button><button id=s2>s2</button>\";\nroots.push(r);\nvar h2 = r.getElementById ? r.getElementById('h2') : r.querySelector('#h2');\nif (h2) { var r2 = h2.attachShadow({ mode: 'open' }); r2.innerHTML = '<button id=t1>t1</button>'; roots.push(r2); }\nwindow.deep = function () {\n  var el = document.activeElement;\n  for (;;) {\n    var inner = null;\n    for (var i = 0; i < roots.length; i++) if (roots[i].host === el && roots[i].activeElement) inner = roots[i].activeElement;\n    if (!inner) break;\n    el = inner;\n  }\n  return el ? (el.id || el.localName) : null;\n};\n</script>",
+   "forward": [
+    "a/a",
+    "z/z",
+    "body/body"
+   ],
+   "backward": [
+    "z/z",
+    "a/a",
+    "body/body"
+   ]
+  },
+  "scoped_positive": {
+   "html": "<!doctype html><body style=\"margin:0\">\n<button id=a>a</button><div id=h ></div><button id=z>z</button><button id=p tabindex=1>p</button>\n<script>\nwindow.roots = [];\nvar h = document.getElementById('h');\nvar r = h.attachShadow({\"mode\":\"open\"});\nr.innerHTML = \"<button id=s1>s1</button><button id=s2 tabindex=1>s2</button>\";\nroots.push(r);\nvar h2 = r.getElementById ? r.getElementById('h2') : r.querySelector('#h2');\nif (h2) { var r2 = h2.attachShadow({ mode: 'open' }); r2.innerHTML = '<button id=t1>t1</button>'; roots.push(r2); }\nwindow.deep = function () {\n  var el = document.activeElement;\n  for (;;) {\n    var inner = null;\n    for (var i = 0; i < roots.length; i++) if (roots[i].host === el && roots[i].activeElement) inner = roots[i].activeElement;\n    if (!inner) break;\n    el = inner;\n  }\n  return el ? (el.id || el.localName) : null;\n};\n</script>",
+   "forward": [
+    "p/p",
+    "a/a",
+    "s2/h",
+    "s1/h",
+    "z/z",
+    "body/body"
+   ],
+   "backward": [
+    "z/z",
+    "s1/h",
+    "s2/h",
+    "a/a",
+    "p/p",
+    "body/body"
+   ]
+  },
+  "slot": {
+   "html": "<!doctype html><body style=\"margin:0\">\n<button id=a>a</button><div id=h ><button id=l>l</button></div><button id=z>z</button>\n<script>\nwindow.roots = [];\nvar h = document.getElementById('h');\nvar r = h.attachShadow({\"mode\":\"open\"});\nr.innerHTML = \"<button id=s1>s1</button><slot></slot><button id=s2>s2</button>\";\nroots.push(r);\nvar h2 = r.getElementById ? r.getElementById('h2') : r.querySelector('#h2');\nif (h2) { var r2 = h2.attachShadow({ mode: 'open' }); r2.innerHTML = '<button id=t1>t1</button>'; roots.push(r2); }\nwindow.deep = function () {\n  var el = document.activeElement;\n  for (;;) {\n    var inner = null;\n    for (var i = 0; i < roots.length; i++) if (roots[i].host === el && roots[i].activeElement) inner = roots[i].activeElement;\n    if (!inner) break;\n    el = inner;\n  }\n  return el ? (el.id || el.localName) : null;\n};\n</script>",
+   "forward": [
+    "a/a",
+    "s1/h",
+    "l/l",
+    "s2/h",
+    "z/z",
+    "body/body"
+   ],
+   "backward": [
+    "z/z",
+    "s2/h",
+    "l/l",
+    "s1/h",
+    "a/a",
+    "body/body"
+   ]
+  },
+  "slot_fallback": {
+   "html": "<!doctype html><body style=\"margin:0\">\n<button id=a>a</button><div id=h ></div><button id=z>z</button>\n<script>\nwindow.roots = [];\nvar h = document.getElementById('h');\nvar r = h.attachShadow({\"mode\":\"open\"});\nr.innerHTML = \"<slot><button id=f>f</button></slot><button id=s1>s1</button>\";\nroots.push(r);\nvar h2 = r.getElementById ? r.getElementById('h2') : r.querySelector('#h2');\nif (h2) { var r2 = h2.attachShadow({ mode: 'open' }); r2.innerHTML = '<button id=t1>t1</button>'; roots.push(r2); }\nwindow.deep = function () {\n  var el = document.activeElement;\n  for (;;) {\n    var inner = null;\n    for (var i = 0; i < roots.length; i++) if (roots[i].host === el && roots[i].activeElement) inner = roots[i].activeElement;\n    if (!inner) break;\n    el = inner;\n  }\n  return el ? (el.id || el.localName) : null;\n};\n</script>",
+   "forward": [
+    "a/a",
+    "f/h",
+    "s1/h",
+    "z/z",
+    "body/body"
+   ],
+   "backward": [
+    "z/z",
+    "s1/h",
+    "f/h",
+    "a/a",
+    "body/body"
+   ]
+  },
+  "nested": {
+   "html": "<!doctype html><body style=\"margin:0\">\n<button id=a>a</button><div id=h ></div><button id=z>z</button>\n<script>\nwindow.roots = [];\nvar h = document.getElementById('h');\nvar r = h.attachShadow({\"mode\":\"open\"});\nr.innerHTML = \"<button id=s1>s1</button><div id=h2></div><button id=s2>s2</button>\";\nroots.push(r);\nvar h2 = r.getElementById ? r.getElementById('h2') : r.querySelector('#h2');\nif (h2) { var r2 = h2.attachShadow({ mode: 'open' }); r2.innerHTML = '<button id=t1>t1</button>'; roots.push(r2); }\nwindow.deep = function () {\n  var el = document.activeElement;\n  for (;;) {\n    var inner = null;\n    for (var i = 0; i < roots.length; i++) if (roots[i].host === el && roots[i].activeElement) inner = roots[i].activeElement;\n    if (!inner) break;\n    el = inner;\n  }\n  return el ? (el.id || el.localName) : null;\n};\n</script>",
+   "forward": [
+    "a/a",
+    "s1/h",
+    "t1/h",
+    "s2/h",
+    "z/z",
+    "body/body"
+   ],
+   "backward": [
+    "z/z",
+    "s2/h",
+    "t1/h",
+    "s1/h",
+    "a/a",
+    "body/body"
+   ]
+  },
+  "delegates": {
+   "html": "<!doctype html><body style=\"margin:0\">\n<button id=a>a</button><div id=h tabindex=0></div><button id=z>z</button>\n<script>\nwindow.roots = [];\nvar h = document.getElementById('h');\nvar r = h.attachShadow({\"mode\":\"open\",\"delegatesFocus\":true});\nr.innerHTML = \"<button id=s1>s1</button><button id=s2>s2</button>\";\nroots.push(r);\nvar h2 = r.getElementById ? r.getElementById('h2') : r.querySelector('#h2');\nif (h2) { var r2 = h2.attachShadow({ mode: 'open' }); r2.innerHTML = '<button id=t1>t1</button>'; roots.push(r2); }\nwindow.deep = function () {\n  var el = document.activeElement;\n  for (;;) {\n    var inner = null;\n    for (var i = 0; i < roots.length; i++) if (roots[i].host === el && roots[i].activeElement) inner = roots[i].activeElement;\n    if (!inner) break;\n    el = inner;\n  }\n  return el ? (el.id || el.localName) : null;\n};\n</script>",
+   "forward": [
+    "a/a",
+    "s1/h",
+    "s2/h",
+    "z/z",
+    "body/body"
+   ],
+   "backward": [
+    "z/z",
+    "s2/h",
+    "s1/h",
+    "a/a",
+    "body/body"
+   ]
+  },
+  "hidden_inside": {
+   "html": "<!doctype html><body style=\"margin:0\">\n<button id=a>a</button><div id=h ></div><button id=z>z</button>\n<script>\nwindow.roots = [];\nvar h = document.getElementById('h');\nvar r = h.attachShadow({\"mode\":\"open\"});\nr.innerHTML = \"<button id=s1 style=\\\"display:none\\\">s1</button><button id=s2>s2</button>\";\nroots.push(r);\nvar h2 = r.getElementById ? r.getElementById('h2') : r.querySelector('#h2');\nif (h2) { var r2 = h2.attachShadow({ mode: 'open' }); r2.innerHTML = '<button id=t1>t1</button>'; roots.push(r2); }\nwindow.deep = function () {\n  var el = document.activeElement;\n  for (;;) {\n    var inner = null;\n    for (var i = 0; i < roots.length; i++) if (roots[i].host === el && roots[i].activeElement) inner = roots[i].activeElement;\n    if (!inner) break;\n    el = inner;\n  }\n  return el ? (el.id || el.localName) : null;\n};\n</script>",
+   "forward": [
+    "a/a",
+    "s2/h",
+    "z/z",
+    "body/body"
+   ],
+   "backward": [
+    "z/z",
+    "s2/h",
+    "a/a",
+    "body/body"
+   ]
+  }
+ }
+}

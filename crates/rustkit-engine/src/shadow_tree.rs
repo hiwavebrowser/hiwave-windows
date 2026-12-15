@@ -127,6 +127,8 @@ pub(crate) struct TreeStyle {
     /// The rule index of `sheets` (LAT22), built by the first build that
     /// meets the tree and kept with it.
     index: std::cell::OnceCell<Rc<crate::RuleIndex>>,
+    /// SHADOW-SCOPED-DIRTYSET: the host side's tokens, indexed once (`reach_index`).
+    reach: std::cell::OnceCell<Rc<crate::restyle_invalidation::InvalidationIndex>>,
 }
 
 /// What names a shadow root's sheets without reading their text: each
@@ -150,6 +152,44 @@ struct RootStamp {
 pub(crate) struct ViewTreeStyles {
     by_root: HashMap<usize, (RootStamp, Rc<TreeStyle>)>,
     by_text: HashMap<String, Rc<TreeStyle>>,
+}
+
+impl TreeStyle {
+    /// SHADOW-SCOPED-DIRTYSET: an index of what the host-side rules read: `:host(x)` targets and
+    /// `:host-context(x)` arguments, the `:host(x)` arguments of rules for the tree's elements
+    /// (`host_args`), and `::slotted(x)` arguments and slot compounds.
+    fn reach_index(&self) -> Rc<crate::restyle_invalidation::InvalidationIndex> {
+        self.reach
+            .get_or_init(|| {
+                let mut ix = crate::restyle_invalidation::InvalidationIndex::default();
+                let mut note = |compound: &str| {
+                    if !compound.is_empty() && compound != "*" {
+                        ix.note_selector(compound);
+                    }
+                };
+                for rule in self.host_rules.iter().chain(&self.slotted_rules) {
+                    note(&rule.target);
+                    if let Some(arg) = &rule.arg {
+                        note(arg);
+                    }
+                }
+                for (arg, _) in &self.host_args {
+                    note(arg);
+                }
+                Rc::new(ix)
+            })
+            .clone()
+    }
+}
+
+impl crate::restyle_invalidation::TreeIndexes for ViewTreeStyles {
+    fn inner(&self, root: &Rc<Node>) -> Option<Rc<crate::RuleIndex>> {
+        self.by_root.get(&root.id.raw())?.1.index.get().cloned()
+    }
+
+    fn reach(&self, root: &Rc<Node>) -> Option<Rc<crate::restyle_invalidation::InvalidationIndex>> {
+        Some(self.by_root.get(&root.id.raw())?.1.reach_index())
+    }
 }
 
 impl ViewTreeStyles {
@@ -255,6 +295,7 @@ impl BuildScope {
                 host_args: Vec::new(),
                 host_in_chain: false,
                 index: std::cell::OnceCell::new(),
+                reach: std::cell::OnceCell::new(),
             })],
             viewport,
             javascript_enabled,
@@ -423,6 +464,80 @@ fn root_stamp(root: &Rc<Node>, viewport: Option<(f32, f32)>, javascript_enabled:
     }
 }
 
+/// IDLE-RELAYOUT F2: whether a sheet of the shadow tree at `root`, or of a shadow tree nested
+/// in it, can read an element's `style` attribute (an attribute selector naming `style`, as in
+/// `:host([style])`, `::slotted([style*=x])` or `:host-context([style])`). Text, not parsed
+/// selectors: a mention anywhere counts, so it errs toward yes.
+pub(crate) fn tree_reads_style_attribute(root: &Rc<Node>) -> bool {
+    fn nested(node: &Rc<Node>) -> bool {
+        node.children().iter().any(|child| {
+            child.shadow_root().is_some_and(|inner| tree_reads_style_attribute(&inner)) || nested(child)
+        })
+    }
+    // Every sheet, `<noscript>` ones included (more text can only say yes more often).
+    style_texts(root, false).iter().any(|text| text_reads_style_attribute(text)) || nested(root)
+}
+
+/// STYLE-PAINT-CHECK: whether a shadow sheet that can see `node` may read its `style`
+/// attribute: the sheets of the tree it is in (and the trees nested there), of its own shadow
+/// tree (`:host([style])`), and of the tree it is slotted into (`::slotted([style])`).
+pub(crate) fn shadow_sheets_read_style_attribute(node: &Rc<Node>) -> bool {
+    let reads = |root: Option<Rc<Node>>| root.is_some_and(|root| tree_reads_style_attribute(&root));
+    reads(node.containing_shadow_root())
+        || reads(node.shadow_root())
+        || node.parent().is_some_and(|parent| reads(parent.shadow_root()))
+}
+
+/// The sheet texts of the shadow tree at `root` (its `<style>` elements, `<noscript>` ones
+/// included, then its adopted sheets).
+pub(crate) fn tree_style_texts(root: &Rc<Node>) -> Vec<String> {
+    style_texts(root, false)
+}
+
+/// IDLE-RELAYOUT F3: whether a sheet of any shadow tree in `document` mentions `:defined`.
+pub(crate) fn any_tree_names_defined(document: &rustkit_dom::Document) -> bool {
+    if !document.has_shadow_roots() {
+        return false;
+    }
+    let mut stack = vec![document.root().clone()];
+    while let Some(node) = stack.pop() {
+        if let Some(root) = node.shadow_root() {
+            if tree_style_texts(&root).iter().any(|text| text.contains(":defined")) {
+                return true;
+            }
+            stack.push(root);
+        }
+        stack.extend(node.children().iter().cloned());
+    }
+    false
+}
+
+/// Whether CSS `text` has an attribute selector on `style` (`[style`, `[ style`, `[*|style`, any
+/// case).
+pub(crate) fn text_reads_style_attribute(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(at) = bytes[i..].iter().position(|&b| b == b'[') {
+        let mut j = i + at + 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        // A namespace prefix: `*|style`, `ns|style`, `|style`.
+        if let Some(bar) = bytes[j..].iter().take(64).position(|&b| b == b'|') {
+            if bytes[j..j + bar].iter().all(|&b| b == b'*' || b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                j += bar + 1;
+            }
+        }
+        let name = &bytes[j..bytes.len().min(j + 5)];
+        let after = bytes.get(j + 5).copied().unwrap_or(b']');
+        if name.eq_ignore_ascii_case(b"style") && !(after.is_ascii_alphanumeric() || after == b'-' || after == b'_') {
+            return true;
+        }
+        i = i + at + 1;
+    }
+    false
+}
+
 /// The text of every `<style>` in the tree under `root`, in tree order;
 /// nested shadow trees are their own and are not entered.
 fn style_texts(root: &Rc<Node>, javascript_enabled: bool) -> Vec<String> {
@@ -472,6 +587,7 @@ fn parse_tree_style(texts: &[String], viewport: Option<(f32, f32)>) -> TreeStyle
         host_args: Vec::new(),
         host_in_chain: false,
         index: std::cell::OnceCell::new(),
+        reach: std::cell::OnceCell::new(),
     };
     for sheet in &mut sheets {
         let rules = std::mem::take(&mut sheet.rules);

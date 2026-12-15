@@ -203,7 +203,16 @@ const THREE: &str = "function markup(id, sandbox) { return '<iframe id=' + id + 
 
 /// What the three frames' requests carried, and Chrome's rows for the same three.
 fn three(put: &str, pinned: &str) -> Vec<Option<String>> {
+    three_with(put, pinned, false)
+}
+
+/// `matcher`: the selector matcher the engine always sets (a stand-in matching the tag name); without it a page
+/// is a realm with none (#1647 R1 nit 1).
+fn three_with(put: &str, pinned: &str, matcher: bool) -> Vec<Option<String>> {
     let (b, _) = page("");
+    if matcher {
+        b.set_selector_matcher(Rc::new(|node, sel, _| Some(node.tag_name() == Some(sel))));
+    }
     b.scan_frames().unwrap();
     run(&b, &format!("{THREE} three({put});"));
     assert!(chrome_has_document("inserted", &format!("{pinned}_none")));
@@ -237,6 +246,15 @@ fn a_frame_set_as_outer_html_is_asked_for_with_its_attribute() {
 fn a_frame_inserted_through_a_fragment_is_asked_for_with_its_attribute() {
     assert_eq!(
         three("function (id, m) { var t = document.createElement('template'); t.innerHTML = m; holder().appendChild(t.content); }", "fragment"),
+        none_empty_empty()
+    );
+}
+
+/// The same, with the selector matcher the engine always sets: the path pages take (#1647 Prometheus nit 1).
+#[test]
+fn a_frame_inserted_through_a_fragment_is_asked_for_with_its_attribute_with_a_matcher() {
+    assert_eq!(
+        three_with("function (id, m) { var t = document.createElement('template'); t.innerHTML = m; holder().appendChild(t.content); }", "fragment", true),
         none_empty_empty()
     );
 }
@@ -302,7 +320,7 @@ fn a_frame_replaced_by_inner_html_has_left() {
     let node = doc.get_element_by_id("f").unwrap().id.raw();
     let _ = b.take_frame_requests();
     run(&b, "document.getElementById('p').innerHTML = '<b>x</b>';");
-    assert_eq!(b.take_frame_requests(), vec![FrameRequest { node, url: None, sandbox: None, initial: false, quiet: false }]);
+    assert_eq!(b.take_frame_requests(), vec![FrameRequest { node, url: None, sandbox: None, initial: false, quiet: false, prebuilt: false }]);
 }
 
 /// A request that was not kept (too many are parked) does not spend the attribute as parsed.

@@ -9,7 +9,11 @@
     "Pages name the states that apply to them; every state runs at every size.",
     "A page's `live_ms` turns RustKit's live loop that long after the load and after the actions",
     "(parity-capture --live-ms / --actions-live-ms). report: 1500, past Chart.js's 1 s animation,",
-    "so its charts are captured drawn, as the Chromium arm (with #1365's freeze fix) draws them (REPORT-CHART-0x0)."
+    "so its charts are captured drawn, as the Chromium arm (with #1365's freeze fix) draws them (REPORT-CHART-0x0).",
+    "Timer horizon (TOPLEVEL-CLOCK-REAL, #1637): a capture with no `live_ms` keeps the engine's 5 s horizon (its",
+    "timers and frames after the load run ahead of real time: the settle). A page with `live_ms` runs live, and a live run",
+    "has no horizon: every timer waits for real time. So report's 1500 ms is 1500 ms of real time since #1637 (still past",
+    "Chart.js's 1 s), and a `live_ms` given to any other page drops its 5 s settle with it."
   ],
   "sizes": [[1280, 800], [1024, 700], [1600, 1000]],
   "prelude": "ipc_stub.js",

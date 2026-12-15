@@ -229,11 +229,118 @@ fn draw(gpu: &Gpu, r: &mut Renderer, list: &[DisplayCommand], scroll: (f32, f32)
     r.set_scroll_offset(scroll);
     r.execute(list, &view).expect("execute");
     r.set_scroll_offset((0.0, 0.0));
+    read_frame(gpu, &texture)
+}
+
+fn read_frame(gpu: &Gpu, texture: &wgpu::Texture) -> Vec<u8> {
     let readback = screenshot::GpuReadbackBuffer::new(&gpu.device, VIEW_W, VIEW_H);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    readback.copy_from_texture(&mut encoder, &texture);
+    readback.copy_from_texture(&mut encoder, texture);
     gpu.queue.submit(std::iter::once(encoder.finish()));
     readback.read_data_sync(&gpu.device).expect("readback")
+}
+
+#[test]
+fn retained_panel_replaces_culled_content_and_preserves_both_neighbors() {
+    use DisplayCommand as Cmd;
+    let paint = |y| fill(0.0, y, 15.0, 15.0, Color::new(255, 0, 0, 1.0));
+    let mut base = rustkit_layout::DisplayList::new();
+    let mut index = ScrollIndex::default();
+    let clip = Cmd::PushClip(rustkit_layout::Rect::new(0.0, 0.0, 200.0, 100.0));
+    base.commands.extend((0..256).map(|_| paint(2000.0)));
+    base.commands.extend([paint(15.0), clip, paint(2000.0), Cmd::PopClip, paint(42.0)]);
+    base.commands.extend((0..256).map(|_| paint(2000.0)));
+    let base = Arc::new(base);
+    let moved = [paint(40.0), Cmd::PopClip];
+    for y in [0., 5., 0.] {
+        let parts = index.panel_parts(&base, 258..260, &moved, y, 100.0);
+        let actual = parts.concat();
+        assert!(actual.len() < 100);
+        let visible: Vec<_> = actual.into_iter().filter(|c| c != &paint(2000.0)).collect();
+        assert_eq!(visible, [paint(15.0), base.commands[257].clone(), paint(40.0), Cmd::PopClip, paint(42.0)]);
+        assert_eq!(base.commands[258], paint(2000.0));
+    }
+}
+
+#[test]
+fn retained_scroll_matches_the_full_list_across_offsets_and_replacement() {
+    let Some(gpu) = gpu() else {
+        eprintln!("SKIP: no GPU adapter");
+        return;
+    };
+    let mut r = renderer(&gpu);
+    let mut baseline = renderer(&gpu);
+    upload_images(&mut r);
+    upload_images(&mut baseline);
+    for mix in [Mix::Text, Mix::Backgrounds, Mix::Images] {
+        let mut list = rustkit_layout::DisplayList::new();
+        list.commands = page(mix, 2000).into();
+        list.commands.extend(cull_hazards());
+        list.commands.extend([
+            DisplayCommand::PushViewportFixed,
+            fill(0.0, 0.0, 15.0, 15.0, Color::new(255, 0, 0, 1.0)),
+            DisplayCommand::PopViewportFixed,
+            DisplayCommand::PushTransform {
+                matrix: [1.0, 0.0, 0.0, 1.0, 0.0, -10000.0],
+                origin: (0.0, 0.0),
+            },
+            fill(0.0, 10050.0, 35.0, 35.0, Color::new(0, 255, 0, 1.0)),
+            DisplayCommand::PopTransform,
+        ]);
+        let list = Arc::new(list);
+        for (step, y) in [0.0, 1.0, 8351.5, 2100.0, 1.0, 0.0].into_iter().enumerate() {
+            let expected = draw(&gpu, &mut baseline, &list.commands, (0.0, y));
+            let (texture, view) = screenshot::create_offscreen_target(&gpu.device, VIEW_W, VIEW_H, FORMAT);
+            r.set_scroll_offset((0.0, y));
+            r.execute_retained(&list, &[], &view).unwrap();
+            let actual = read_frame(&gpu, &texture);
+            assert!(actual == expected, "indexed {mix:?} at {y} differs");
+            let stats = r.last_frame_stats();
+            assert_eq!(stats.commands, list.commands.len() as u64);
+            assert_eq!(stats.index_rebuilt, step == 1);
+            assert!(stats.indexed_skipped <= stats.culled);
+            if step == 0 {
+                assert_eq!(stats.indexed_skipped, 0);
+                continue;
+            }
+            let kept: usize = r.scroll_index.visible(&list, y, VIEW_H as f32).iter().map(|s| s.len()).sum();
+            assert_eq!(stats.indexed_skipped, (list.commands.len() - kept) as u64);
+            assert!(kept < list.commands.len() / 2, "only skipped {} commands", list.commands.len() - kept);
+        }
+    }
+}
+
+#[test]
+fn clipped_quad_runs_keep_the_triangles_and_paint_order_of_individual_polygons() {
+    let Some(gpu) = gpu() else {
+        eprintln!("SKIP: no GPU adapter");
+        return;
+    };
+    use DisplayCommand as Cmd;
+    let mut r = renderer(&gpu);
+    let color = Color::new(20, 80, 190, 0.75);
+    let quads: Vec<_> = (0..80)
+        .map(|i| {
+            let y = i as f32 * 10.25;
+            [(5.5, y), (205.0, y), (193.5, y + 15.0), (6.25, y + 15.0)]
+        })
+        .collect();
+    let mut original = vec![
+        text("before", 64.0, 90.0, color),
+        Cmd::PushClip(Rect::new(12.0, 10.0, 200.0, 320.0)),
+        Cmd::PushTransform { matrix: [1.0, 0.0, 0.1, 1.0, 0.0, 0.0], origin: (0.0, 0.0) },
+    ];
+    let mut packed = original.clone();
+    original.extend(quads.iter().map(|q| Cmd::FillPolygon { points: q.to_vec(), color }));
+    packed.push(Cmd::FillQuads { quads: quads.into(), color });
+    for list in [&mut original, &mut packed] {
+        list.extend([Cmd::PopTransform, Cmd::PopClip, text("after", 64.0, 110.0, color)]);
+    }
+    for offset in [(0.0, 0.0), (5.25, 30.5), (0.0, 298.0)] {
+        let want = draw(&gpu, &mut r, &original, offset);
+        let got = draw(&gpu, &mut r, &packed, offset);
+        assert!(got == want, "quad run changed the frame at {offset:?}");
+    }
 }
 
 /// Milliseconds for one frame, CPU work plus waiting for the GPU; `NaN`
@@ -447,6 +554,17 @@ fn kitchen_sink(n: usize) -> Vec<DisplayCommand> {
         }
         y += 400.0;
     }
+    // SCROLL-LAG-2 A1: gradients, shadows and vector shapes, which cull too
+    // now: a column of cards down the page, one hanging off the right edge,
+    // and three things just outside the first screen that still paint into
+    // it (a shadow's blur, a wide line, a stroked circle).
+    let mut y = 30.0;
+    while y < height {
+        list.extend(shape_card(560.0, y));
+        list.extend(shape_card(VIEW_W as f32 - 90.0, y + 200.0));
+        y += 900.0;
+    }
+    list.extend(edge_shapes());
     // A fixed header, drawn last so it is on top.
     list.extend([
         DisplayCommand::PushViewportFixed,
@@ -585,6 +703,54 @@ fn culled_frames_match_unculled_ones_at_every_scroll() {
             assert!(got_stats.overlap_flushes <= want_stats.overlap_flushes);
         }
     }
+}
+
+/// R2 FAIL 6293872309 on #1869: a stroke under a non-uniform transform
+/// (CSS `scaleX(1000)` / `scaleY(1000)` over inline SVG; rustkit-svg applies
+/// a viewBox stretch to the points itself, so this is the way in) is drawn
+/// `width * sqrt(|det|)` thick, about 31.6 px for width 1, while its cull
+/// bound grew only by the axis scale. Lines, polylines and stroked polygons
+/// 8 px outside each edge paint into the viewport and must match the
+/// unculled frame. Run by `cargo test -p rustkit-renderer --lib`.
+#[test]
+fn stretched_strokes_near_the_edges_match_unculled() {
+    let Some(gpu) = gpu() else {
+        eprintln!("SKIP: no GPU adapter");
+        return;
+    };
+    let ink = Color::new(20, 20, 160, 1.0);
+    let (w, h) = (VIEW_W as f32, VIEW_H as f32);
+    let mut list = vec![fill(0.0, 0.0, w, 3000.0, Color::new(250, 250, 250, 1.0))];
+    // scaleX(1000): horizontal strokes 8 px above and below the viewport.
+    list.push(DisplayCommand::PushTransform { matrix: [1000.0, 0.0, 0.0, 1.0, 0.0, 0.0], origin: (0.0, 0.0) });
+    for y in [-8.0, h + 8.0] {
+        list.push(DisplayCommand::Line { x1: 0.1, y1: y, x2: 0.5, y2: y, color: ink, width: 1.0 });
+        list.push(DisplayCommand::Polyline { points: vec![(0.55, y), (0.7, y), (0.9, y)], color: ink, width: 1.0 });
+    }
+    list.push(DisplayCommand::StrokePolygon {
+        points: vec![(0.2, -30.0), (0.8, -30.0), (0.8, -8.0), (0.2, -8.0)],
+        color: ink,
+        width: 1.0,
+    });
+    // Far away: still culled.
+    for i in 0..50 {
+        let y = 1500.0 + i as f32 * 20.0;
+        list.push(DisplayCommand::Line { x1: 0.1, y1: y, x2: 0.9, y2: y, color: ink, width: 1.0 });
+    }
+    list.push(DisplayCommand::PopTransform);
+    // scaleY(1000): vertical strokes 8 px left and right of the viewport.
+    list.push(DisplayCommand::PushTransform { matrix: [1.0, 0.0, 0.0, 1000.0, 0.0, 0.0], origin: (0.0, 0.0) });
+    for x in [-8.0, w + 8.0] {
+        list.push(DisplayCommand::Line { x1: x, y1: 0.05, x2: x, y2: 0.6, color: ink, width: 1.0 });
+    }
+    list.push(DisplayCommand::PopTransform);
+    let scroll = (0.0, 0.0);
+    let (want, _) = reference_draw(&gpu, &list, scroll);
+    let (got, stats) = fast_draw(&gpu, &list, scroll);
+    let (no_text, _) = reference_draw(&gpu, &without_text(&list), scroll);
+    assert!(want.chunks_exact(4).any(|p| p[0] < 200), "the edge strokes paint nothing in the reference");
+    assert_culled_matches(&want, &got, &no_text, "stretched strokes");
+    assert!(stats.culled >= 50, "far strokes not culled: {}", stats.culled);
 }
 
 #[test]
@@ -1229,7 +1395,6 @@ struct FuzzCase {
     list: Vec<DisplayCommand>,
     scrolls: Vec<(f32, f32)>,
     batch_bytes: u64,
-    gpu_gradients: bool,
 }
 
 /// The randomized differential from R1 HOLD @ 5c529151: 20-240 commands
@@ -1246,7 +1411,9 @@ fn fuzz_case(seed: u64) -> FuzzCase {
     let mut rng = Rng::new(seed);
     let height = rng.f(1500.0, 8000.0).round();
     let blur = rng.chance(0.25);
-    let gpu_gradients = rng.chance(0.25);
+    // Draws linear gradients (once the dead GPU gradient path's flag;
+    // kept as the same draw so earlier seeds keep their lists).
+    let gradients = rng.chance(0.25);
     let batch_bytes = if rng.chance(0.3) {
         [512, 2048, 16 * 1024][rng.u(3)]
     } else {
@@ -1274,7 +1441,7 @@ fn fuzz_case(seed: u64) -> FuzzCase {
     while list.len() < n {
         let x = rng.pos(-200.0, VIEW_W as f32 + 200.0);
         let y = rng.pos(-200.0, height);
-        match rng.u(20) {
+        match rng.u(24) {
             0..=3 => {
                 let w = rng.pos(-300.0, 500.0);
                 let h = rng.pos(-100.0, 300.0);
@@ -1392,7 +1559,7 @@ fn fuzz_case(seed: u64) -> FuzzCase {
                 steps: vec![rustkit_layout::FilterStep::Blur(rng.f(1.0, 12.0))],
                 own_groups: 0,
             }),
-            15 if gpu_gradients => {
+            15 if gradients => {
                 let stops = (0..2 + rng.u(3))
                     .map(|_| rustkit_css::ColorStop::new(rng.color(true), None))
                     .collect();
@@ -1418,7 +1585,7 @@ fn fuzz_case(seed: u64) -> FuzzCase {
                 open.push(DisplayCommand::PopClip);
             }
             17 => {
-                let matrix = match rng.u(3) {
+                let matrix = match rng.u(5) {
                     // Sticky-like: content pulled up or down a long way.
                     0 => [
                         1.0,
@@ -1432,10 +1599,28 @@ fn fuzz_case(seed: u64) -> FuzzCase {
                         let s = rng.f(0.1, 2.0);
                         [s, 0.0, 0.0, s, rng.f(-100.0, 100.0), rng.f(-100.0, 100.0)]
                     }
-                    _ => {
+                    2 => {
                         let (sin, cos) = rng.f(0.0, std::f32::consts::TAU).sin_cos();
                         [cos, sin, -sin, cos, 0.0, 0.0]
                     }
+                    // Non-uniform: a stretch up to x1000 on one axis
+                    // (CSS scaleX/scaleY over inline SVG), with a pull so
+                    // the stretched content lands near the viewport.
+                    3 => {
+                        let big = [2.0, 30.0, 1000.0][rng.u(3)];
+                        let small = rng.f(0.2, 1.5);
+                        let (sx, sy) = if rng.chance(0.5) { (big, small) } else { (small, big) };
+                        [sx, 0.0, 0.0, sy, rng.f(-300.0, 300.0), rng.f(-300.0, 300.0)]
+                    }
+                    // A skew with unequal scales.
+                    _ => [
+                        rng.f(0.3, 3.0),
+                        rng.f(-0.5, 0.5),
+                        rng.f(-2.0, 2.0),
+                        rng.f(0.3, 3.0),
+                        0.0,
+                        0.0,
+                    ],
                 };
                 list.push(DisplayCommand::PushTransform {
                     matrix,
@@ -1459,6 +1644,80 @@ fn fuzz_case(seed: u64) -> FuzzCase {
                 list.push(DisplayCommand::PushViewportFixed);
                 open.push(DisplayCommand::PopViewportFixed);
                 fixed = true;
+            }
+            // SCROLL-LAG-2 A1 kinds (R2 FAIL 6293872309 on #1869): strokes,
+            // shapes and CPU gradients, culled since A1.
+            20 => {
+                let pts: Vec<(f32, f32)> = (0..2 + rng.u(4))
+                    .map(|_| (x + rng.f(-150.0, 150.0), y + rng.f(-150.0, 150.0)))
+                    .collect();
+                let width = if rng.chance(0.3) { rng.f(4.0, 30.0) } else { rng.f(0.5, 3.0) };
+                let color = rng.color(true);
+                match rng.u(3) {
+                    0 => list.push(DisplayCommand::Line {
+                        x1: pts[0].0,
+                        y1: pts[0].1,
+                        x2: pts[1].0,
+                        y2: pts[1].1,
+                        color,
+                        width,
+                    }),
+                    1 => list.push(DisplayCommand::Polyline { points: pts, color, width }),
+                    _ => list.push(DisplayCommand::StrokePolygon { points: pts, color, width }),
+                }
+            }
+            21 => {
+                let pts: Vec<(f32, f32)> = (0..3 + rng.u(4))
+                    .map(|_| (x + rng.f(-150.0, 150.0), y + rng.f(-150.0, 150.0)))
+                    .collect();
+                match rng.u(4) {
+                    0 => list.push(DisplayCommand::FillPolygon { points: pts, color: rng.color(true) }),
+                    1 => list.push(DisplayCommand::FillCircle { cx: x, cy: y, radius: rng.f(1.0, 80.0), color: rng.color(true) }),
+                    2 => list.push(DisplayCommand::StrokeCircle {
+                        cx: x,
+                        cy: y,
+                        radius: rng.f(1.0, 80.0),
+                        color: rng.color(true),
+                        width: rng.f(0.5, 12.0),
+                    }),
+                    _ => list.push(DisplayCommand::FillEllipse {
+                        rect: Rect::new(x, y, rng.pos(2.0, 200.0), rng.pos(2.0, 120.0)),
+                        color: rng.color(true),
+                    }),
+                }
+            }
+            22 => {
+                let stops: Vec<rustkit_css::ColorStop> = (0..2 + rng.u(3))
+                    .map(|_| rustkit_css::ColorStop::new(rng.color(true), None))
+                    .collect();
+                let rect = Rect::new(x, y, rng.pos(10.0, 300.0), rng.pos(10.0, 200.0));
+                let radius = rustkit_layout::BorderRadius::uniform(if rng.chance(0.3) { rng.f(0.0, 20.0) } else { 0.0 });
+                match rng.u(3) {
+                    0 => list.push(DisplayCommand::LinearGradient {
+                        rect,
+                        direction: rustkit_css::GradientDirection::Angle(rng.f(0.0, 360.0)),
+                        stops,
+                        repeating: rng.chance(0.2),
+                        border_radius: radius,
+                    }),
+                    1 => list.push(DisplayCommand::RadialGradient {
+                        rect,
+                        shape: rustkit_css::RadialShape::Ellipse,
+                        size: rustkit_css::RadialSize::FarthestCorner,
+                        center: (rng.f(0.0, 1.0), rng.f(0.0, 1.0)),
+                        stops,
+                        repeating: false,
+                        border_radius: radius,
+                    }),
+                    _ => list.push(DisplayCommand::ConicGradient {
+                        rect,
+                        from_angle: rng.f(0.0, 360.0),
+                        center: (0.5, 0.5),
+                        stops,
+                        repeating: false,
+                        border_radius: radius,
+                    }),
+                }
             }
             _ => {
                 if let Some(pop) = open.pop() {
@@ -1486,7 +1745,6 @@ fn fuzz_case(seed: u64) -> FuzzCase {
         list,
         scrolls,
         batch_bytes,
-        gpu_gradients,
     }
 }
 
@@ -1516,7 +1774,6 @@ fn fuzz_draw(
         .collect();
     r.upload_image("checker.png", 16, 16, &checker).unwrap();
     r.max_batch_bytes = case.batch_bytes;
-    r.gpu_gradients_enabled = case.gpu_gradients;
     // Warm the glyph atlas the same way for both paths: draw the full list
     // on the reference path first. Atlas packing then no longer depends on
     // which glyphs culling skipped, so culled and unculled must match byte
@@ -1583,4 +1840,171 @@ fn culling_matches_unculled_on_random_lists() {
         failures.len()
     );
     assert!(failures.is_empty(), "failing (seed, scroll): {failures:?}");
+}
+
+// ---- SCROLL-LAG-2 A1: gradients, box shadows and vector shapes are culled ----
+
+/// A feed card (200 x 160 at `x`, `y`) made of the kinds the cull did not
+/// bound before A1: an outer and an inset blurred shadow, a rounded
+/// diagonal gradient, a radial and a conic gradient, and every vector shape.
+fn shape_card(x: f32, y: f32) -> Vec<DisplayCommand> {
+    use rustkit_css::{ColorStop, GradientDirection, RadialShape, RadialSize};
+    let stops = |a: Color, b: Color| vec![ColorStop::new(a, None), ColorStop::new(b, None)];
+    let blue = Color::new(40, 90, 200, 1.0);
+    let sky = Color::new(150, 200, 255, 1.0);
+    let ink = Color::new(30, 30, 30, 1.0);
+    let red = Color::new(200, 40, 40, 1.0);
+    let radius = rustkit_layout::BorderRadius::uniform(8.0);
+    vec![
+        DisplayCommand::BoxShadow {
+            offset_x: 0.0,
+            offset_y: 2.0,
+            blur_radius: 8.0,
+            spread_radius: 1.0,
+            color: Color::new(0, 0, 0, 0.35),
+            rect: Rect::new(x, y, 200.0, 160.0),
+            border_radius: radius,
+            inset: false,
+        },
+        DisplayCommand::RoundedRect {
+            rect: Rect::new(x, y, 200.0, 160.0),
+            color: Color::new(255, 255, 255, 1.0),
+            radius,
+        },
+        DisplayCommand::LinearGradient {
+            rect: Rect::new(x, y, 100.0, 30.0),
+            direction: GradientDirection::Angle(135.0),
+            stops: stops(blue, sky),
+            repeating: false,
+            border_radius: radius,
+        },
+        DisplayCommand::RadialGradient {
+            rect: Rect::new(x + 150.0, y + 40.0, 40.0, 40.0),
+            shape: RadialShape::Circle,
+            size: RadialSize::FarthestSide,
+            center: (0.5, 0.5),
+            stops: stops(red, sky),
+            repeating: false,
+            border_radius: rustkit_layout::BorderRadius::default(),
+        },
+        DisplayCommand::ConicGradient {
+            rect: Rect::new(x + 100.0, y + 40.0, 40.0, 40.0),
+            from_angle: 0.0,
+            center: (0.5, 0.5),
+            stops: stops(blue, red),
+            repeating: false,
+            border_radius: rustkit_layout::BorderRadius::default(),
+        },
+        DisplayCommand::BoxShadow {
+            offset_x: 2.0,
+            offset_y: 2.0,
+            blur_radius: 6.0,
+            spread_radius: 0.0,
+            color: Color::new(0, 0, 0, 0.5),
+            rect: Rect::new(x + 10.0, y + 120.0, 60.0, 30.0),
+            border_radius: rustkit_layout::BorderRadius::default(),
+            inset: true,
+        },
+        DisplayCommand::FillPolygon {
+            points: vec![(x + 10.0, y + 90.0), (x + 40.0, y + 50.0), (x + 70.0, y + 90.0)],
+            color: blue,
+        },
+        DisplayCommand::GradientPolygon {
+            points: vec![(x + 80.0, y + 90.0), (x + 120.0, y + 90.0), (x + 120.0, y + 110.0), (x + 80.0, y + 110.0)],
+            colors: vec![blue, sky, sky, blue],
+        },
+        DisplayCommand::Polyline {
+            points: vec![(x + 10.0, y + 100.0), (x + 50.0, y + 112.0), (x + 70.0, y + 100.0)],
+            color: ink,
+            width: 2.0,
+        },
+        DisplayCommand::Line { x1: x + 80.0, y1: y + 150.0, x2: x + 190.0, y2: y + 150.0, color: ink, width: 3.0 },
+        DisplayCommand::FillCircle { cx: x + 170.0, cy: y + 110.0, radius: 10.0, color: red },
+        DisplayCommand::StrokeCircle { cx: x + 145.0, cy: y + 110.0, radius: 9.0, color: ink, width: 2.0 },
+        DisplayCommand::FillEllipse { rect: Rect::new(x + 125.0, y + 125.0, 30.0, 16.0), color: sky },
+        DisplayCommand::FillRect { rect: Rect::new(x + 160.0, y + 125.0, 14.0, 14.0), color: blue },
+        DisplayCommand::StrokeRect { rect: Rect::new(x + 178.0, y + 125.0, 14.0, 14.0), color: ink, width: 2.0 },
+        DisplayCommand::StrokePolygon {
+            points: vec![(x + 110.0, y + 5.0), (x + 190.0, y + 5.0), (x + 150.0, y + 30.0)],
+            color: red,
+            width: 2.0,
+        },
+    ]
+}
+
+/// Things just outside the first screen at scroll 0 that paint into it: a
+/// box below the viewport whose blur reaches up into it, a wide line above
+/// the top edge, a stroked circle whose stroke crosses the top edge.
+fn edge_shapes() -> Vec<DisplayCommand> {
+    let ink = Color::new(30, 30, 30, 1.0);
+    vec![
+        DisplayCommand::BoxShadow {
+            offset_x: 0.0,
+            offset_y: -10.0,
+            blur_radius: 30.0,
+            spread_radius: 0.0,
+            color: Color::new(0, 0, 0, 0.8),
+            rect: Rect::new(100.0, VIEW_H as f32 + 5.0, 300.0, 50.0),
+            border_radius: rustkit_layout::BorderRadius::default(),
+            inset: false,
+        },
+        DisplayCommand::Line { x1: 420.0, y1: -6.0, x2: 600.0, y2: -6.0, color: ink, width: 16.0 },
+        DisplayCommand::StrokeCircle { cx: 700.0, cy: -21.0, radius: 20.0, color: ink, width: 6.0 },
+    ]
+}
+
+/// The card grid: `rows` x 3 cards, 200 px apart, under a page background.
+fn card_page(rows: usize) -> (Vec<DisplayCommand>, Vec<(f32, Vec<DisplayCommand>)>) {
+    let height = rows as f32 * 200.0 + 40.0;
+    let page = fill(0.0, 0.0, VIEW_W as f32, height, Color::new(245, 245, 245, 1.0));
+    let mut cards = Vec::new();
+    for row in 0..rows {
+        for col in 0..3 {
+            let y = 20.0 + row as f32 * 200.0;
+            cards.push((y, shape_card(20.0 + col as f32 * 240.0, y)));
+        }
+    }
+    let mut list = vec![page];
+    for (_, card) in &cards {
+        list.extend(card.iter().cloned());
+    }
+    (list, cards)
+}
+
+#[test]
+fn off_screen_gradients_shadows_and_shapes_cost_no_quads() {
+    let Some(gpu) = gpu() else {
+        eprintln!("SKIP: no GPU adapter");
+        return;
+    };
+    // SCROLL-LAG-2 (a): yahoo's gradients were 46.6k of its 69k quads a
+    // frame and 87% of autotrader's 102k were off screen, because these
+    // kinds had no bounds and were drawn wherever they were. A frame of the
+    // whole page must now cost what its cards near the viewport cost.
+    let (list, cards) = card_page(40);
+    let end = page_height(&list) - VIEW_H as f32;
+    for scroll_y in [0.0, 3_000.5, end] {
+        // A card's paint reaches at most 2 + 1 + 1.5 x 8 px past it; take 40.
+        let near: Vec<DisplayCommand> = std::iter::once(list[0].clone())
+            .chain(
+                cards
+                    .iter()
+                    .filter(|(y, _)| y + 160.0 + 40.0 > scroll_y && y - 40.0 < scroll_y + VIEW_H as f32)
+                    .flat_map(|(_, card)| card.iter().cloned()),
+            )
+            .collect();
+        let (_, all) = fast_draw(&gpu, &list, (0.0, scroll_y));
+        let (_, only) = fast_draw(&gpu, &near, (0.0, scroll_y));
+        assert_eq!(
+            all.quads, only.quads,
+            "at {scroll_y}: the whole page drew {} quads, its cards near the viewport {}",
+            all.quads, only.quads
+        );
+        assert!(
+            all.culled as usize >= list.len() - near.len(),
+            "at {scroll_y}: {} culled of {} off-screen commands",
+            all.culled,
+            list.len() - near.len()
+        );
+    }
 }

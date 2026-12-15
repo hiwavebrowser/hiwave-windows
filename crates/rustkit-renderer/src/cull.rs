@@ -9,9 +9,11 @@
 //! the frame failed.
 //!
 //! Only commands whose paint is bounded by their own fields are culled,
-//! with a margin for antialiasing and glyph overhang; everything else
-//! (state pushes and pops, shadows, filters, gradients, form controls,
-//! ...) is always processed, so the clip, transform, opacity and stacking
+//! with a margin for antialiasing and glyph overhang: fills, borders, text
+//! with advances, decorations, images and, since SCROLL-LAG-2 A1, the
+//! gradients, box shadows (with their blur's reach) and vector shapes.
+//! Everything else (state pushes and pops, filters, background images, form
+//! controls, ...) is always processed, so the clip, transform, opacity and stacking
 //! stacks are exactly what they were. Fixed content needs nothing special:
 //! `PushViewportFixed` undoes the scroll in the transform stack, and the
 //! cull tests the command where the current transform puts it. A clip only
@@ -131,6 +133,58 @@ pub(crate) fn paint_bounds(cmd: &DisplayCommand) -> Option<Rect> {
         }
         // `ObjectFit::paint_quad` clips the image to its content box.
         DisplayCommand::Image { content_box, .. } => *content_box,
+        // SCROLL-LAG-2 A1. A gradient paints inside its own box (its cells
+        // and strips are clamped to it).
+        DisplayCommand::LinearGradient { rect, .. }
+        | DisplayCommand::RadialGradient { rect, .. }
+        | DisplayCommand::ConicGradient { rect, .. } => *rect,
+        // An inset shadow is clipped to the padding box it sits in. An outer
+        // one is the box moved by its offset, grown by the spread and by the
+        // blur's reach (`shadow_blur::reach_of`: three sigmas, 1.5 x the
+        // blur radius); twice the radius, as `order_probe` takes it.
+        DisplayCommand::BoxShadow {
+            rect,
+            offset_x,
+            offset_y,
+            blur_radius,
+            spread_radius,
+            inset,
+            ..
+        } => {
+            if !*inset {
+                reach = offset_x.abs().max(offset_y.abs()) + spread_radius.abs() + 2.0 * blur_radius.abs();
+            }
+            *rect
+        }
+        // The vector shapes: their own geometry, a stroke reaching its whole
+        // width past it (half is enough for the line itself; the rest covers
+        // joins and caps).
+        DisplayCommand::FillRect { rect, .. } | DisplayCommand::FillEllipse { rect, .. } => *rect,
+        DisplayCommand::StrokeRect { rect, width, .. } => {
+            reach = width.abs();
+            *rect
+        }
+        DisplayCommand::FillCircle { cx, cy, radius, .. } => {
+            let r = radius.abs();
+            Rect::new(cx - r, cy - r, 2.0 * r, 2.0 * r)
+        }
+        DisplayCommand::StrokeCircle { cx, cy, radius, width, .. } => {
+            reach = width.abs();
+            let r = radius.abs();
+            Rect::new(cx - r, cy - r, 2.0 * r, 2.0 * r)
+        }
+        DisplayCommand::Line { x1, y1, x2, y2, width, .. } => {
+            reach = width.abs();
+            Rect::new(x1.min(*x2), y1.min(*y2), (x2 - x1).abs(), (y2 - y1).abs())
+        }
+        DisplayCommand::Polyline { points, width, .. } | DisplayCommand::StrokePolygon { points, width, .. } => {
+            reach = width.abs();
+            points_box(points)?
+        }
+        DisplayCommand::FillQuads { quads, .. } => points_box(quads.as_flattened())?,
+        DisplayCommand::FillPolygon { points, .. } | DisplayCommand::GradientPolygon { points, .. } => {
+            points_box(points)?
+        }
         _ => return None,
     };
     let finite = rect.x.is_finite()
@@ -150,6 +204,19 @@ pub(crate) fn paint_bounds(cmd: &DisplayCommand) -> Option<Rect> {
             rect.height.abs() + 2.0 * pad,
         )
     })
+}
+
+/// The box around `points`; `None` for no points (nothing to bound).
+fn points_box(points: &[(f32, f32)]) -> Option<Rect> {
+    let (first, rest) = points.split_first()?;
+    let (mut x0, mut y0, mut x1, mut y1) = (first.0, first.1, first.0, first.1);
+    for (x, y) in rest {
+        x0 = x0.min(*x);
+        y0 = y0.min(*y);
+        x1 = x1.max(*x);
+        y1 = y1.max(*y);
+    }
+    Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 /// What the fast path's paint-order check needs to know about `cmd`
@@ -233,6 +300,20 @@ pub(crate) fn order_probe(cmd: &DisplayCommand) -> Option<(Batch, Option<Rect>)>
         | C::LinearGradient { rect, .. }
         | C::RadialGradient { rect, .. }
         | C::ConicGradient { rect, .. } => (Batch::Image, Some(grown(rect, FRINGE))),
+        // The vector shapes keep counting everything batched above them, as
+        // before they had cull bounds (SCROLL-LAG-2 A1 changes what is
+        // culled, not when a frame flushes).
+        C::FillRect { .. }
+        | C::StrokeRect { .. }
+        | C::FillCircle { .. }
+        | C::StrokeCircle { .. }
+        | C::FillEllipse { .. }
+        | C::Line { .. }
+        | C::Polyline { .. }
+        | C::FillQuads { .. }
+        | C::FillPolygon { .. }
+        | C::GradientPolygon { .. }
+        | C::StrokePolygon { .. } => (Batch::Image, None),
         // Borders are bounded; form controls, canvas shapes and gradient
         // text are not.
         _ => (Batch::Image, paint_bounds(cmd)),
@@ -241,6 +322,50 @@ pub(crate) fn order_probe(cmd: &DisplayCommand) -> Option<(Batch, Option<Rect>)>
 
 /// True when `bounds`, mapped through the affine `m`, misses the
 /// `width` x `height` target.
+/// The local-space box `outside` tests for `cmd` drawn under `m`:
+/// `paint_bounds`, which is exact in local space for every kind whose
+/// drawing maps its geometry through `m`.
+///
+/// Strokes are the exception: `execute` draws a `Line` (and so each
+/// segment of a `Polyline` or `StrokePolygon`) `width * sqrt(|det|)` thick
+/// in screen space. A screen distance `d` is at most `d / s_min` in local
+/// space (`s_min` the matrix's smaller singular value), so the stroke
+/// reaches `width * sqrt(|det|) / s_min = width * s_max / sqrt(|det|)`
+/// locally: `width` for a similarity (rotation, uniform scale), more under
+/// a stretch or skew (R2 FAIL 6293872309 on #1869). A singular matrix is
+/// not culled.
+pub(crate) fn cull_bounds(cmd: &DisplayCommand, m: [f32; 6]) -> Option<Rect> {
+    let bounds = paint_bounds(cmd)?;
+    let width = match cmd {
+        DisplayCommand::Line { width, .. }
+        | DisplayCommand::Polyline { width, .. }
+        | DisplayCommand::StrokePolygon { width, .. } => width.abs(),
+        _ => return Some(bounds),
+    };
+    let [a, b, c, d, _, _] = m;
+    let det = (a * d - b * c).abs();
+    if !(det > 0.0 && det.is_finite()) {
+        return None;
+    }
+    // s_max^2 = (S + sqrt(S^2 - 4 det^2)) / 2, S the sum of squares.
+    let sum = a * a + b * b + c * c + d * d;
+    let s_max = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+    let extra = width * s_max / det.sqrt() - width;
+    if !extra.is_finite() {
+        return None;
+    }
+    // A similarity gives extra == 0 up to rounding: keep the plain bound.
+    if extra <= width * 1e-4 {
+        return Some(bounds);
+    }
+    Some(Rect::new(
+        bounds.x - extra,
+        bounds.y - extra,
+        bounds.width + 2.0 * extra,
+        bounds.height + 2.0 * extra,
+    ))
+}
+
 pub(crate) fn outside(m: [f32; 6], bounds: Rect, width: f32, height: f32) -> bool {
     let map = |x: f32, y: f32| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
     let corners = [
@@ -383,6 +508,44 @@ mod tests {
         let b = paint_bounds(&border).unwrap();
         assert!(b.y + b.height >= 200.0, "{b:?}");
         assert!(!outside(ID, b, 1024.0, 768.0));
+    }
+
+    /// A stroke is drawn `width * sqrt(|det|)` thick on screen (the
+    /// `Line` arm of `execute`), so under a stretch its reach across the
+    /// line is not the axis scale times `width` (R2 FAIL 6293872309 on
+    /// #1869: CSS `scaleX(1000)` over inline SVG). A line 8 px above the
+    /// viewport paints about 7.8 px into it and must not be culled.
+    #[test]
+    fn a_stroke_under_a_stretch_keeps_its_drawn_width() {
+        let red = Color::new(255, 0, 0, 1.0);
+        let line = |y: f32| DisplayCommand::Line { x1: 0.0, y1: y, x2: 1.0, y2: y, color: red, width: 1.0 };
+        let poly = |y: f32| DisplayCommand::Polyline { points: vec![(0.0, y), (0.5, y), (1.0, y)], color: red, width: 1.0 };
+        let ring = |y: f32| DisplayCommand::StrokePolygon {
+            points: vec![(0.0, y), (1.0, y), (1.0, y - 0.001), (0.0, y - 0.001)],
+            color: red,
+            width: 1.0,
+        };
+        let stretch_x = [1000.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        for cmd in [line(-8.0), poly(-8.0), ring(-8.0)] {
+            let b = cull_bounds(&cmd, stretch_x).unwrap();
+            assert!(!outside(stretch_x, b, 1024.0, 768.0), "{cmd:?} culled: {b:?}");
+        }
+        // Below the viewport, and the vertical case under scaleY.
+        let b = cull_bounds(&line(776.0), stretch_x).unwrap();
+        assert!(!outside(stretch_x, b, 1024.0, 768.0), "{b:?}");
+        let stretch_y = [1.0, 0.0, 0.0, 1000.0, 0.0, 0.0];
+        let v = DisplayCommand::Line { x1: -8.0, y1: 0.0, x2: -8.0, y2: 0.5, color: red, width: 1.0 };
+        assert!(!outside(stretch_y, cull_bounds(&v, stretch_y).unwrap(), 1024.0, 768.0));
+        // Under a skew the bound never shrinks below the plain one.
+        let skew = [1.0, 0.0, 40.0, 1.0, 0.0, 0.0];
+        let (g, p) = (cull_bounds(&line(-8.0), skew).unwrap(), paint_bounds(&line(-8.0)).unwrap());
+        assert!(g.x <= p.x && g.y <= p.y && g.x + g.width >= p.x + p.width && g.y + g.height >= p.y + p.height);
+        // Far away it is still culled, and an unstretched line keeps
+        // the plain bound (no lost win).
+        assert!(outside(stretch_x, cull_bounds(&line(-100.0), stretch_x).unwrap(), 1024.0, 768.0));
+        assert_eq!(cull_bounds(&line(-8.0), ID), paint_bounds(&line(-8.0)));
+        let rot = [0.0, 1.0, -1.0, 0.0, 0.0, 0.0];
+        assert_eq!(cull_bounds(&line(-8.0), rot), paint_bounds(&line(-8.0)));
     }
 
     #[test]

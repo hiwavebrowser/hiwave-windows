@@ -66,6 +66,37 @@ fn bytes_for(setup: &str, body: &str) -> u64 {
     ALLOCATED.with(Cell::get) - before
 }
 
+/// JETSTREAM-WSL-HANG, HIWAVE PATCH (regex-match-fast): a global `match` built a full `exec` result
+/// (an array with `index`, `input` and `groups`) for every match only to read its element 0. JetStream's
+/// WSL lexer counts newlines with `text.substring(0, i).match(/\n/g)` for every backtracking scope.
+#[test]
+fn a_global_match_allocates_little_more_than_its_matches_per_match() {
+    let setup = "var x = 'xy'.repeat(2 ** 13);";
+    let bytes = bytes_for(setup, "x.match(/x/g).length");
+    // 8,192 matches: 358 bytes per match on develop f1d0c316, 170 with one matcher loop (the match
+    // strings and the array that holds them).
+    let per_match = bytes / 8192;
+    assert!(per_match < 256, "{bytes} bytes allocated, {per_match} per match (limit 256)");
+}
+
+/// JETSTREAM-WSL-HANG, HIWAVE PATCH (regex-input-slice): a tokenizer that matches an anchored regexp
+/// against `text.substring(i)` for each token (JetStream's WSL lexer does this over its standard
+/// library) made a new string per token, and each one missed the kept UCS-2 copy and was copied whole:
+/// 8,192 tokens over 16,384 characters copied ~128 MiB. A substring shares its parent's storage, so its
+/// units are a range of the parent's kept copy.
+#[test]
+fn a_tokenizer_matching_substrings_of_a_long_string_allocates_about_what_it_returns() {
+    let setup = "var x = 'xy'.repeat(2 ** 13);";
+    let limit = 32 << 20;
+    for body in [
+        "var n = 0; for (var i = 0; i < x.length; i += 2) { if (/^xy/.test(x.substring(i))) n++; } n",
+        "var n = 0; for (var i = 0; i < x.length; i += 2) { var r = x.substring(i); if (/^x/.test(r)) n += RegExp.lastMatch.length; } n",
+    ] {
+        let bytes = bytes_for(setup, body);
+        assert!(bytes < limit, "{body}: {bytes} bytes allocated (limit {limit})");
+    }
+}
+
 #[test]
 fn a_global_match_over_a_long_string_allocates_about_what_it_returns() {
     // 8,192 matches in a 16,384-character Latin-1 string. Copying the string for each match is

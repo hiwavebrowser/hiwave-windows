@@ -288,7 +288,7 @@ impl Entry {
             run_due: rt.keep_function("__rk_worker_run_due").ok()?,
             dispatch: rt.keep_function("__rk_worker_dispatch").ok()?,
         };
-        rt.evaluate_script(
+        rt.install_script(
             "delete globalThis.__rk_worker_setup; delete globalThis.__rk_worker_run; delete globalThis.__rk_worker_next; delete globalThis.__rk_worker_run_due; delete globalThis.__rk_worker_dispatch;",
         )
         .ok()?;
@@ -372,7 +372,7 @@ fn worker_main(
     rt.begin_turn(&stamp, TURN_BUDGET);
     // The prelude's entry points, held by the host from here on and removed from the worker's global, so
     // the worker's own script cannot replace what each turn calls.
-    let entry = if rt.evaluate_script(STRUCTURED_CLONE).is_ok() && rt.evaluate_script(PRELUDE).is_ok() {
+    let entry = if rt.install_script(STRUCTURED_CLONE).is_ok() && rt.install_script(PRELUDE).is_ok() {
         Entry::take(&mut rt)
     } else {
         None

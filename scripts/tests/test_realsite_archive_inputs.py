@@ -401,11 +401,64 @@ class ReplayTest(unittest.TestCase):
             proxy = argv[argv.index("--replay-proxy") + 1]
             self.assertRegex(proxy, r"^http://127\.0\.0\.1:\d+$")
             self.assertEqual(argv[argv.index("--url") + 1], "https://a.test/")
+            # NAV-FOLLOW-HOME-SCRIPT-NAV: the replay follows the page's script navigations as the
+            # recording did, so a home behind a JS interstitial replays the page it landed on.
+            self.assertEqual(argv[argv.index("--follow-script-navigation") + 1], "3")
             log = json.loads((d / "server.py.log").read_text(encoding="utf-8"))
             self.assertEqual(log["har_entries"], 1, "the server got the decompressed HAR")
             self.assertIn("--miss-log", log["argv"])
             self.assertTrue((out / "rustkit.ppm").exists())
             self.assertTrue((out / "replay.json").exists())
+
+    def test_a_recording_answered_by_a_bot_wall_replays_as_blocked_with_its_status_and_title(self):
+        # BOARD-REPLAY-3-FAIL: cars and chrono24 were recorded behind Cloudflare (top-level HTTP
+        # 403, "Just a moment..."); their replays said only "no HTML document" and the board
+        # printed NA. The replay names the block, so a board shows why and asks for a re-record.
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            with gzip.open(d / "rustkit.har.gz", "wt", encoding="utf-8") as f:
+                json.dump(har(
+                    entry("https://a.test/", status=307, mime="", location="https://a.test/"),
+                    entry("https://a.test/", status=403,
+                          text="<html><head><title>Just a moment...</title></head></html>"),
+                    entry("https://a.test/cdn-cgi/challenge.js", mime="application/javascript", text="x"),
+                ), f)
+            out = d / "replay"
+            res = realsite_har.replay_site(d / "rustkit.har.gz", None, "unused", out,
+                                           server=__file__, timeout_ms=5000)
+            self.assertEqual(res["status"], "blocked", res)
+            self.assertEqual(res["recorded_status"], 403)
+            self.assertEqual(res["recorded_title"], "Just a moment...")
+            self.assertIn("re-record", res["error"])
+            self.assertEqual(json.loads((out / "replay.json").read_text(encoding="utf-8"))["status"], "blocked")
+
+    def _no_document(self, *entries):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            with gzip.open(d / "rustkit.har.gz", "wt", encoding="utf-8") as f:
+                json.dump(har(*entries), f)
+            return realsite_har.replay_site(d / "rustkit.har.gz", None, "unused", d / "replay",
+                                            server=__file__, timeout_ms=5000)
+
+    def test_the_block_reported_is_the_top_level_answer_not_an_earlier_frames(self):
+        # #1773 R1 nit 1: the first HTML answer >= 400 anywhere was reported. A frame's 404 that
+        # finished ahead of the top-level answer was named instead of the wall. The top-level answer
+        # is the first request's, through its redirects.
+        res = self._no_document(
+            entry("https://a.test/", status=307, mime="", location="https://a.test/home"),
+            entry("https://ads.test/frame.html", status=404, text="<title>Not Found</title>"),
+            entry("https://a.test/home", status=403, text="<title>Access denied</title>"),
+        )
+        self.assertEqual(res["status"], "blocked", res)
+        self.assertEqual((res["recorded_status"], res["url"]), (403, "https://a.test/home"))
+        self.assertEqual(res["recorded_title"], "Access denied")
+
+    def test_a_server_error_is_not_named_a_block(self):
+        # #1773 R1 nit 2: a 5xx is the site failing, not refusing the recording.
+        res = self._no_document(entry("https://a.test/", status=503, text="<title>Service Unavailable</title>"))
+        self.assertEqual(res["status"], "error", res)
+        self.assertEqual((res["recorded_status"], res["recorded_title"]), (503, "Service Unavailable"))
+        self.assertIn("re-record", res["error"])
 
 
 if __name__ == "__main__":

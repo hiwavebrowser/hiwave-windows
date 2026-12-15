@@ -367,6 +367,27 @@ impl ThreadStamp {
         }
     }
 
+    /// SYNC-XHR: the open turn stops aging while its thread waits outside script (a synchronous
+    /// request's network wait): its start moves past any time the watchdog can read, so it is never
+    /// due meanwhile. Returns the start to give [`ThreadStamp::resume_turn`]; 0 when no turn is
+    /// open. One field changes, so a watchdog reading mid-pause sees a whole start, old or paused.
+    pub fn pause_turn(&self) -> u64 {
+        if self.turn.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let started = self.turn_started_us.load(Ordering::Relaxed);
+        self.turn_started_us.store(u64::MAX / 2, Ordering::Relaxed);
+        started
+    }
+
+    /// SYNC-XHR: end [`ThreadStamp::pause_turn`]'s pause: the turn ages again, as if it had started
+    /// `waited_us` later, so the wait is not charged to it.
+    pub fn resume_turn(&self, started: u64, waited_us: u64) {
+        if started != 0 {
+            self.turn_started_us.store(started.saturating_add(waited_us), Ordering::Relaxed);
+        }
+    }
+
     /// The open turn's id; 0 = idle.
     pub fn current_turn(&self) -> u64 {
         self.turn.load(Ordering::Relaxed)

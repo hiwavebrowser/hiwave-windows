@@ -214,6 +214,27 @@
       "height": 400,
       "scope": "holdout",
       "policy": "holdout: dig sessions must not edit this HTML (test-fidelity T1)"
+    },
+    "holdout-button-fit-content": {
+      "html": "websuite/holdout/holdout-button-fit-content/index.html",
+      "width": 800,
+      "height": 600,
+      "scope": "holdout",
+      "policy": "holdout: dig sessions must not edit this HTML (test-fidelity T1)"
+    },
+    "holdout-grid-percent-height": {
+      "html": "websuite/holdout/holdout-grid-percent-height/index.html",
+      "width": 800,
+      "height": 600,
+      "scope": "holdout",
+      "policy": "holdout: dig sessions must not edit this HTML (test-fidelity T1)"
+    },
+    "holdout-block-in-inline": {
+      "html": "websuite/holdout/holdout-block-in-inline/index.html",
+      "width": 800,
+      "height": 600,
+      "scope": "holdout",
+      "policy": "holdout: dig sessions must not edit this HTML (test-fidelity T1)"
     }
   }
 }

@@ -21,7 +21,7 @@
 //! (attributes, text) go through `Document::replace_node_data`, which keeps
 //! the NodeId, so wrappers and the identity cache are untouched by them.
 
-use crate::{inner_text, DomDirty, MutationKind, MutationLog, MutationRecord, ScriptMutations};
+use crate::{inner_text, DomDirty, Gap, MutationKind, MutationLog, MutationRecord, ScriptMutations};
 use rustkit_dom::{Document, Node, NodeId, NodeType, QuerySelector};
 use rustkit_js::{JsError, JsRuntime, JsValue};
 use std::cell::RefCell;
@@ -214,6 +214,12 @@ pub type GeometrySource =
 /// formats every element's. `None` when the layout has no style for it.
 pub type ComputedLines = Rc<dyn Fn(usize) -> Option<String>>;
 
+/// Whether an element's computed rows are svg content's paint rows alone (`fill`, `stroke`): the
+/// engine has not styled it (SVG-CHILD-COMPUTED-STYLE).
+fn svg_paint_rows_only(lines: &str) -> bool {
+    lines.lines().filter(|l| !l.is_empty()).all(|l| l.starts_with("fill\t") || l.starts_with("stroke\t"))
+}
+
 /// The node under a viewport point, from the layout's hit test. `scroll`
 /// is the view's offset. `None` is a miss.
 pub type HitTester = Rc<dyn Fn(f32, f32, (f32, f32)) -> Option<usize>>;
@@ -244,6 +250,15 @@ pub struct ControlWrites {
     /// (a constant `width` beside a `transform`) made every read of every
     /// frame build the whole tree.
     pub layer_only: bool,
+    /// FORCED-SUBTREE-BUILD: the script writes since the last forced build in this task, or since
+    /// the log was last taken (`None` when the bindings keep no log). `full` when the log overflowed
+    /// or a mark with no record behind it is pending (`DirtyMark::unlogged`): no dirty set is
+    /// trusted from it then.
+    pub log_since: Option<MutationLog>,
+    /// REBUILD-AUDIT-READS: the read needs computed style alone. The engine styles the DOM
+    /// (the build) without the layout pass, and the result carries only `computed_lines`; its
+    /// geometry, hit tester and text rects are not a layout's and are not used.
+    pub style_only: bool,
     /// LAT22 probe: what the read was and what was pending, for the
     /// engine's log line when the read builds the tree.
     pub probe: ForcedReadProbe,
@@ -267,11 +282,20 @@ pub struct ForcedReadProbe {
     pub layout_write_pending: bool,
 }
 
+/// Keep the size hint and the lazy measurement together. Replacing or
+/// consuming the source always discards the old hint, too.
+pub(crate) struct PendingGeometry {
+    pub(crate) source: GeometrySource,
+    pub(crate) offset_size: Option<(usize, f32, f32)>,
+}
+
 /// A layout of the DOM as it is now: what a forced layout publishes.
 pub struct ForcedGeometry {
     /// Builds the geometry and computed-style maps of this layout, on the
     /// first read that needs them (as `DomBindings::set_geometry_source`).
     pub source: GeometrySource,
+    /// Node and untransformed border-box size of a known single box.
+    pub offset_size: Option<(usize, f32, f32)>,
     pub hit_tester: Option<HitTester>,
     /// The layout's text geometry, for `Range` rects.
     pub text_rects: Option<TextRects>,
@@ -284,6 +308,22 @@ pub struct ForcedGeometry {
     /// LAT19: answered from an animation frame over the published boxes
     /// (`ControlWrites::layer_only`), not a build: not a forced layout.
     pub framed: bool,
+}
+
+/// REBUILD-AUDIT-READS: what a read of computed style alone reads: an element, and for
+/// `innerText` its subtree too. `None`: unknown (counts as under a query container).
+pub(crate) struct StyleScope {
+    pub(crate) node: Option<Rc<Node>>,
+    pub(crate) subtree: bool,
+}
+
+/// Which built styles `DomHost::container_reach` asks.
+#[derive(Clone, Copy)]
+pub(crate) enum StyleLines {
+    /// The last style-only build's (`style_lines`).
+    Styled,
+    /// What was built before this read: the last layout's, and a style-only build since it.
+    LastBuilt,
 }
 
 /// Lays the page out again for a read of geometry or computed style that
@@ -304,6 +344,9 @@ pub(crate) const FORCED_LAYOUTS_PER_TASK: u64 = 256;
 #[derive(Default)]
 pub(crate) struct DomHost {
     document: Option<Rc<Document>>,
+    /// DOM-NODE-TABLE: detached roots with wrappers that something in Rust still held at the last
+    /// sweep (their wrappers stay strong); looked at again at every sweep.
+    held_roots: RefCell<Vec<std::rc::Weak<Node>>>,
     generation: u32,
     /// The injected selector matcher (`DomBindings::set_selector_matcher`).
     pub(crate) matcher: Option<SelectorMatchFn>,
@@ -317,15 +360,26 @@ pub(crate) struct DomHost {
     /// Formats an element's computed style of the last layout on its first
     /// read (`DomBindings::set_computed_lines`, LAT8).
     pub(crate) computed_lines: Option<ComputedLines>,
+    /// REBUILD-AUDIT-READS: the computed style of the last style-only build (`force_style`),
+    /// formatted per element on its first read like `computed_lines`, and the elements read so
+    /// far. Read only while `DirtyMark::style_fresh` (no write and no layout since).
+    pub(crate) style_lines: Option<ComputedLines>,
+    pub(crate) style_computed: RefCell<HashMap<usize, String>>,
     /// What builds `geometry` and `computed` from the last layout, until
     /// script first reads either (`DomBindings::set_geometry_source`).
-    pub(crate) geometry_source: Option<GeometrySource>,
+    pub(crate) geometry_source: Option<PendingGeometry>,
     /// How many times a pending source was built (`DomBindings::geometry_builds`).
     pub(crate) geometry_builds: u64,
     /// Lays out the document the engine last published a layout of.
     pub(crate) forced_layout: Option<ForcedLayout>,
     /// LAT22 probe: the element of the geometry read in progress.
     pub(crate) forced_read_node: Option<usize>,
+    /// FORCED-SUBTREE-BUILD: the page's `MutationLog` (shared with `DomBindings`). A forced build
+    /// is handed its forced suffix (`ControlWrites::log_since`, `MutationLog::forced_since`): the
+    /// writes since the tree it may splice into was built. `forced_unlogged_epoch` is the dirty
+    /// mark's unlogged count then: a mark with no record since makes the suffix full (#2945).
+    pub(crate) mutation_log: Option<Rc<RefCell<MutationLog>>>,
+    pub(crate) forced_unlogged_epoch: u64,
     /// Forced layouts since the engine last took the count
     /// (`DomBindings::take_forced_layouts`).
     pub(crate) forced_layouts: u64,
@@ -341,10 +395,44 @@ pub(crate) struct DomHost {
     /// rule index), so a write deep in a subtree can restyle an ancestor.
     /// `None` until the engine installs it: assumed yes.
     pub(crate) has_rules: Option<Rc<dyn Fn() -> bool>>,
+    /// IDLE-RELAYOUT F3: whether a sheet of the page (the document's, or a shadow tree's) uses
+    /// `:defined`, so `customElements.define` can change which rules match. `None` until the
+    /// engine installs it: assumed yes.
+    pub(crate) defined_rules: Option<Rc<dyn Fn(&Document) -> bool>>,
     /// Whether some rule of the page's sheets reads the `style` attribute (`[style*=..]`) or
     /// uses `:has()` (the engine's rule index), so an inline style write can change which rules
     /// match. `None` until the engine installs it: assumed yes (TREE-REUSE step (2)).
-    pub(crate) style_attr_rules: Option<Rc<dyn Fn() -> bool>>,
+    pub(crate) style_attr_rules: Option<Rc<dyn Fn(&Rc<Node>, Option<&str>, Option<&str>) -> bool>>,
+    /// C2X-ROOT-CLASS-PAINT: whether a change of the class named can switch only paint (every
+    /// rule of the page's sheets naming it declares colours only, no selector reads the `class`
+    /// attribute, no shadow trees: the engine's rule index). `None` until the engine installs
+    /// it: assumed no.
+    pub(crate) paint_classes: Option<Rc<dyn Fn(&str) -> bool>>,
+    /// CNN-REPLAY-30S: whether a rule of the document's sheets can read an attribute (lowercased
+    /// name): a selector names it, or a value uses `attr()`. `None` until the engine installs it:
+    /// assumed yes.
+    pub(crate) attr_rules: Option<Rc<dyn Fn(&str) -> bool>>,
+    /// STYLE-PAINT-CHECK: what the uses of a custom property that can see the node read
+    /// (`custom_property_reads`): the read bits when every use of `var(--name)` in a sheet or an
+    /// inline style that can reach the node or its subtree is in a paint property's value, `None`
+    /// when one may move a box. `None` until the engine installs it: assumed to move one.
+    #[allow(clippy::type_complexity)]
+    pub(crate) custom_property_uses: Option<Rc<dyn Fn(&Rc<Node>, &str) -> Option<u8>>>,
+    /// REBUILD-AUDIT-READS: whether the page's sheets have an `@container` rule (as of the last
+    /// build, the style-only ones included). A style-only build answers container queries with
+    /// the last layout's container sizes, so with one a read of style alone lays out as before.
+    /// `None` until the engine installs it: assumed yes.
+    pub(crate) container_rules: Option<Rc<dyn Fn() -> bool>>,
+    /// YAHOO-Y1: the engine's flags for hidden subtrees' styles
+    /// (`DomBindings::set_hidden_styles`). A computed read of an element
+    /// under `display: none` or in `<head>` that no build styled sets
+    /// `wanted` and forces that build.
+    pub(crate) hidden_styles: Option<Rc<crate::HiddenStyles>>,
+    /// A read already forced a build for hidden styles since this layout
+    /// was published: the next miss answers from the fallback, so a
+    /// page that reads an element no build styles cannot force a build
+    /// per read.
+    pub(crate) hidden_retried: bool,
     /// NATIVE-SETPROPERTY: each element's inline declarations as last parsed, with the attribute text
     /// they were parsed from (`style_decls`). A pure function of the text, so an entry is right for any
     /// element whose attribute holds that text; at most `STYLE_DECLS_KEPT` are kept.
@@ -372,7 +460,7 @@ pub(crate) struct DomHost {
     /// One of those can cancel it: a listener that is not passive, or a
     /// handler (never passive). Without one the engine does not ask which
     /// listeners are on the path; the wheel goes after the scroll.
-    wheel_blocking: std::cell::Cell<bool>,
+    wheel_blocking: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A wheel handler attribute (`onwheel`, `onmousewheel`) was parsed or
     /// written in this document: it can hear and cancel the wheel.
     wheel_handler_attribute: std::cell::Cell<bool>,
@@ -402,6 +490,23 @@ pub(crate) struct DomHost {
     /// (`DomBindings::take_navigation_requests`).
     /// Each with whether it replaces the current history entry.
     navigation_requests: Vec<(String, bool)>,
+    /// `window.stop()` ran since the engine last looked (`DomBindings::take_stop_request`).
+    stop_requested: bool,
+    /// `window.stop()` stopped this document's parser (the engine says so): its `DOMContentLoaded`
+    /// and `load` never fire.
+    parser_stopped: bool,
+    /// The `<img>` elements (node ids) whose `src` script had written when `window.stop()` was
+    /// called, moved out of `image_writes` at that moment: what stop let go of. A write after it
+    /// stays in `image_writes` and loads.
+    stopped_writes: Vec<usize>,
+    /// What asked for each of `navigation_requests` (its kind: `link`, `assign`,
+    /// `replace`, `reload`, `refresh`) and the page's frames then (NAV-FORMS).
+    navigation_initiators: Vec<(String, Vec<rustkit_js::ScriptFrame>)>,
+    /// The page's frames when each of `submit_requests` was made.
+    submit_frames: Vec<Vec<rustkit_js::ScriptFrame>>,
+    /// The initiators of the last requests taken: of the last navigation, and of the
+    /// last submission (`DomBindings::take_navigation_initiators`).
+    taken_initiators: (Option<(String, Vec<rustkit_js::ScriptFrame>)>, Option<Vec<rustkit_js::ScriptFrame>>),
     /// Script elements script inserted with a `src` (HTML §4.12.1.1
     /// "prepare the script element"), oldest first: the engine fetches and
     /// runs them (`DomBindings::take_inserted_scripts`).
@@ -414,12 +519,20 @@ pub(crate) struct DomHost {
     /// and whether or not the value changed: writing either starts the
     /// image's load over (`DomBindings::take_image_writes`).
     pub(crate) image_writes: RefCell<HashSet<usize>>,
+    /// The `<img>` elements whose `src` or `srcset` script wrote and that have not heard `load`,
+    /// `error` or the engine's giving up since: the loads that are out (or queued) however many
+    /// times the engine has taken `image_writes` since. `window.stop()` lets these go.
+    pub(crate) image_loading: RefCell<HashSet<usize>>,
 }
 
 pub(crate) type SharedDomHost = Rc<RefCell<DomHost>>;
 
 /// How many elements' inline declarations `DomHost::style_decls` keeps (then it starts again).
 const STYLE_DECLS_KEPT: usize = 4096;
+
+/// A node id with this bit set, in the checkedness writes (`DomBindings::take_checked_writes`) and the engine's
+/// `checked_states`, is a checkbox's `indeterminate` flag, not its checkedness. Raw NodeIds are small counters.
+pub const INDETERMINATE_KEY_BIT: usize = 1 << 62;
 
 impl DomHost {
     /// The inline declarations of element `node` whose `style` attribute is `text`: parsed once per
@@ -455,7 +568,7 @@ impl DomHost {
     pub(crate) fn ensure_geometry(&mut self) {
         if let Some(source) = self.geometry_source.take() {
             let computed;
-            (self.geometry, computed) = source();
+            (self.geometry, computed) = (source.source)();
             // A source with `computed_lines` returns no styles: what was
             // formatted for this layout already stays.
             if !computed.is_empty() {
@@ -474,6 +587,107 @@ impl DomHost {
         let lines = (self.computed_lines.as_ref()?)(node)?;
         self.computed.borrow_mut().insert(node, lines.clone());
         Some(lines)
+    }
+
+    /// Whether the page's sheets have an `@container` rule (see `container_rules`).
+    fn container_rules_present(&self) -> bool {
+        self.container_rules.as_ref().is_none_or(|has| has())
+    }
+
+    /// REBUILD-AUDIT-READS: whether a container query could answer differently after a layout
+    /// for the read `scope`. A style-only build answers `@container` queries with the last
+    /// layout's container sizes, so only an element with a query container among its flat-tree
+    /// ancestors (css-contain-3 §6.1 "query container": the nearest shadow-including ancestor
+    /// in the flat tree with a `container-type` other than `normal`), or one that is a container
+    /// itself (its pseudo-elements query it), can read a stale answer. `innerText` reads its
+    /// descendants' styles too: its subtree counts. `which` names the styles asked
+    /// (`StyleLines`). A page with no `@container` rule is never reached. An element whose
+    /// flat-tree parent cannot be told (a host child with no assigned slot) counts as reached;
+    /// an ancestor with no published style generated no box in that build, so it measures no
+    /// size a layout could change, and does not.
+    fn container_reach(&self, scope: &StyleScope, which: StyleLines) -> bool {
+        if !self.container_rules_present() {
+            return false;
+        }
+        let Some(node) = scope.node.as_ref() else {
+            return true;
+        };
+        let container = |n: &Node| {
+            let raw = n.id.raw();
+            let has = |lines: Option<String>| lines.is_some_and(|l| l.lines().any(|r| r.starts_with("container-type\t")));
+            match which {
+                StyleLines::Styled => has(self.style_of(true, raw)),
+                StyleLines::LastBuilt => {
+                    has(self.computed_of(raw)) || (self.style_lines.is_some() && has(self.style_of(true, raw)))
+                }
+            }
+        };
+        let mut at = Some(node.clone());
+        while let Some(n) = at {
+            if n.is_element() && container(&n) {
+                return true;
+            }
+            at = match n.parent() {
+                Some(p) if p.shadow_root().is_some() => match n.assigned_slot() {
+                    Some(slot) => Some(slot),
+                    None => return true,
+                },
+                Some(p) => Some(p),
+                None => n.shadow_host(),
+            };
+        }
+        // `innerText`'s subtree (#1699 delta R1 nit 3: the walk is not shared with the read's).
+        // Asked of the styles the read then uses (`Styled`: a fresh build, or the one just
+        // made), the lines this walk formats are the read's own, kept in `style_computed`, so
+        // the read formats nothing twice; only the tree is walked twice. Asked before a build
+        // (`LastBuilt`), it formats the last layout's lines, which the read also uses when the
+        // answer is "lay out"; when it is not, the read formats the new build's lines for the
+        // same elements again. Skipping the subtree here would save that, but a container in it
+        // would then cost a whole style-only build before the layout. Sharing one walk needs a
+        // cheaper `container-type` probe than formatted lines (an engine-side per-node flag).
+        if scope.subtree {
+            // Shadow trees too: a container in a descendant host's shadow tree can sit above a
+            // slotted light child the read walks (#1699 HOLD 1). The read element's own shadow
+            // tree first, then every descendant's.
+            let mut stack: Vec<Rc<Node>> = node.children();
+            if let Some(root) = node.shadow_root() {
+                stack.extend(root.children());
+            }
+            while let Some(n) = stack.pop() {
+                if n.is_element() && container(&n) {
+                    return true;
+                }
+                if let Some(root) = n.shadow_root() {
+                    stack.extend(root.children());
+                }
+                stack.extend(n.children());
+            }
+        }
+        false
+    }
+
+    /// Whether `node` is in the bound document's tree (shadow trees included): what a build
+    /// of that document styles.
+    pub(crate) fn in_bound_document(&self, node: &Rc<Node>) -> bool {
+        let mut top = node.clone();
+        while let Some(up) = top.parent().or_else(|| top.shadow_host()) {
+            top = up;
+        }
+        self.document.as_ref().is_some_and(|d| Rc::ptr_eq(d.root(), &top))
+    }
+
+    /// REBUILD-AUDIT-READS: an element's computed-style lines for a read of style alone: the
+    /// last style-only build's while `fresh` (`DirtyMark::style_fresh`), else the last layout's.
+    pub(crate) fn style_of(&self, fresh: bool, node: usize) -> Option<String> {
+        let Some(lines) = self.style_lines.as_ref().filter(|_| fresh) else {
+            return self.computed_of(node);
+        };
+        if let Some(kept) = self.style_computed.borrow().get(&node) {
+            return Some(kept.clone());
+        }
+        let formatted = lines(node)?;
+        self.style_computed.borrow_mut().insert(node, formatted.clone());
+        Some(formatted)
     }
 
     /// The rect of a box under a transform, its own or one above it, as x, y,
@@ -604,6 +818,13 @@ impl DomHost {
             true => dirty.cause().unwrap_or("other"),
             false => dirty.cause().unwrap_or("animation"),
         };
+        Self::force_layout(host, dirty, read, cause);
+    }
+
+    /// Lay the page out again now, through the engine's forced layout,
+    /// whatever was written: `force_layout_if_written` once it decided to,
+    /// and a computed read that wants hidden subtrees styled (YAHOO-Y1).
+    pub(crate) fn force_layout(host: &SharedDomHost, dirty: &crate::DirtyMark, read: &'static str, cause: &'static str) {
         let forced = {
             let mut h = host.borrow_mut();
             let spent = h.forced_in_task >= FORCED_LAYOUTS_PER_TASK;
@@ -626,7 +847,13 @@ impl DomHost {
             ControlWrites {
                 values: std::mem::take(&mut h.value_writes),
                 checked: std::mem::take(&mut h.checked_writes),
-                layer_only: dirty.only_layer_written_since_layout(),
+                // A read for hidden styles wants a build, not a frame over the published boxes.
+                layer_only: dirty.only_layer_written_since_layout() && cause != "hidden_style",
+                style_only: false,
+                log_since: h
+                    .mutation_log
+                    .as_ref()
+                    .map(|log| log.borrow().forced_since(dirty.unlogged_epoch() != h.forced_unlogged_epoch)),
                 probe: ForcedReadProbe {
                     read,
                     cause,
@@ -651,8 +878,9 @@ impl DomHost {
         };
         h.geometry.clear();
         h.computed.borrow_mut().clear();
+        h.hidden_retried = false;
         h.computed_lines = laid.computed_lines;
-        h.geometry_source = Some(laid.source);
+        h.geometry_source = Some(PendingGeometry { source: laid.source, offset_size: laid.offset_size });
         h.hit_tester = laid.hit_tester;
         h.text_rects = laid.text_rects;
         // The document may have grown or shrunk: scrollTo clamps to the new
@@ -664,6 +892,13 @@ impl DomHost {
         s.y = s.y.min(s.max_y.max(0.0));
         h.scroll = (s.x, s.y);
         h.forced_in_task += 1;
+        if !laid.framed {
+            // FORCED-SUBTREE-BUILD: the next forced build splices into this one's tree.
+            if let Some(log) = h.mutation_log.as_ref() {
+                log.borrow_mut().forced_built();
+            }
+            h.forced_unlogged_epoch = dirty.unlogged_epoch();
+        }
         if laid.framed {
             // LAT19: a frame over the published boxes, not a layout.
             h.forced_report.framed += 1;
@@ -673,6 +908,213 @@ impl DomHost {
             h.forced_report.note(cause, read, ms);
         }
         dirty.laid_out();
+    }
+
+    /// REBUILD-AUDIT-READS: what `ensure_fresh_geometry` is for a read that needs computed
+    /// style alone (`getComputedStyle(el).display`, `innerText`): after a write the computed
+    /// style can see, style the DOM without laying it out (`force_style`). Chrome brings style
+    /// up to date for such a read and lays out only for a layout-dependent property of a
+    /// rendered box (CSSOM §resolved value). A write to Web Animations' layer alone keeps
+    /// today's path: an animation frame over the published boxes answers it without a build
+    /// (LAT19), and a build when it cannot.
+    ///
+    /// `scope` is the element read (and, for `innerText`, its subtree): a container query that
+    /// could reach it makes the read lay out (`DomHost::container_reach`).
+    pub(crate) fn ensure_fresh_style(host: &SharedDomHost, dirty: &crate::DirtyMark, read: &'static str, scope: &StyleScope) {
+        if dirty.style_fresh() {
+            // A style-only build has every write, but it answered container queries with the
+            // last layout's sizes: under a query container this read needs the layout.
+            if host.borrow().container_reach(scope, StyleLines::Styled) {
+                Self::force_layout(host, dirty, read, dirty.cause().unwrap_or("other"));
+            }
+            return;
+        }
+        if !dirty.needs_style() {
+            return;
+        }
+        if dirty.only_layer_written_since_layout() {
+            Self::ensure_fresh_geometry(host, dirty, read);
+            return;
+        }
+        let cause = dirty.cause().unwrap_or("other");
+        Self::force_style(host, dirty, read, cause, scope);
+    }
+
+    /// Style the page again now, without a layout pass (the engine's forced layout closure in
+    /// its style-only mode), whatever was written: `ensure_fresh_style` once it decided to, and
+    /// a style read that wants hidden subtrees styled (YAHOO-Y1). Counts against the task's
+    /// forced-layout budget like a layout (it is a build), but not as a forced layout: the
+    /// report's `styled`. The published geometry stays the last layout's, and a geometry read
+    /// after it still lays out (`since_layout` is left set).
+    pub(crate) fn force_style(
+        host: &SharedDomHost,
+        dirty: &crate::DirtyMark,
+        read: &'static str,
+        cause: &'static str,
+        scope: &StyleScope,
+    ) {
+        // Container queries need the layout's container sizes: under a query container in the
+        // last built styles, a forced layout, as on develop.
+        if host.borrow().container_reach(scope, StyleLines::LastBuilt) {
+            Self::force_layout(host, dirty, read, cause);
+            return;
+        }
+        let forced = {
+            let mut h = host.borrow_mut();
+            let spent = h.forced_in_task >= FORCED_LAYOUTS_PER_TASK;
+            match (h.forced_layout.clone(), spent) {
+                (Some(_), true) => {
+                    h.note_forced_decline("budget spent");
+                    None
+                }
+                (forced, _) => forced,
+            }
+        };
+        let Some(forced) = forced else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let mut writes = {
+            let mut h = host.borrow_mut();
+            ControlWrites {
+                values: std::mem::take(&mut h.value_writes),
+                checked: std::mem::take(&mut h.checked_writes),
+                layer_only: false,
+                style_only: true,
+                log_since: None,
+                probe: ForcedReadProbe {
+                    read,
+                    cause,
+                    read_node: h.forced_read_node.take(),
+                    other_write_pending: dirty.beyond_animation_layer(),
+                    layout_write_pending: dirty.written_since_layout(),
+                },
+            }
+        };
+        let styled = forced(&mut writes);
+        let mut h = host.borrow_mut();
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        h.forced_ms += ms;
+        writes.values.append(&mut h.value_writes);
+        h.value_writes = writes.values;
+        writes.checked.append(&mut h.checked_writes);
+        h.checked_writes = writes.checked;
+        let Some(styled) = styled else {
+            h.note_forced_decline("build state in use");
+            return;
+        };
+        let old_lines = std::mem::replace(&mut h.style_lines, styled.computed_lines);
+        let old_computed = std::mem::take(&mut *h.style_computed.borrow_mut());
+        // The build's own styles put a query container above the element (a write this task
+        // made one, or a sheet brought the first `@container` rule): its answers are the old
+        // sizes' (CQ1). Set it aside and lay out instead.
+        if h.container_reach(scope, StyleLines::Styled) {
+            h.style_lines = old_lines;
+            *h.style_computed.borrow_mut() = old_computed;
+            drop(h);
+            Self::force_layout(host, dirty, read, cause);
+            return;
+        }
+        h.hidden_retried = false;
+        h.forced_in_task += 1;
+        h.forced_report.styled += 1;
+        h.forced_report.styled_ms += ms;
+        dirty.styled();
+    }
+
+    /// YAHOO-Y1: before a computed read of an element no build styled,
+    /// under a `display: none` element or in `<head>`, ask the engine to
+    /// style hidden subtrees and lay the page out again, once per
+    /// published layout. A page that never reads such an element never
+    /// pays for styling them.
+    /// `style_only`: the read needs style alone, and the build is a style-only one
+    /// (`force_style`); the element's style is looked up as such a read looks it up.
+    fn style_hidden_if_unstyled(host: &SharedDomHost, dirty: &crate::DirtyMark, args: &[JsValue], style_only: bool) {
+        let fresh = style_only && dirty.style_fresh();
+        let flags = {
+            let mut h = host.borrow_mut();
+            if h.hidden_retried || h.geometry.is_empty() && h.geometry_source.is_none() {
+                return;
+            }
+            let Some(flags) = h.hidden_styles.clone() else {
+                return;
+            };
+            let Some(node) = h.node(args) else {
+                return;
+            };
+            // Metadata elements are never styled under a hidden ancestor.
+            let metadata = node.tag_name().is_some_and(|t| {
+                matches!(
+                    t.to_ascii_lowercase().as_str(),
+                    "script" | "style" | "meta" | "link" | "title" | "base" | "template" | "noscript"
+                )
+            });
+            if !node.is_element() || metadata || h.style_of(fresh, node.id.raw()).is_some_and(|l| !svg_paint_rows_only(&l)) {
+                return;
+            }
+            match h.under_unstyled_hidden(&node, fresh) {
+                None => return,
+                // The published layout styled the hidden subtrees: what it left
+                // unstyled (a `<script>` in `<head>`, a detached tree) no build
+                // styles. A forced build per read would buy nothing (#1670: 127
+                // forced builds a run on yahoo).
+                Some(None) if flags.walked.get() => return,
+                Some(None) => flags.wanted.set(true),
+                // SVG-CHILD-COMPUTED-STYLE: this svg's content alone.
+                Some(Some(svg)) => flags.svg_wanted.borrow_mut().push(svg),
+            }
+            h.hidden_retried = true;
+            (flags, node)
+        };
+        let (_flags, node) = flags;
+        match style_only {
+            true => Self::force_style(host, dirty, "computed_style", "hidden_style", &StyleScope { node: Some(node), subtree: false }),
+            false => Self::force_layout(host, dirty, "computed_style", "hidden_style"),
+        }
+    }
+
+    /// Whether `node` (an element with no published style) is in `<head>`,
+    /// under an element whose published style is `display: none`, or under an
+    /// inline `<svg>` (SVG-CHILD-COMPUTED-STYLE): the first ancestor with a
+    /// published style, other than svg content's paint rows, decides. Elements
+    /// of no document, or of another document's tree, are not.
+    /// `Some(None)` for a hidden subtree's element, `Some(Some(svg))` for an inline svg's content
+    /// (the svg's raw NodeId), `None` otherwise.
+    fn under_unstyled_hidden(&self, node: &Rc<Node>, fresh: bool) -> Option<Option<usize>> {
+        let Some(document) = self.document.as_ref() else {
+            return None;
+        };
+        let in_document = |n: &Rc<Node>| {
+            let mut top = n.clone();
+            while let Some(p) = top.parent() {
+                top = p;
+            }
+            Rc::ptr_eq(document.root(), &top)
+        };
+        let mut up = node.parent();
+        while let Some(n) = up {
+            if n.tag_name().is_some_and(|t| t.eq_ignore_ascii_case("head")) {
+                let head = n.parent().is_some_and(|p| document.document_element().is_some_and(|html| Rc::ptr_eq(&p, &html)));
+                return head.then_some(None);
+            }
+            if let Some(lines) = self.style_of(fresh, n.id.raw()) {
+                // SVG-CHILD-COMPUTED-STYLE: svg content not styled yet reads its paint rows alone;
+                // look past it. The inline `<svg>` above it (a replaced box: its descendants have no
+                // boxes) has its content styled the way a hidden subtree is, on demand.
+                if svg_paint_rows_only(&lines) {
+                    up = n.parent();
+                    continue;
+                }
+                if lines.lines().any(|l| l == "display\tnone") {
+                    // Hidden: and in this document's tree.
+                    return in_document(&n).then_some(None);
+                }
+                let svg = n.tag_name().is_some_and(|t| t.eq_ignore_ascii_case("svg"));
+                return (svg && in_document(&n)).then_some(Some(n.id.raw()));
+            }
+            up = n.parent();
+        }
+        None
     }
 
     /// A read that wanted a forced layout answers from the last layout:
@@ -724,7 +1166,11 @@ impl DomHost {
     }
 
     pub(crate) fn wheel_blocking(&self) -> bool {
-        self.wheel_blocking.get()
+        self.wheel_blocking.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn wheel_blocking_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.wheel_blocking.clone()
     }
 
     /// A wheel handler attribute was written or parsed: something can hear
@@ -733,7 +1179,7 @@ impl DomHost {
         if name.eq_ignore_ascii_case("onwheel") || name.eq_ignore_ascii_case("onmousewheel") {
             self.wheel_handler_attribute.set(true);
             self.wants_wheel.set(true);
-            self.wheel_blocking.set(true);
+            self.wheel_blocking.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -746,7 +1192,7 @@ impl DomHost {
         // A new document: what can hear the wheel is learned again, from
         // its handler attributes now and its listeners as they come.
         self.wants_wheel.set(false);
-        self.wheel_blocking.set(false);
+        self.wheel_blocking = Default::default();
         self.wheel_handler_attribute.set(false);
         let mut pending = vec![document.root().clone()];
         while let Some(node) = pending.pop() {
@@ -773,8 +1219,15 @@ impl DomHost {
         self.checked.clear();
         self.submit_requests.clear();
         self.navigation_requests.clear();
+        self.stop_requested = false;
+        self.parser_stopped = false;
+        self.stopped_writes.clear();
+        self.navigation_initiators.clear();
+        self.submit_frames.clear();
+        self.taken_initiators = (None, None);
         self.inserted_scripts.clear();
         self.image_writes.get_mut().clear();
+        self.image_loading.get_mut().clear();
         self.generation
     }
 
@@ -792,7 +1245,50 @@ impl DomHost {
     }
 
     pub(crate) fn take_submit_requests(&mut self) -> Vec<(usize, Option<usize>)> {
+        if !self.submit_requests.is_empty() {
+            self.taken_initiators.1 = std::mem::take(&mut self.submit_frames).pop();
+        }
         std::mem::take(&mut self.submit_requests)
+    }
+
+    /// `window.stop()`: every navigation script asked for and the embedder has not taken (a
+    /// `location` write, a submitted form) is dropped, and the engine is told to stop the load.
+    pub(crate) fn stop_script_navigations(&mut self) {
+        self.navigation_requests.clear();
+        self.navigation_initiators.clear();
+        self.submit_requests.clear();
+        self.submit_frames.clear();
+        self.stop_requested = true;
+        // What was written and has not settled: not only what the engine has yet to take (a
+        // `stop()` from a handler or a timer comes turns after the engine took the write).
+        let mut writes: HashSet<usize> = self.image_writes.get_mut().drain().collect();
+        writes.extend(self.image_loading.get_mut().drain());
+        let mut writes: Vec<usize> = writes.into_iter().collect();
+        writes.sort_unstable();
+        self.stopped_writes.extend(writes);
+    }
+
+    pub(crate) fn take_stopped_writes(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.stopped_writes)
+    }
+
+    pub(crate) fn mark_parser_stopped(&mut self) {
+        self.parser_stopped = true;
+    }
+
+    pub(crate) fn parser_stopped(&self) -> bool {
+        self.parser_stopped
+    }
+
+    pub(crate) fn take_stop_request(&mut self) -> bool {
+        std::mem::take(&mut self.stop_requested)
+    }
+
+    /// The initiators of the requests the last takes took (see `taken_initiators`).
+    pub(crate) fn take_navigation_initiators(
+        &mut self,
+    ) -> (Option<(String, Vec<rustkit_js::ScriptFrame>)>, Option<Vec<rustkit_js::ScriptFrame>>) {
+        std::mem::take(&mut self.taken_initiators)
     }
 
     pub(crate) fn navigation_requested(&self) -> bool {
@@ -800,11 +1296,24 @@ impl DomHost {
     }
 
     pub(crate) fn take_navigation_requests(&mut self) -> Vec<(String, bool)> {
+        if !self.navigation_requests.is_empty() {
+            self.taken_initiators.0 = std::mem::take(&mut self.navigation_initiators).pop();
+        }
         std::mem::take(&mut self.navigation_requests)
     }
 
     pub(crate) fn take_inserted_scripts(&mut self) -> Vec<crate::InsertedScript> {
         std::mem::take(&mut self.inserted_scripts)
+    }
+
+    /// DOM-NODE-TABLE: no detached root is waiting on Rust's hold.
+    pub(crate) fn held_roots_empty(&self) -> bool {
+        self.held_roots.borrow().is_empty()
+    }
+
+    /// DOM-NODE-TABLE: whether the bound document made nodes since the last sweep.
+    pub(crate) fn nursery_pending(&self) -> bool {
+        self.document.as_ref().is_some_and(|d| d.nursery_pending())
     }
 
     fn document_for(&self, generation: &JsValue) -> Option<&Rc<Document>> {
@@ -828,6 +1337,12 @@ impl DomHost {
             return None;
         }
         Some((node.get_attribute("src").map(str::to_string), node.get_attribute("srcset").map(str::to_string)))
+    }
+
+    /// Whether the bound document's media element `node` was made with a `muted`
+    /// attribute (rustkit-dom `Document::default_muted`): its `muted` starts true.
+    pub(crate) fn default_muted(&self, node: usize) -> bool {
+        self.document.as_ref().is_some_and(|d| d.default_muted(NodeId::new(node)))
     }
 
     /// The `sandbox` attribute of the bound document's node `node`, as it
@@ -868,14 +1383,63 @@ impl DomHost {
     }
 }
 
-/// The elements under `scope` in document order, `scope` excluded.
-fn descendant_elements(scope: &Rc<Node>, out: &mut Vec<Rc<Node>>) {
-    for child in scope.children() {
-        if child.is_element() {
+/// The elements under `node` a query asks the matcher about, in document
+/// order, into `out`: all of them while `inside`, else only those under an
+/// element whose id is `anchor`. With `first`, stops at the first match and
+/// answers true.
+fn query_walk(
+    node: &Rc<Node>,
+    anchor: Option<&str>,
+    inside: bool,
+    first: bool,
+    test: &dyn Fn(&Rc<Node>) -> bool,
+    out: &mut Vec<Rc<Node>>,
+) -> bool {
+    for child in node.children() {
+        let element = child.is_element();
+        if element && inside && test(&child) {
             out.push(child.clone());
+            if first {
+                return true;
+            }
         }
-        descendant_elements(&child, out);
+        let child_inside = inside || (element && anchor.is_some_and(|id| has_id_like(&child, id)));
+        if query_walk(&child, anchor, child_inside, first, test, out) {
+            return true;
+        }
     }
+    false
+}
+
+/// The id a selector is anchored to: `#id` then a descendant or child
+/// combinator (`#a p`, `#a > p .b`), so every match is under an element
+/// with that id. None for anything else: a list, a sibling combinator after
+/// the id, a compound with more than the id (`#a.b p`), an escape in it.
+fn query_id_anchor(selector: &str) -> Option<&str> {
+    let s = selector.trim();
+    if s.contains(',') {
+        return None;
+    }
+    let rest = s.strip_prefix('#')?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(rest.len());
+    let (id, after) = rest.split_at(end);
+    if id.is_empty() || id.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let combinator = after.trim_start();
+    if combinator.is_empty() || after.len() == combinator.len() && !combinator.starts_with('>') {
+        return None;
+    }
+    (!combinator.starts_with(['+', '~', '|'])).then_some(id)
+}
+
+/// Does `node`'s id equal `id`, ignoring ASCII case? A superset of what
+/// matches (quirks-mode documents compare ids that way): the matcher still
+/// decides each element.
+fn has_id_like(node: &Rc<Node>, id: &str) -> bool {
+    node.get_attribute("id").is_some_and(|v| v.eq_ignore_ascii_case(id))
 }
 
 /// Is `node` in `document`'s tree? Removed nodes stay in the Document's
@@ -908,6 +1472,11 @@ fn first_with_id(document: &Document, id: &str) -> Option<Rc<Node>> {
 /// or one of its ancestors, climbing from a shadow root to its host, so a
 /// host cannot be inserted into its own shadow tree?
 fn is_host_including_inclusive_ancestor(ancestor: &Rc<Node>, node: &Rc<Node>) -> bool {
+    // A new leaf cannot contain the destination. A childless host
+    // can still contain it through its shadow root.
+    if ancestor.first_child().is_none() && ancestor.shadow_root().is_none() {
+        return ancestor.id == node.id;
+    }
     let mut current = Some(node.clone());
     while let Some(n) = current {
         if n.id == ancestor.id {
@@ -958,17 +1527,17 @@ fn pre_insert(
         other => other,
     };
     // Inserting a fragment inserts its children, in order, and empties it.
-    let nodes = if is_fragment(node) {
-        node.children()
-    } else {
-        vec![node.clone()]
-    };
-    for node in nodes {
+    let insert = |node: Rc<Node>| {
         node.remove_from_parent();
         match &child {
             Some(c) => parent.insert_before(node, c.clone()),
             None => parent.append_child(node),
         }
+    };
+    if is_fragment(node) {
+        node.children().into_iter().for_each(insert);
+    } else {
+        insert(node.clone());
     }
     Ok(())
 }
@@ -1077,9 +1646,10 @@ fn adopt_template_contents(
     }
 }
 
-/// `mutate(gen, op, parentId, nodeId, childId)`: one tree write. Answers
-/// null on success, else the DOMException name to throw.
-fn mutate(host: &DomHost, args: &[JsValue]) -> Result<(), &'static str> {
+/// Whether this insertion can skip the frame hook. The common element
+/// arrives empty or carrying just its text. Fragments need the hook even
+/// after they have emptied into their destination.
+fn mutate(host: &DomHost, args: &[JsValue]) -> Result<bool, &'static str> {
     let (Some(parent), Some(node)) = (host.node_at(args, 2), host.node_at(args, 3)) else {
         return Err("NotFoundError");
     };
@@ -1090,11 +1660,13 @@ fn mutate(host: &DomHost, args: &[JsValue]) -> Result<(), &'static str> {
                 Some(_) => Some(host.node_at(args, 4).ok_or("NotFoundError")?),
             };
             let replacing = matches!(args.get(5), Some(JsValue::Boolean(true)));
-            pre_insert(&parent, &node, child, replacing)
+            pre_insert(&parent, &node, child, replacing)?;
+            Ok(node.tag_name().is_some_and(|tag| !tag.eq_ignore_ascii_case("iframe"))
+                && node.first_child().is_none_or(|c| c.is_text() && c.next_sibling().is_none()))
         }
         Some("remove") if is_child_of(&node, &parent) => {
             node.remove_from_parent();
-            Ok(())
+            Ok(false)
         }
         Some("remove") => Err("NotFoundError"),
         _ => Err("NotSupportedError"),
@@ -1200,6 +1772,13 @@ fn write(host: &DomHost, args: &[JsValue]) -> Result<(JsValue, DomDirty), &'stat
         };
         // A detached node is in no tree, so nothing needs a restyle yet.
         let node = document.create_node(node_type);
+        if let Some(owner_id) = number_arg(args, 3).filter(|n| *n >= 0.0) {
+            if let Some(owner) = document.get_node(NodeId::new(owner_id as usize)) {
+                if matches!(owner.node_type, NodeType::Document) {
+                    node.set_owner(owner.owner_document_id());
+                }
+            }
+        }
         adopt_template_contents(document, &node, &mut host.templates.borrow_mut());
         return Ok((node_id(Some(node)), DomDirty::Clean));
     }
@@ -1232,6 +1811,7 @@ fn write(host: &DomHost, args: &[JsValue]) -> Result<(JsValue, DomDirty), &'stat
                 let in_template = host.templates.borrow().values().any(|content| Rc::ptr_eq(content, &top));
                 if !in_template {
                     host.image_writes.borrow_mut().insert(node.id.raw());
+                    host.image_loading.borrow_mut().insert(node.id.raw());
                 }
             }
             let mut attributes = attributes.clone();
@@ -1375,6 +1955,7 @@ fn write_record(host: &DomHost, args: &[JsValue]) -> Option<MutationRecord> {
         attr,
         old,
         child: None,
+        gap: None,
     };
     match (string_arg(args, 1)?, &node.node_type) {
         ("setAttr" | "removeAttr", NodeType::Element { .. }) => {
@@ -1389,7 +1970,7 @@ fn write_record(host: &DomHost, args: &[JsValue]) -> Option<MutationRecord> {
             } else {
                 name.to_string()
             };
-            let old = matches!(name.as_str(), "class" | "id")
+            let old = matches!(name.as_str(), "class" | "id" | "style")
                 .then(|| node.get_attribute(&name).map(str::to_string))
                 .flatten();
             let kind = match name.as_str() {
@@ -1412,26 +1993,35 @@ fn mutate_records(host: &DomHost, args: &[JsValue]) -> Vec<MutationRecord> {
     let (Some(parent), Some(node)) = (host.node_at(args, 2), host.node_at(args, 3)) else {
         return Vec::new();
     };
-    let record = |parent: usize, child: usize| MutationRecord {
+    let record = |parent: usize, child: usize, gap: Option<Gap>| MutationRecord {
         node: parent,
         kind: MutationKind::ChildList,
         attr: None,
         old: None,
         child: Some(child),
+        gap,
+    };
+    // Where `node` sits now, as the place it leaves: the element before it.
+    let gap = || {
+        let mut at = node.previous_sibling();
+        while let Some(prev) = at.clone().filter(|p| !p.is_element()) {
+            at = prev.previous_sibling();
+        }
+        Some(Gap { after: at.map(|p| p.id.raw()) })
     };
     match string_arg(args, 1) {
         Some("insert") if matches!(node.node_type, NodeType::DocumentFragment) => node
             .children()
             .iter()
-            .map(|c| record(parent.id.raw(), c.id.raw()))
+            .map(|c| record(parent.id.raw(), c.id.raw(), None))
             .collect(),
         Some("insert") => node
             .parent()
-            .map(|old| record(old.id.raw(), node.id.raw()))
+            .map(|old| record(old.id.raw(), node.id.raw(), gap()))
             .into_iter()
-            .chain([record(parent.id.raw(), node.id.raw())])
+            .chain([record(parent.id.raw(), node.id.raw(), None)])
             .collect(),
-        Some("remove") => vec![record(parent.id.raw(), node.id.raw())],
+        Some("remove") => vec![record(parent.id.raw(), node.id.raw(), gap())],
         _ => Vec::new(),
     }
 }
@@ -1549,7 +2139,64 @@ const PAINT_STYLE_PROPERTIES: &[(&str, u8)] = &[
     ("text-decoration-color", crate::LAYER_PAINT),
     ("caret-color", crate::LAYER_PAINT),
     ("opacity", crate::LAYER_PAINT | crate::LAYER_STACKING),
+    // STYLE-PAINT-CHECK: the background longhands draw inside the box they belong to
+    // (`background-attachment` is left out: `fixed` paints against the viewport). An image that
+    // must be fetched (`url(`) is not taken, in the written value or in a custom property's.
+    ("background-image", crate::LAYER_PAINT),
+    ("background-position", crate::LAYER_PAINT),
+    ("background-position-x", crate::LAYER_PAINT),
+    ("background-position-y", crate::LAYER_PAINT),
+    ("background-size", crate::LAYER_PAINT),
+    ("background-repeat", crate::LAYER_PAINT),
+    ("background-origin", crate::LAYER_PAINT),
+    ("background-clip", crate::LAYER_PAINT),
+    ("fill", crate::LAYER_PAINT),
+    ("stroke", crate::LAYER_PAINT),
+    ("stop-color", crate::LAYER_PAINT),
+    ("flood-color", crate::LAYER_PAINT),
+    ("lighting-color", crate::LAYER_PAINT),
 ];
+
+/// STYLE-PAINT-CHECK: the transform properties. A transform moves no box in the layout, but the
+/// rects, hit tests and scroll extents see it (`LAYER_TRANSFORM`); and one that comes or goes
+/// changes what the box establishes (a containing block for fixed and absolute descendants, a
+/// stacking context), so only a change between two transforms is taken.
+const TRANSFORM_STYLE_PROPERTIES: &[&str] = &["transform", "translate", "rotate", "scale", "transform-origin"];
+
+/// STYLE-PAINT-CHECK, the shared check: the read bits of a change of `property` from `old` to
+/// `new` (`None`: not declared) when it moves no box ([`crate::LAYER_PAINT`], with
+/// [`crate::LAYER_STACKING`] for `opacity` and [`crate::LAYER_TRANSFORM`] for a transform), or
+/// `None` when it may. A custom property is not answered here (its uses decide:
+/// `custom_property_uses`). The forced-read path and the engine's own uses of custom properties
+/// ask the same table.
+pub fn paint_property_reads(property: &str, old: Option<&str>, new: Option<&str>) -> Option<u8> {
+    let fetches = |v: Option<&str>| v.is_some_and(|v| v.to_ascii_lowercase().contains("url("));
+    if fetches(old) || fetches(new) {
+        return None;
+    }
+    if TRANSFORM_STYLE_PROPERTIES.contains(&property) {
+        let establishes = |v: Option<&str>| {
+            v.is_some_and(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                !v.is_empty() && v != "none" && !v.contains("var(") && !v.contains("inherit") && !v.contains("unset")
+                    && !v.contains("initial") && !v.contains("revert")
+            })
+        };
+        return (property == "transform-origin" || (establishes(old) && establishes(new)))
+            .then_some(crate::LAYER_TRANSFORM | crate::LAYER_PAINT);
+    }
+    PAINT_STYLE_PROPERTIES.iter().find(|(p, _)| *p == property).map(|(_, bits)| *bits)
+}
+
+/// The read bits of a property that uses a custom property's value (`var(--x)` in its value):
+/// as [`paint_property_reads`], for a value that is a transform on both sides; `None` when it
+/// may move a box (a custom property's own declarations are not asked).
+pub fn var_use_reads(property: &str) -> Option<u8> {
+    match TRANSFORM_STYLE_PROPERTIES.contains(&property) {
+        true => Some(crate::LAYER_TRANSFORM | crate::LAYER_PAINT),
+        false => paint_property_reads(property, None, None),
+    }
+}
 
 /// An inline style's declarations as `name -> value` (names ASCII-lowercased, the last of a name
 /// wins), or `None` when the text holds anything a split on `;` and `:` could misread: a quote, an
@@ -1573,26 +2220,100 @@ fn plain_declarations(text: &str) -> Option<HashMap<String, String>> {
     Some(declarations)
 }
 
+/// Cheap admission check for keeping a layout after repeated measurements.
+/// The engine still checks selector dependencies and the computed styles.
+pub fn inline_size_change(old: Option<&str>, new: Option<&str>) -> bool {
+    let (Some(old), Some(new)) = (plain_declarations(old.unwrap_or("")), plain_declarations(new.unwrap_or(""))) else {
+        return false;
+    };
+    let mut changed = false;
+    for name in old.keys().chain(new.keys()) {
+        if old.get(name) != new.get(name) {
+            if !matches!(name.as_str(), "width" | "height") {
+                return false;
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// The read bits of a write of `node`'s `style` attribute from `old` to `new` (`None`: removed)
 /// when every declaration it adds, removes or changes is a paint property
 /// (`PAINT_STYLE_PROPERTIES`); `None` when one may move a box, or when the page has a rule that
 /// reads the attribute or a `:has()` (`DomHost::style_attr_rules`), through which the write can
 /// change which rules match.
-fn paint_style_reads(host: &DomHost, old: Option<&str>, new: Option<&str>) -> Option<u8> {
-    if host.style_attr_rules.as_ref().is_none_or(|rules| rules()) {
+fn paint_style_reads(host: &DomHost, node: &Rc<Node>, old: Option<&str>, new: Option<&str>) -> Option<u8> {
+    if host.style_attr_rules.as_ref().is_none_or(|rules| rules(node, old, new)) {
         return None;
     }
     let old = plain_declarations(old.unwrap_or(""))?;
     let new = plain_declarations(new.unwrap_or(""))?;
     let mut reads = 0;
     for name in old.keys().chain(new.keys()) {
-        if old.get(name) == new.get(name) {
+        let (was, is) = (old.get(name).map(String::as_str), new.get(name).map(String::as_str));
+        if was == is {
             continue;
         }
-        let (_, bits) = PAINT_STYLE_PROPERTIES.iter().find(|(property, _)| property == name)?;
-        reads |= bits;
+        reads |= match name.starts_with("--") {
+            // STYLE-PAINT-CHECK: a custom property reads as its uses do. One that comes or goes
+            // can turn a `var()` without a fallback invalid, and a transform then `none`.
+            true => {
+                let probe = host.custom_property_uses.as_ref()?;
+                let uses = probe(node, name)?;
+                let fetches = |v: Option<&str>| v.is_some_and(|v| v.to_ascii_lowercase().contains("url("));
+                // A transform use is inside a transform function (a whole-value use moves boxes:
+                // `custom_property_uses`). There the value stays valid, and the transform a
+                // transform, when both sides are one number of the same unit; `none`, a keyword or
+                // a change of unit can make it invalid, so `none`, and the box stops establishing
+                // a containing block.
+                if fetches(was) || fetches(is) || (uses & crate::LAYER_TRANSFORM != 0 && !same_numeric_kind(was, is)) {
+                    return None;
+                }
+                // The computed style sees the value, used or not.
+                uses | crate::LAYER_PAINT
+            }
+            false => paint_property_reads(name, was, is)?,
+        };
     }
     (reads != 0).then_some(reads)
+}
+
+/// Both values one number with the same unit (`1.2` and `0.5`, `10px` and `-3px`).
+fn same_numeric_kind(was: Option<&str>, is: Option<&str>) -> bool {
+    fn unit(v: &str) -> Option<String> {
+        let v = v.trim();
+        let digits = v.trim_start_matches(['+', '-']);
+        let rest = digits.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        if rest.len() == digits.len() || digits.matches('.').count() > 1 {
+            return None;
+        }
+        let unit = rest.to_ascii_lowercase();
+        (unit.is_empty() || unit == "%" || unit.chars().all(|c| c.is_ascii_alphabetic())).then_some(unit)
+    }
+    match (was.and_then(unit), is.and_then(unit)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// C2X-ROOT-CLASS-PAINT: whether a write of an element's `class` from `old` to `new` (`None`:
+/// removed) changes only classes whose rules declare colours only (`DomHost::paint_classes`), so
+/// no box moves. A write that changes no class is not one (it marks nothing anyway).
+fn paint_class_write(host: &DomHost, old: Option<&str>, new: Option<&str>) -> bool {
+    let Some(paint) = host.paint_classes.as_ref() else {
+        return false;
+    };
+    // Shadow trees' sheets and `:host-context()` are outside the engine's index.
+    if host.document.as_ref().is_none_or(|d| d.has_shadow_roots()) {
+        return false;
+    }
+    fn split(v: Option<&str>) -> std::collections::HashSet<&str> {
+        v.unwrap_or("").split_ascii_whitespace().collect()
+    }
+    let (before, after) = (split(old), split(new));
+    let mut changed = before.symmetric_difference(&after).peekable();
+    changed.peek().is_some() && changed.all(|class| paint(class))
 }
 
 /// Elements a write under or to which may change something outside its
@@ -1607,7 +2328,7 @@ const UNSEEN_DENIED: &[&str] = &[
 ];
 
 /// In the document, a shadow tree's nodes through their host.
-fn rendered_connected(node: &Rc<Node>, document: &Document) -> bool {
+pub(super) fn rendered_connected(node: &Rc<Node>, document: &Document) -> bool {
     let root = document.root().id;
     let mut current = Some(node.clone());
     while let Some(n) = current {
@@ -1634,6 +2355,15 @@ fn under_hidden(host: &DomHost, container: &Rc<Node>, dirty: &crate::DirtyMark) 
     {
         return false;
     }
+    // #1670 R1: while the view holds a hidden subtree's style note (the last
+    // build walked, or a restyle kept notes from an earlier walk), a write
+    // here can make a note a read would find stale; the write must reach the
+    // next read. With no note held a read styles them afresh
+    // (`style_hidden_if_unstyled`), so LAT7 keeps its saving on pages that
+    // never read a hidden style.
+    if host.hidden_styles.as_ref().is_some_and(|h| h.walked.get() || h.held.get()) {
+        return false;
+    }
     if host.document.as_ref().is_none_or(|d| d.has_shadow_roots()) {
         return false;
     }
@@ -1648,16 +2378,23 @@ fn under_hidden(host: &DomHost, container: &Rc<Node>, dirty: &crate::DirtyMark) 
         return false;
     }
     // A box of its own: shown.
-    if host.computed_of(container.id.raw()).is_some_and(|l| !display_none(&l)) {
+    if host.geometry.contains_key(&container.id.raw()) {
         return false;
     }
+    // Up to the first ancestor with a box (shown) or computed `display:
+    // none` (hidden). A box-less ancestor in between is styled but not
+    // decisive: `display: contents`, a dropped empty box, or (YAHOO-Y1)
+    // an element under the hidden one, which now publishes its own style.
     let mut up = container.parent();
     while let Some(n) = up {
         if !plain(&n) {
             return false;
         }
-        if let Some(lines) = host.computed_of(n.id.raw()) {
-            return display_none(&lines);
+        if host.geometry.contains_key(&n.id.raw()) {
+            return false;
+        }
+        if host.computed_of(n.id.raw()).is_some_and(|l| display_none(&l)) {
+            return true;
         }
         up = n.parent();
     }
@@ -1690,16 +2427,50 @@ fn write_reach(host: &DomHost, args: &[JsValue], dirty: &crate::DirtyMark) -> (R
     let container = if node.is_element() { Some(node.clone()) } else { node.parent() };
     match container {
         Some(c) if under_hidden(host, &c, dirty) => (Reach::Unseen, cause),
+        _ if cause == "class" && is_html_element(&node) => {
+            let new = (op == "setAttr").then(|| string_arg(args, 4).unwrap_or(""));
+            let old = node.get_attribute("class");
+            match paint_class_write(host, old.as_deref(), new) {
+                true => (Reach::Paint(crate::LAYER_PAINT), cause),
+                false => (Reach::Seen, cause),
+            }
+        }
         _ if cause == "style" && is_html_element(&node) => {
             let new = (op == "setAttr").then(|| string_arg(args, 4).unwrap_or(""));
             let old = node.get_attribute("style");
-            match paint_style_reads(host, old.as_deref(), new) {
+            match paint_style_reads(host, &node, old.as_deref(), new) {
                 Some(reads) => (Reach::Paint(reads), cause),
                 None => (Reach::Seen, cause),
             }
         }
+        _ if cause == "attribute" && unread_metadata_attribute(host, &node, document, args) => (Reach::Unseen, cause),
         _ => (Reach::Seen, cause),
     }
+}
+
+/// CNN-REPLAY-30S: whether a `data-*` attribute write on `node` changes no style: no rule of the
+/// document's sheets reads the name (`DomHost::attr_rules`). A `data-*` attribute has no
+/// presentational hint and no user-agent rule, so only the page's rules can read it. A document
+/// with shadow roots is left out (a shadow tree's `:host([..])`, `::slotted([..])` or
+/// `:host-context([..])` can read a light-tree element's attribute, and the probe knows the
+/// document's sheets only). cnn marks each article link `data-zion-processed` and then reads its
+/// `innerText`: every write forced a whole-page build.
+fn unread_metadata_attribute(host: &DomHost, node: &Rc<Node>, document: &Document, args: &[JsValue]) -> bool {
+    let Some(name) = string_arg(args, 3).map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    if !node.is_element() || document.has_shadow_roots() {
+        return false;
+    }
+    // The accessibility tree observes ARIA independently of geometry.
+    // Do not leave a pending layout for the next observer's rect read.
+    if !name.starts_with("data-")
+        && !(name.starts_with("aria-") && is_in_html_content(node)
+            && node.get_attribute("style").is_none_or(|s| !s.contains(['(', '\\'])))
+    {
+        return false;
+    }
+    host.attr_rules.as_ref().is_some_and(|reads| !reads(&name))
 }
 
 /// `write_reach` for a `mutate` op: an insert of a node from no document
@@ -1730,6 +2501,24 @@ fn mutate_reach(host: &DomHost, args: &[JsValue], dirty: &crate::DirtyMark) -> (
 /// `__rustkit_dom_write(gen, op, id, a, b)`: the write, its mutation record, its trace and its dirty
 /// mark. A string answer is the DOMException name to throw. The inline style's native write
 /// (`__rustkit_style_write`) takes this same path.
+/// Push a [`MutationKind::Tree`] record on `shadow_host` (#2950), when the page has a log.
+pub(super) fn log_tree(host: &DomHost, shadow_host: &Rc<Node>) -> crate::Logged {
+    match host.mutation_log.as_ref() {
+        Some(log) => {
+            log.borrow_mut().push(MutationRecord {
+                node: shadow_host.id.raw() as usize,
+                kind: MutationKind::Tree,
+                attr: None,
+                old: None,
+                child: None,
+                gap: None,
+            });
+            crate::Logged::Yes
+        }
+        None => crate::Logged::No,
+    }
+}
+
 fn dom_write(
     h: &SharedDomHost,
     d: &crate::DirtyMark,
@@ -1737,9 +2526,10 @@ fn dom_write(
     l: &RefCell<MutationLog>,
     args: &[JsValue],
 ) -> JsValue {
-    let record = write_record(&h.borrow(), args);
-    let (reach, cause) = write_reach(&h.borrow(), args, d);
-    match write(&h.borrow(), args) {
+    let host = h.borrow();
+    let record = write_record(&host, args);
+    let (reach, cause) = write_reach(&host, args, d);
+    match write(&host, args) {
         Ok((result, bucket)) => {
             let logged = match record.filter(|_| bucket != DomDirty::Clean) {
                 Some(record) => {
@@ -1748,8 +2538,8 @@ fn dom_write(
                 }
                 None => crate::Logged::No,
             };
-            trace_dirty(&h.borrow(), args, bucket);
-            note_mutation(m, bucket, write_kind(args), || node_label(&h.borrow(), args, 2));
+            trace_dirty(&host, args, bucket);
+            note_mutation(m, bucket, write_kind(args), || node_label(&host, args, 2));
             reach.mark(d, bucket, cause, logged);
             result
         }
@@ -1778,6 +2568,7 @@ fn control_record(node: usize, attr: Option<&str>) -> MutationRecord {
         attr: attr.map(str::to_string),
         old: None,
         child: None,
+        gap: None,
     }
 }
 
@@ -1848,14 +2639,29 @@ fn control_checked(host: &mut DomHost, args: &[JsValue]) -> DomDirty {
     DomDirty::Style
 }
 
+/// `indeterminate(gen, id, v)`: a checkbox's `indeterminate` property became `v` (HTML §4.10.5.1.15). Script keeps
+/// the state. The engine takes it with the checkedness writes, under [`INDETERMINATE_KEY_BIT`] so one side table
+/// (its fingerprint, snapshots and per-document clear) carries both.
+fn control_indeterminate(host: &mut DomHost, args: &[JsValue]) -> DomDirty {
+    let Some(node) = host.node(args) else {
+        return DomDirty::Clean;
+    };
+    let on = matches!(args.get(2), Some(JsValue::Boolean(true)));
+    host.checked_writes.push((node.id.raw() | INDETERMINATE_KEY_BIT, Some(on)));
+    // Script queries (`matches`, `querySelector`) read the same table.
+    host.checked.insert(node.id.raw() | INDETERMINATE_KEY_BIT, on);
+    DomDirty::Style
+}
+
 /// `submit(gen, form, submitter)`: the form's `submit` event ran and no
 /// listener cancelled it. The engine builds the submission and navigates.
-fn form_submit(host: &mut DomHost, args: &[JsValue]) {
+fn form_submit(host: &mut DomHost, args: &[JsValue], frames: Vec<rustkit_js::ScriptFrame>) {
     let Some(form) = host.node(args) else {
         return;
     };
     let submitter = host.node_at(args, 2).map(|n| n.id.raw());
     host.submit_requests.push((form.id.raw(), submitter));
+    host.submit_frames.push(frames);
 }
 
 /// DOM §4.4 "clone a node": a detached copy with fresh NodeIds, its
@@ -1882,6 +2688,18 @@ fn clone_node(
         templates.insert(copy.id.raw(), content);
     }
     copy
+}
+
+/// DOM-NODE-TABLE: what a wrapper's native handle owns: a pin on its node in the document (by
+/// id, so it follows `replace_node_data`'s swap), released when the wrapper is collected.
+struct NodeHandle(std::rc::Weak<Document>, rustkit_dom::NodeId);
+
+impl Drop for NodeHandle {
+    fn drop(&mut self) {
+        if let Some(document) = self.0.upgrade() {
+            document.unpin(self.1);
+        }
+    }
 }
 
 fn node_id(node: Option<Rc<Node>>) -> JsValue {
@@ -2164,6 +2982,36 @@ fn node_info(
         // web_cssom.js: the lifetime of a <style>'s sheet (new children or
         // a move make a new one); a sheet's `disabled` belongs to one.
         "sheetGen" => JsValue::Number(node.sheet_generation() as f64),
+        // web_forms.js: the generation of what can move a form control
+        // (`rustkit_dom::form_generation`), for `form.elements`' cached walk.
+        "formGen" => JsValue::Number(rustkit_dom::form_generation() as f64),
+        // web_forms.js: whether any element in the node's tree has a `form` attribute
+        // (a control naming its form by id), so `form.elements` walks the document only
+        // then. A native walk: the page's selector matcher is not needed for it.
+        "anyFormAttr" => {
+            let mut root = node.clone();
+            while let Some(parent) = root.parent() {
+                root = parent;
+            }
+            let mut stack = vec![root];
+            let mut any = false;
+            while let Some(n) = stack.pop() {
+                if n.get_attribute("form").is_some() {
+                    any = true;
+                    break;
+                }
+                stack.extend(n.children());
+            }
+            JsValue::Boolean(any)
+        }
+        // web_cssom.js: a `<link>`'s loaded sheet (LINK-STYLESHEET-CSSRULES):
+        // its number, 0 for none, then its text, null when the sheet is
+        // another origin's.
+        "linkSheet" => JsValue::Number(page.and_then(|d| d.link_sheet(node)).map_or(0.0, |(serial, _)| serial as f64)),
+        "linkSheetText" => match page.and_then(|d| d.link_sheet(node)) {
+            Some((_, Some(text))) => JsValue::String(text.to_string()),
+            _ => JsValue::Null,
+        },
         "first" => node_id(node.first_child()),
         "last" => node_id(node.last_child()),
         "next" => node_id(node.next_sibling()),
@@ -2205,6 +3053,7 @@ pub(crate) fn install(
     mutations: &Rc<RefCell<ScriptMutations>>,
     log: &Rc<RefCell<MutationLog>>,
 ) -> Result<(), JsError> {
+    host.borrow_mut().mutation_log = Some(log.clone());
     // `__rustkit_dom_resolve(base, relative)`: the absolute URL `relative`
     // names against `base`, or null when either does not parse. Backs the
     // URL-reflecting attributes (`script.src`).
@@ -2219,6 +3068,126 @@ pub(crate) fn install(
                 Ok(u) => JsValue::String(u.to_string()),
                 Err(_) => JsValue::Null,
             }
+        }),
+    )?;
+
+    // DOM-NODE-TABLE. `__rustkit_dom_handle(gen, id)`: the native handle a wrapper keeps, which
+    // holds its node alive while the wrapper lives (the node table holds nodes weakly).
+    let h = host.clone();
+    runtime.register_handle_function(
+        "__rustkit_dom_handle",
+        2,
+        Box::new(move |args| {
+            let host = h.borrow();
+            let node = host.node(args)?;
+            let document = host.document.as_ref()?;
+            if !document.pin(node.id) {
+                return None;
+            }
+            node.set_wrapped();
+            Some(Box::new(NodeHandle(Rc::downgrade(document), node.id)))
+        }),
+    )?;
+    // `__rustkit_dom_sweep(gen, cache, tokens, slot, existing)`: moves the wrappers of each
+    // detached tree of this document that only script holds into the tree's token (see
+    // `JsRuntime::register_group_function`; the token's handle pins the root). Answers the new
+    // tokens as `[root, token, ...]`. A root something in Rust holds (template content, an
+    // engine reference) is kept for the next sweep.
+    let h = host.clone();
+    runtime.register_group_function(
+        "__rustkit_dom_sweep",
+        5,
+        Box::new(move |args| {
+            let host = h.borrow();
+            let Some(document) = args.first().and_then(|g| host.document_for(g)) else {
+                return Vec::new();
+            };
+            // The turn's new nodes have their wrappers (or tree) by now; the nursery lets go of
+            // them, and the ones still without a parent are detached roots.
+            let made = document.take_nursery();
+            let mut candidates = rustkit_dom::take_detached();
+            let mut seen: std::collections::HashSet<*const Node> =
+                candidates.iter().map(|(n, _)| Rc::as_ptr(n)).collect();
+            for node in &made {
+                // A node whose data was replaced since it was made is no longer the one its id
+                // names (`replace_node_data` put the new `Rc` in the nursery too): let it go.
+                let current = document.get_node(node.id).is_some_and(|n| Rc::ptr_eq(&n, node));
+                if current && node.parent().is_none() && seen.insert(Rc::as_ptr(node)) {
+                    candidates.push((node.clone(), 0));
+                }
+            }
+            drop(made);
+            for root in host.held_roots.borrow_mut().drain(..).filter_map(|w| w.upgrade()) {
+                if seen.insert(Rc::as_ptr(&root)) {
+                    candidates.push((root, 0));
+                }
+            }
+            let (mut out, mut foreign, mut held) = (Vec::new(), Vec::new(), Vec::new());
+            for (root, passes) in candidates {
+                let ours = document.get_node(root.id).is_some_and(|n| Rc::ptr_eq(&n, &root));
+                if !ours {
+                    foreign.push((root, passes));
+                    continue;
+                }
+                if root.parent().is_some()
+                    || root.shadow_host().is_some()
+                    || matches!(root.node_type, NodeType::Document)
+                {
+                    continue;
+                }
+                let ids = root.wrapped_ids();
+                if ids.is_empty() {
+                    continue;
+                }
+                // Held from Rust, or holding a node with pending activity (an image whose load
+                // is out, or whose `src` write the engine has not taken yet): strong, and looked
+                // at again at the next sweep.
+                let loading = || {
+                    let writes = host.image_writes.borrow();
+                    document.tree_holds_any(&root, writes.iter().map(|&raw| NodeId::new(raw)))
+                };
+                if document.held_from_rust(&root) > 0 || document.tree_has_busy(&root) || loading() {
+                    held.push(Rc::downgrade(&root));
+                    continue;
+                }
+                // The token's handle pins the root, whose tree holds the rest.
+                if !document.pin(root.id) {
+                    continue;
+                }
+                out.push(rustkit_js::HandleGroup {
+                    key: root.id.raw() as u32,
+                    members: ids.iter().map(|i| i.raw() as u32).collect(),
+                    payload: Box::new(NodeHandle(Rc::downgrade(document), root.id)),
+                });
+            }
+            // Another document's roots wait for its own sweep.
+            for (root, passes) in &foreign {
+                rustkit_dom::pass_detached(root, *passes);
+            }
+            host.held_roots.borrow_mut().extend(held);
+            out
+        }),
+    )?;
+    // `__rustkit_dom_tree_root(gen, id)`: the root of the detached tree the node is in, or -1.
+    let h = host.clone();
+    runtime.register_host_function(
+        "__rustkit_dom_tree_root",
+        2,
+        Box::new(move |args| {
+            let node = h.borrow().node(args);
+            JsValue::Number(node.and_then(|n| n.detached_root()).map_or(-1.0, |r| r.id.raw() as f64))
+        }),
+    )?;
+    // `__rustkit_dom_note_detached(gen, id)`: look at this detached root again at the next sweep.
+    let h = host.clone();
+    runtime.register_host_function(
+        "__rustkit_dom_note_detached",
+        2,
+        Box::new(move |args| {
+            if let Some(node) = h.borrow().node(args) {
+                rustkit_dom::note_detached(&node);
+            }
+            JsValue::Undefined
         }),
     )?;
 
@@ -2282,8 +3251,17 @@ pub(crate) fn install(
                 return JsValue::Null;
             };
             let arg = string_arg(args, 3).unwrap_or("");
-            if let (Some("selector"), Some(matcher)) = (string_arg(args, 2), host.matcher.as_ref())
+            // Whether the injected selector matcher is set (web_frames.js: a detached scope is queried
+            // only with one; without it the query below walks the document).
+            if string_arg(args, 2) == Some("hasMatcher") {
+                return JsValue::Boolean(host.matcher.is_some());
+            }
+            if let (Some(kind @ ("selector" | "selector1")), Some(matcher)) =
+                (string_arg(args, 2), host.matcher.as_ref())
             {
+                // One query: the matcher may share what it derives from the tree between the
+                // elements it is asked about, and nothing past it (NODE-MATCHES-NO-COPY).
+                let _query = rustkit_dom::QueryScope::enter();
                 // The scope itself decides validity, so an invalid selector
                 // throws even where nothing could match. Matching reads each
                 // element's whole ancestor chain, so `.outer p` scoped to
@@ -2291,9 +3269,18 @@ pub(crate) fn install(
                 if matcher(&scope, arg, &host.checked).is_none() {
                     return JsValue::Boolean(false);
                 }
-                let mut all = Vec::new();
-                descendant_elements(&scope, &mut all);
-                return id_list(all.into_iter().filter(|n| matcher(n, arg, &host.checked) == Some(true)));
+                // QUERY-SCOPE: `selector1` (querySelector) stops at the first
+                // match, and a selector led by `#id` and a descendant or
+                // child combinator is asked only about elements under an
+                // element with that id (one above the scope covers it all).
+                let anchor = query_id_anchor(arg);
+                let inside = anchor.is_some_and(|id| {
+                    std::iter::successors(Some(scope.clone()), |n| n.parent()).any(|n| has_id_like(&n, id))
+                });
+                let mut found = Vec::new();
+                let test = |n: &Rc<Node>| matcher(n, arg, &host.checked) == Some(true);
+                query_walk(&scope, anchor, anchor.is_none() || inside, kind == "selector1", &test, &mut found);
+                return id_list(found.into_iter());
             }
             // HTML §7.2.2.3 named access on the Window object: the elements
             // whose id is `arg`, or whose name is `arg` on an embed, form,
@@ -2308,22 +3295,37 @@ pub(crate) fn install(
                 if arg.is_empty() {
                     return JsValue::String(String::new());
                 }
-                let (mut all, mut frame) = (Vec::new(), false);
-                document.traverse(|n| {
-                    let Some(tag) = n.tag_name() else { return };
-                    let is = |names: &[&str]| names.iter().any(|k| tag.eq_ignore_ascii_case(k));
-                    if n.get_attribute("id") == Some(arg)
-                        || (n.get_attribute("name") == Some(arg) && is(&["embed", "form", "img", "object"]))
-                    {
-                        all.push(n.clone());
-                    } else if n.get_attribute("name") == Some(arg) && is(&["iframe", "frame"]) {
-                        frame = true;
-                    }
-                });
+                let (all, frame) = named_lookup(document, arg);
                 if all.is_empty() && frame {
                     return JsValue::String("frame".into());
                 }
                 return id_list(all.into_iter().filter(|n| is_connected(n, document)));
+            }
+            // A scope the bound document's walk does not reach (a flat frame's document, whose
+            // nodes sit apart from the root's tree) is searched through its own subtree: the
+            // walk below would find the root's elements and drop them all as not under it.
+            // IFRAME-BLANK-DOC-HEAD.
+            if matches!(string_arg(args, 2), Some("tag" | "class")) && !is_connected(&scope, document) {
+                let tag = string_arg(args, 2) == Some("tag");
+                let mut under = Vec::new();
+                let mut stack: Vec<Rc<Node>> = scope.children().into_iter().rev().collect();
+                while let Some(n) = stack.pop() {
+                    stack.extend(n.children().into_iter().rev());
+                    let hit = n.is_element()
+                        && if tag {
+                            arg == "*" || n.tag_name().is_some_and(|t| t.eq_ignore_ascii_case(arg))
+                        } else {
+                            // Every token of `arg` (Chrome: 'x y' needs both; none matches nothing).
+                            let wanted: Vec<&str> = arg.split_whitespace().collect();
+                            !wanted.is_empty()
+                                && n.get_attribute("class")
+                                    .is_some_and(|c| wanted.iter().all(|w| c.split_whitespace().any(|cls| cls == *w)))
+                        };
+                    if hit {
+                        under.push(n);
+                    }
+                }
+                return id_list(under.into_iter());
             }
             let found = match string_arg(args, 2) {
                 Some("tag") if arg == "*" => {
@@ -2337,7 +3339,7 @@ pub(crate) fn install(
                 }
                 Some("tag") => document.get_elements_by_tag_name(arg),
                 Some("class") => document.get_elements_by_class_name(arg),
-                Some("selector") => QuerySelector::select(document, arg),
+                Some("selector" | "selector1") => QuerySelector::select(document, arg),
                 _ => return JsValue::Null,
             };
             if scope.id == document.root().id {
@@ -2360,6 +3362,7 @@ pub(crate) fn install(
             let (Some(node), Some(selector)) = (host.node(args), string_arg(args, 2)) else {
                 return JsValue::Null;
             };
+            let _query = rustkit_dom::QueryScope::enter();
             let matched = match (&host.matcher, &host.document) {
                 (Some(matcher), _) => matcher(&node, selector, &host.checked),
                 (None, Some(document)) => Some(
@@ -2393,7 +3396,7 @@ pub(crate) fn install(
                 None => (None, None),
             };
             let read = match (field, why) {
-                (Some("geom"), Some("offset")) => Some("offset"),
+                (Some("offsetWidth" | "offsetHeight"), _) | (Some("geom"), Some("offset")) => Some("offset"),
                 (Some("geom"), Some("client")) => Some("client"),
                 (Some("geom"), Some("scroll_size")) => Some("scroll_size"),
                 (Some("geom"), _) => Some("rect"),
@@ -2401,29 +3404,103 @@ pub(crate) fn install(
                 (Some("computed"), _) => Some("computed_style"),
                 (Some("scroll"), _) => Some("element_scroll"),
                 (Some("scrollChain"), _) => Some("scroll_chain"),
-                (Some("innerText"), _) => Some("inner_text"),
                 _ => None,
             };
+            // REBUILD-AUDIT-READS: reads of computed style alone style the DOM without laying it
+            // out: `cstyle` (a property outside `getComputedStyle`'s layout-dependent set) and
+            // `innerText` (it reads `display`, `visibility` and `white-space`, never a box). An
+            // element in no document is in no build: nothing to bring up to date.
+            let style_read = match field {
+                Some("cstyle") => Some("computed_style"),
+                Some("innerText") => Some("inner_text"),
+                _ => None,
+            };
+            if let Some(read) = style_read {
+                let (in_document, node) = {
+                    let mut host = h.borrow_mut();
+                    let node = host.node(args);
+                    host.forced_read_node = node.as_ref().map(|n| n.id.raw());
+                    (node.as_ref().is_some_and(|n| host.in_bound_document(n)), node)
+                };
+                if in_document {
+                    let scope = StyleScope { node, subtree: read == "inner_text" };
+                    DomHost::ensure_fresh_style(&h, &d, read, &scope);
+                }
+                let mut host = h.borrow_mut();
+                host.forced_read_node = None;
+                // Read from the last layout: built from its source as a layout read builds it (a
+                // layout published with its styles in the source has them only then).
+                if !d.style_fresh() {
+                    host.ensure_geometry();
+                }
+            }
             if let Some(read) = read {
                 // LAT22 probe: which element the read is of.
-                {
-                    let mut host = h.borrow_mut();
-                    host.forced_read_node = host.node(args).map(|n| n.id.raw());
+                let node = h.borrow().node(args).map(|n| n.id.raw());
+                h.borrow_mut().forced_read_node = node;
+                // The force consumes the probe, so retain the requesting node locally.
+                DomHost::force_layout_if_written(&h, &d, read);
+                let mut host = h.borrow_mut();
+                host.forced_read_node = None;
+                if matches!(field, Some("offsetWidth" | "offsetHeight")) {
+                    // A synchronous flush still runs above. A known single
+                    // box needs neither the scroller chain nor fragment unions.
+                    if let Some((id, width, height)) = host.geometry_source.as_ref().and_then(|p| p.offset_size) {
+                        if node == Some(id) {
+                            let size = if field == Some("offsetWidth") { width } else { height };
+                            return JsValue::Number(size as f64);
+                        }
+                    }
                 }
-                DomHost::ensure_fresh_geometry(&h, &d, read);
-                h.borrow_mut().forced_read_node = None;
+                host.ensure_geometry();
             }
+            match field {
+                Some("computed") => DomHost::style_hidden_if_unstyled(&h, &d, args, false),
+                Some("cstyle") => DomHost::style_hidden_if_unstyled(&h, &d, args, true),
+                _ => {}
+            }
+            let fresh = d.style_fresh();
             let host = h.borrow();
             match (host.node(args), field) {
-                (Some(_), Some("stale")) => {
-                    JsValue::String(if d.written_since_layout() { "1".into() } else { String::new() })
+                // DOM-NODE-TABLE: the bindings make a wrapper for this node. Its type, plus 256
+                // when the node is not in the bound document's tree (detached, or another
+                // document's): only such a wrapper needs a handle of its own.
+                (Some(node), Some("wrap")) => {
+                    node.set_wrapped();
+                    let mut top = node.clone();
+                    while let Some(up) = top.parent().or_else(|| top.shadow_host()) {
+                        top = up;
+                    }
+                    let in_page = host.document.as_ref().is_some_and(|d| Rc::ptr_eq(d.root(), &top));
+                    let JsValue::Number(t) = node_info(&node, "type", &host.templates.borrow(), None) else {
+                        return JsValue::Null;
+                    };
+                    JsValue::Number(if in_page { t } else { t + 256.0 })
                 }
+                // `stale:style`: for the rows a read of style alone took (`cstyle`), which a
+                // style-only build since the write brought up to date.
+                (Some(_), Some("stale")) => {
+                    let stale = d.written_since_layout() && !(why == Some("style") && fresh);
+                    JsValue::String(if stale { "1".into() } else { String::new() })
+                }
+                // `laidout` without bringing anything up to date (a read of style alone).
+                (Some(_), Some("haslayout")) => {
+                    let laid = !host.geometry.is_empty() || host.geometry_source.is_some();
+                    JsValue::String(if laid { "1".into() } else { String::new() })
+                }
+                (Some(node), Some("cstyle")) => JsValue::String(host.style_of(fresh, node.id.raw()).unwrap_or_default()),
                 (Some(_), Some("laidout")) => {
                     JsValue::String(if host.geometry.is_empty() { String::new() } else { "1".into() })
                 }
                 (Some(node), Some("computed")) => JsValue::String(
                     host.computed_of(node.id.raw()).unwrap_or_default(),
                 ),
+                (Some(node), Some("offsetWidth" | "offsetHeight")) => {
+                    let value = host.geometry.get(&node.id.raw()).map_or(0.0, |g| {
+                        if field == Some("offsetWidth") { g.width } else { g.height }
+                    });
+                    JsValue::Number(value as f64)
+                }
                 (Some(node), Some("geom")) => match host.geometry.get(&node.id.raw()) {
                     Some(g) => {
                         // A non-finite edge would make getBoundingClientRect
@@ -2482,7 +3559,7 @@ pub(crate) fn install(
                 },
                 (Some(node), Some("innerText")) if node.is_element() => {
                     let style = |n: &rustkit_dom::Node| {
-                        host.computed_of(n.id.raw()).and_then(|l| inner_text::Computed::from_lines(&l))
+                        host.style_of(fresh, n.id.raw()).and_then(|l| inner_text::Computed::from_lines(&l))
                     };
                     JsValue::String(inner_text::inner_text(&node, &style))
                 }
@@ -2558,6 +3635,7 @@ pub(crate) fn install(
                     attr: None,
                     old: None,
                     child: None,
+                    gap: None,
                 });
             }
             JsValue::Undefined
@@ -2665,7 +3743,7 @@ pub(crate) fn install(
             let host = h.borrow();
             let attribute = host.wheel_handler_attribute.get();
             host.wants_wheel.set(matches!(args.first(), Some(JsValue::Boolean(true))) || attribute);
-            host.wheel_blocking.set(matches!(args.get(1), Some(JsValue::Boolean(true))) || attribute);
+            host.wheel_blocking.store(matches!(args.get(1), Some(JsValue::Boolean(true))) || attribute, std::sync::atomic::Ordering::Release);
             JsValue::Null
         }),
     )?;
@@ -2800,25 +3878,26 @@ pub(crate) fn install(
         "__rustkit_dom_mutate",
         5,
         Box::new(move |args| {
-            let records = mutate_records(&h.borrow(), args);
-            let (reach, cause) = mutate_reach(&h.borrow(), args, &d);
-            match mutate(&h.borrow(), args) {
-            Ok(()) => {
-                let logged = if records.is_empty() { crate::Logged::No } else { crate::Logged::Yes };
-                let mut log = l.borrow_mut();
-                for record in records {
-                    log.push(record);
+            let host = h.borrow();
+            let records = mutate_records(&host, args);
+            let (reach, cause) = mutate_reach(&host, args, &d);
+            match mutate(&host, args) {
+                Ok(no_frames) => {
+                    let logged = if records.is_empty() { crate::Logged::No } else { crate::Logged::Yes };
+                    let mut log = l.borrow_mut();
+                    for record in records {
+                        log.push(record);
+                    }
+                    drop(log);
+                    trace_dirty(&host, args, DomDirty::Style);
+                    note_mutation(&m, DomDirty::Style, MutationKind::ChildList, || {
+                        node_label(&host, args, 2)
+                    });
+                    // Pin §3.3: a structure insert/remove/move restyles.
+                    reach.mark(&d, DomDirty::Style, cause, logged);
+                    JsValue::Boolean(no_frames)
                 }
-                drop(log);
-                trace_dirty(&h.borrow(), args, DomDirty::Style);
-                note_mutation(&m, DomDirty::Style, MutationKind::ChildList, || {
-                    node_label(&h.borrow(), args, 2)
-                });
-                // Pin §3.3: a structure insert/remove/move restyles.
-                reach.mark(&d, DomDirty::Style, cause, logged);
-                JsValue::Null
-            }
-            Err(name) => JsValue::String(name.to_string()),
+                Err(name) => JsValue::String(name.to_string()),
             }
         }),
     )?;
@@ -2963,6 +4042,28 @@ pub(crate) fn install(
     let m = mutations.clone();
     let l = log.clone();
     runtime.register_host_function(
+        "__rustkit_dom_indeterminate",
+        3,
+        Box::new(move |args| {
+            let bucket = control_indeterminate(&mut h.borrow_mut(), args);
+            let mut logged = crate::Logged::No;
+            if let Some(node) = h.borrow().node(args).filter(|_| bucket != DomDirty::Clean) {
+                l.borrow_mut().push(control_record(node.id.raw(), Some("indeterminate")));
+                logged = crate::Logged::Yes;
+            }
+            note_mutation(&m, bucket, MutationKind::FormValue, || {
+                node_label(&h.borrow(), args, 1)
+            });
+            d.mark(bucket, "form", logged);
+            JsValue::Null
+        }),
+    )?;
+
+    let h = host.clone();
+    let d = dirty.clone();
+    let m = mutations.clone();
+    let l = log.clone();
+    runtime.register_host_function(
         "__rustkit_dom_checked",
         3,
         Box::new(move |args| {
@@ -2980,27 +4081,48 @@ pub(crate) fn install(
         }),
     )?;
 
+    // With the page's frames that made the request, for the embedder's log
+    // (NAV-FORMS): submissions and navigations are rare, so the walk is cheap.
     let h = host.clone();
-    runtime.register_host_function(
+    runtime.register_host_function_with_stack(
         "__rustkit_dom_submit",
         3,
-        Box::new(move |args| {
-            form_submit(&mut h.borrow_mut(), args);
+        Box::new(move |args, frames| {
+            form_submit(&mut h.borrow_mut(), args, frames);
             JsValue::Null
         }),
     )?;
 
-    // `navigate(url, replace)`: script asked for another document at this
-    // absolute URL, replacing the current history entry or not. Nothing
-    // navigates here; the embedder takes the request.
+    // `stop()`: window.stop(). Nothing is loading here; the engine takes the flag.
     let h = host.clone();
     runtime.register_host_function(
+        "__rustkit_dom_stop",
+        0,
+        Box::new(move |_args| {
+            h.borrow_mut().stop_script_navigations();
+            JsValue::Null
+        }),
+    )?;
+
+    // `navigate(url, replace, kind)`: script asked for another document at this
+    // absolute URL, replacing the current history entry or not; `kind` says what
+    // asked (`link`, `assign`, `replace`, `reload`, `refresh`). Nothing navigates
+    // here; the embedder takes the request.
+    let h = host.clone();
+    runtime.register_host_function_with_stack(
         "__rustkit_dom_navigate",
-        2,
-        Box::new(move |args| {
+        3,
+        Box::new(move |args, frames| {
             if let Some(JsValue::String(url)) = args.first() {
                 let replace = matches!(args.get(1), Some(JsValue::Boolean(true)));
-                h.borrow_mut().navigation_requests.push((url.clone(), replace));
+                let kind = match args.get(2) {
+                    Some(JsValue::String(kind)) => kind.clone(),
+                    _ => "assign".to_string(),
+                };
+                let mut host = h.borrow_mut();
+                host.navigation_requests.push((url.clone(), replace));
+                host.navigation_initiators.push((kind, frames));
+                drop(host);
                 crate::note_location(url, replace);
             }
             JsValue::Null
@@ -3054,7 +4176,13 @@ pub(crate) fn install(
                 return JsValue::Null;
             };
             node.set_adopted_styles(texts);
-            d.mark(DomDirty::Style, "sheet", crate::Logged::No);
+            // #2950: a shadow root's sheets reach its host's flat subtree only (`:host`, the tree,
+            // `::slotted`): logged on the host. The document's reach the page: no record.
+            let logged = match node.shadow_host() {
+                Some(shadow_host) => log_tree(&host, &shadow_host),
+                None => crate::Logged::No,
+            };
+            d.mark(DomDirty::Style, "sheet", logged);
             JsValue::Null
         }),
     )?;
@@ -3120,7 +4248,7 @@ pub(crate) fn install(
     )?;
 
     // Its listener and handler errors go to the host natives (`__rk`).
-    runtime.evaluate_with_host(WRAPPERS_JS)?;
+    runtime.install_with_host(WRAPPERS_JS)?;
     shadow::install(runtime, host, dirty)?;
     node_apis::install(runtime, host)
 }
@@ -3138,8 +4266,8 @@ const WRAPPERS_JS: &str = r#"
         attr: __rustkit_dom_attr, mutate: __rustkit_dom_mutate,
         write: __rustkit_dom_write, matches: __rustkit_dom_matches,
         value: __rustkit_dom_value, resolve: __rustkit_dom_resolve,
-        checked: __rustkit_dom_checked, submit: __rustkit_dom_submit,
-        navigate: __rustkit_dom_navigate, insertedScript: __rustkit_dom_inserted_script,
+        checked: __rustkit_dom_checked, indeterminate: __rustkit_dom_indeterminate, submit: __rustkit_dom_submit,
+        navigate: __rustkit_dom_navigate, stop: __rustkit_dom_stop, insertedScript: __rustkit_dom_inserted_script,
         hit: __rustkit_dom_hit, svgHit: __rustkit_dom_svg_hit, noteWheel: __rustkit_dom_note_wheel,
         wheelAttribute: __rustkit_dom_wheel_attribute,
         rangeTextRects: __rustkit_dom_range_text_rects, setAdopted: __rustkit_dom_set_adopted,
@@ -3148,12 +4276,15 @@ const WRAPPERS_JS: &str = r#"
         scrollElement: __rustkit_dom_scroll_element,
         animate: __rustkit_dom_animate, cssAnimations: __rustkit_dom_css_animations,
         cssControl: __rustkit_dom_css_control, animated: __rustkit_dom_animated,
-        styleRead: __rustkit_style_read, styleWrite: __rustkit_style_write
+        styleRead: __rustkit_style_read, styleWrite: __rustkit_style_write,
+        handle: __rustkit_dom_handle, sweep: __rustkit_dom_sweep,
+        treeRoot: __rustkit_dom_tree_root, noteDetached: __rustkit_dom_note_detached
     };
     delete g.__rustkit_style_read;
     delete g.__rustkit_style_write;
-    ['root', 'by_id', 'collect', 'info', 'attr', 'mutate', 'write', 'matches', 'value', 'resolve', 'checked', 'submit', 'navigate',
-        'inserted_script', 'hit', 'svg_hit', 'note_wheel', 'wheel_attribute', 'range_text_rects', 'set_adopted', 'set_sheet_disabled', 'register_property', 'scroll_element', 'animate', 'css_animations', 'css_control', 'animated'].forEach(function (n) {
+    ['root', 'by_id', 'collect', 'info', 'attr', 'mutate', 'write', 'matches', 'value', 'resolve', 'checked', 'indeterminate', 'submit', 'navigate', 'stop',
+        'inserted_script', 'hit', 'svg_hit', 'note_wheel', 'wheel_attribute', 'range_text_rects', 'set_adopted', 'set_sheet_disabled', 'register_property', 'scroll_element', 'animate', 'css_animations', 'css_control', 'animated',
+        'handle', 'sweep', 'tree_root', 'note_detached'].forEach(function (n) {
         delete g['__rustkit_dom_' + n];
     });
     // The DOM's dirty flag (a native registered as a global), for
@@ -3199,11 +4330,17 @@ const WRAPPERS_JS: &str = r#"
     // of some window of the frame tree, not only this one's: an event made
     // in a frame and dispatched here keeps the canceled flag, not a
     // `defaultPrevented` property. Each realm adds its own prototype when
-    // its `Event` is defined (below).
+    // its `Event` is defined (below), and a frame's realm takes its own out
+    // when the frame goes (`dropEventProto`; REALM-LEAK-FIX: the shared
+    // table held every dropped frame's realm alive). A gone realm's slot is
+    // null until a new realm takes it.
     var isProto = uncurry(Object.prototype.isPrototypeOf);
     var EVENT_PROTOS = SHARED.eventProtos || (SHARED.eventProtos = []);
     function isRealEvent(ev) {
-        for (var k = 0; k < EVENT_PROTOS.length; k++) if (isProto(EVENT_PROTOS[k], ev)) return true;
+        for (var k = 0; k < EVENT_PROTOS.length; k++) {
+            var proto = EVENT_PROTOS[k];
+            if (proto !== null && isProto(proto, ev)) return true;
+        }
         return false;
     }
     // Give an event object its `isTrusted`: an own accessor with no setter
@@ -3279,6 +4416,8 @@ const WRAPPERS_JS: &str = r#"
         own('top', top, false);
         own('frameElement', el, false);
         __rk.realTop = top;
+        // A frame's document has open/write/close (JETSTREAM-IFRAME-SYNC).
+        if (__rk.installFrameWrite) __rk.installFrameWrite(el);
     };
     // An interface's own fields (`[name, default]` pairs), its parent and
     // a finishing step (a direct call; WheelEvent's legacy deltas).
@@ -3296,7 +4435,10 @@ const WRAPPERS_JS: &str = r#"
     var EV_TARGET = SHARED.evTarget || (SHARED.evTarget = new WeakMap()),
         EV_CURRENT = SHARED.evCurrent || (SHARED.evCurrent = new WeakMap()),
         EV_PHASE = SHARED.evPhase || (SHARED.evPhase = new WeakMap()),
-        DISPATCHING = SHARED.dispatching || (SHARED.dispatching = new WeakSet());
+        DISPATCHING = SHARED.dispatching || (SHARED.dispatching = new WeakSet()),
+        // The path of a dispatch that crossed a shadow tree: each node's shadow-adjusted target,
+        // relatedTarget and closed-tree flags (DOM §2.9), what composedPath() and each listener read.
+        PINFO = SHARED.pinfo || (SHARED.pinfo = new WeakMap());
     __rk.isDispatching = function (e) { return setHas(DISPATCHING, e); };
     var mapGet = uncurry(WeakMap.prototype.get), mapSet = uncurry(WeakMap.prototype.set), mapHas = uncurry(WeakMap.prototype.has);
     __rk.keepCtor = function (name, C, parent, fields) {
@@ -3385,6 +4527,7 @@ const WRAPPERS_JS: &str = r#"
             InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15,
             TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21,
             QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25 };
+        Object.setPrototypeOf(DOM_CODES, null);
         g.DOMException.prototype = Object.create(Error.prototype, {
             constructor: { value: g.DOMException, writable: true, configurable: true },
             code: { get: function () { return DOM_CODES[this.name] || 0; }, configurable: true, enumerable: true }
@@ -3395,7 +4538,7 @@ const WRAPPERS_JS: &str = r#"
     var SLOT = Symbol('rustkit.node');
     // The record behind a wrapper: engine-owned, so it inherits nothing (a page's Object.prototype
     // cannot answer for a field it does not have). Fields: id, gen, and the children caches.
-    function slotRecord(id) { var r = objCreate(null); r.id = id; r.gen = gen; return r; }
+    function slotRecord(id, t) { var r = objCreate(null); r.id = id; r.gen = gen; r.tok = null; r.t = t; return r; }
     // Hooks web_shadow.js fills in so that events and tree queries can cross
     // a shadow boundary: `shadowParent(root, event)` is the host a composed
     // event goes on to from a shadow root, `retarget(target, against)` the
@@ -3409,8 +4552,9 @@ const WRAPPERS_JS: &str = r#"
     // It inherits from nothing and owns every hook from the start, so a
     // hook nobody installed reads as its own `undefined`.
     var HOOKS = objCreate(null);
-    HOOKS.shadowParent = HOOKS.retarget = HOOKS.hostOf = HOOKS.mutation = HOOKS.scripts = undefined;
-    HOOKS.windowNamed = HOOKS.hasListener = HOOKS.loadSnapshot = HOOKS.loadReplay = HOOKS.nodeId = HOOKS.byTag = HOOKS.frames = HOOKS.attrs = HOOKS.watched = undefined;
+    HOOKS.shadowEvent = HOOKS.shadowParent = HOOKS.retarget = HOOKS.hostOf = HOOKS.mutation = HOOKS.scripts = undefined;
+    HOOKS.windowNamed = HOOKS.hasListener = HOOKS.loadSnapshot = HOOKS.loadReplay = HOOKS.nodeId = HOOKS.byTag = HOOKS.hasMatcher = HOOKS.frames = HOOKS.attrs = HOOKS.watched = undefined;
+    HOOKS.promote = undefined;
     // On the host object, for the embedder's other scripts.
     __rk.domHooks = HOOKS;
     var gen = 0;
@@ -3420,11 +4564,88 @@ const WRAPPERS_JS: &str = r#"
         var s = el != null ? el[SLOT] : undefined;
         return s && s.gen === gen ? s.id : -1;
     };
-    var cache = new Map();
+    // The wrappers by node id. An object with index keys, not a Map: Boa reads, writes and
+    // deletes an index property without a call, where each `Map` method is a native call.
+    var cache = objCreate(null);
+    // DOM-NODE-TABLE. A wrapper keeps its node: it is itself a native handle (`N.handle` with its
+    // prototype). `cache` holds the wrappers of nodes in the document (and of detached trees not
+    // yet swept, or held from Rust) strongly. A detached tree only script holds has its wrappers
+    // in a token instead: the token holds a handle on the tree's root and every wrapper of the
+    // tree, each wrapper holds the token (`rec.tok`), and `TOKENS` holds the token weakly, by
+    // root id. The tree then lives while script can reach any of its wrappers, and goes as one
+    // when it cannot (Chrome's lifetime for a detached tree). The sweep's move is native
+    // (`N.sweep`); a wrapper in a token is found through its tree's root (`tokenOf`).
+    var TOKENS = objCreate(null), tokCount = 0;
+    var WeakRefCtor = g.WeakRef, wrDeref = uncurry(g.WeakRef.prototype.deref);
+    // The live token of the detached tree rooted at `root`, or null (a dead one's entry goes).
+    function tokenAt(root) {
+        var r = TOKENS[root];
+        if (!r) return null;
+        var t = wrDeref(r);
+        if (!t) { delete TOKENS[root]; tokCount--; }
+        return t || null;
+    }
+    // The wrapper of node `id` in token `t`, or null. The index is built on the first lookup:
+    // most swept trees are never looked into again.
+    function tokenFind(t, id) {
+        if (!t.byId) {
+            t.byId = objCreate(null);
+            for (var i = 0; i < t.n; i++) {
+                var r = t.ws[i][SLOT];
+                if (r.tok === t) t.byId[r.id] = t.ws[i];
+            }
+        }
+        return t.byId[id] || null;
+    }
+    // The live token of the detached tree node `id` is in, or null. Asks for the tree's root only
+    // while some token may live.
+    function tokenOf(id) {
+        if (!tokCount) return null;
+        var root = N.treeRoot(gen, id);
+        return root >= 0 ? tokenAt(root) : null;
+    }
+    // Put a token's wrappers back in `cache` and look at its tree again at the next sweep: done
+    // before any tree write that involves a node of the tree, so a tree that goes back in the
+    // document (or is changed) is never held weakly while it is in it.
+    function promote(o) {
+        var rec = o != null ? o[SLOT] : undefined, t = rec && rec.gen === gen && rec.tok;
+        if (!t) return;
+        for (var i = 0; i < t.n; i++) {
+            var r = t.ws[i][SLOT];
+            if (r.tok === t) { r.tok = null; cache[r.id] = t.ws[i]; }
+        }
+        if (tokenAt(t.root) === t) { delete TOKENS[t.root]; tokCount--; }
+        N.noteDetached(gen, t.root);
+    }
+    // For web_shadow.js: attachShadow taking over a declarative root clears its children natively.
+    HOOKS.promote = promote;
+    __rk.sweepNodes = function () {
+        var made = N.sweep(gen, cache, TOKENS, SLOT, tokenAt);
+        if (!made) return;
+        for (var i = 0; i < made.length; i += 2) {
+            if (!TOKENS[made[i]]) tokCount++;
+            TOKENS[made[i]] = new WeakRefCtor(made[i + 1]);
+        }
+    };
 
     function illegal() { throw new TypeError('Illegal constructor'); }
+    // The node interfaces script may construct (DOM §4.5, §4.7, §4.10,
+    // §4.14): their factories, filled in below with the document methods.
+    // Every other interface here throws. A subclass's instance gets its
+    // own prototype.
+    var MAKE = objCreate(null);
     function iface(name, parent) {
-        var ctor = function () { illegal(); };
+        var ctor = function () {
+            var make = MAKE[name];
+            if (!make) illegal();
+            if (!new.target) {
+                throw new TypeError("Failed to construct '" + name + "': Please use the 'new' operator, " +
+                    "this DOM object constructor cannot be called as a function.");
+            }
+            var made = make.apply(null, arguments);
+            if (new.target !== ctor) Object.setPrototypeOf(made, new.target.prototype);
+            return made;
+        };
         Object.defineProperty(ctor, 'name', { value: name });
         if (parent) Object.setPrototypeOf(ctor.prototype, parent.prototype);
         Object.defineProperty(ctor.prototype, Symbol.toStringTag, { value: name });
@@ -3455,9 +4676,12 @@ const WRAPPERS_JS: &str = r#"
     var HTMLTextAreaElement = iface('HTMLTextAreaElement', HTMLElement);
     var HTMLFormElement = iface('HTMLFormElement', HTMLElement);
     var HTMLScriptElement = iface('HTMLScriptElement', HTMLElement);
-    var elementProtos = { input: HTMLInputElement.prototype,
-                          textarea: HTMLTextAreaElement.prototype, form: HTMLFormElement.prototype,
-                          script: HTMLScriptElement.prototype };
+    // No prototype: a tag name is page text, and `constructor` or `toString` must not find a member.
+    var elementProtos = objCreate(null);
+    elementProtos.input = HTMLInputElement.prototype;
+    elementProtos.textarea = HTMLTextAreaElement.prototype;
+    elementProtos.form = HTMLFormElement.prototype;
+    elementProtos.script = HTMLScriptElement.prototype;
     // The rest of the HTML element interfaces (HTML §4), so `el instanceof
     // HTMLAnchorElement` and `typeof HTMLImageElement` work on real nodes.
     // Tags without an interface of their own stay plain HTMLElement.
@@ -3495,8 +4719,12 @@ const WRAPPERS_JS: &str = r#"
         __rk.canvasSlot = function (el) { var s = slotOf(el); return [s.gen, s.id]; };
         // MEDIA-AVF M1.2: the media element's state is the engine's, pushed with each
         // event (`__rk.mediaEvent` below) and read here; `load()` and `canPlayType()`
-        // ask the engine (`__rk.mediaCall`, web_media.rs). Playing, pausing and seeking
-        // come in later steps: `play()` still rejects and `pause()` does nothing.
+        // ask the engine (`__rk.mediaCall`, web_media.rs). M1.4: `play()`, `pause()`, a
+        // `currentTime` write, `volume`, `muted` and `playbackRate` are calls the engine
+        // runs at its next turn (where their events fire, as in Chrome 148,
+        // docs/diagnostics/2026-12-07/media_play_cft148.json). What a call changes at
+        // once (`paused`, `seeking`, `currentTime`) reads from the element's overrides
+        // until the engine's state has seen the call (`seq`).
         var media = HTMLMediaElement.prototype;
         ['HAVE_NOTHING', 'HAVE_METADATA', 'HAVE_CURRENT_DATA', 'HAVE_FUTURE_DATA', 'HAVE_ENOUGH_DATA'].forEach(function (k, i) {
             HTMLMediaElement[k] = media[k] = i;
@@ -3505,18 +4733,137 @@ const WRAPPERS_JS: &str = r#"
             HTMLMediaElement[k] = media[k] = i;
         });
         function mstate(el) { slotOf(el); return mediaStates.get(el) || MEDIA_INITIAL; }
+        function mval(el, k) {
+            var l = mediaLocal.get(el);
+            if (l && l.over && k in l.over) return l.over[k];
+            return mstate(el)[k];
+        }
+        function mcall(el, op, a, b) {
+            var s = slotOf(el), r = __rk.mediaCall(s.gen, s.id, op, a, b);
+            if (r === 'ok') mediaLocalOf(el).seq++;
+            return r;
+        }
+        function mover(el, values) {
+            var l = mediaLocalOf(el);
+            l.over = l.over || {};
+            for (var k in values) l.over[k] = values[k];
+        }
+        // `muted` starts as the element was made: with a `muted` attribute from the parser
+        // or a clone, true (HTML §4.8.11.10). The attribute is never read again: set or
+        // removed by script it changes nothing (Chrome 148, muted_attr_script /
+        // muted_attr_parsed), and the engine reads the same default.
+        function mmuted(el) {
+            var l = mediaLocalOf(el);
+            if (l.muted === null) l.muted = __rk.mediaCall(slotOf(el).gen, slotOf(el).id, 'defaultMuted') === true;
+            return l.muted;
+        }
         function getter(proto, name, read, write) {
             Object.defineProperty(proto, name, { get: read, set: write, enumerable: true, configurable: true });
         }
-        media.load = function load() { var s = slotOf(this); __rk.mediaCall(s.gen, s.id, 'load'); };
-        media.pause = function pause() {};
+        function finite(v, name) {
+            v = Number(v);
+            if (!isFinite(v)) throw new TypeError("Failed to set the '" + name + "' property on 'HTMLMediaElement': The provided double value is non-finite.");
+            return v;
+        }
+        media.load = function load() {
+            var s = slotOf(this);
+            __rk.mediaCall(s.gen, s.id, 'load');
+            // The load algorithm sets playbackRate back to defaultPlaybackRate at once
+            // (Chrome 148, rate_limits); a new `src` does it at the load's `emptied`.
+            var l = mediaLocal.get(this);
+            if (l) l.rate = l.defaultRate;
+        };
         media.canPlayType = function canPlayType(type) {
             if (arguments.length < 1) throw new TypeError("Failed to execute 'canPlayType' on 'HTMLMediaElement': 1 argument required, but only 0 present.");
             return __rk.mediaCall(0, 0, 'canPlayType', String(type));
         };
         media.play = function play() {
-            return Promise.reject(new g.DOMException('The element has no supported sources.', 'NotSupportedError'));
+            var el = this, l = mediaLocalOf(el);
+            if (mstate(el).error === 4) {
+                return Promise.reject(new g.DOMException('The element has no supported sources.', 'NotSupportedError'));
+            }
+            var wasPaused = mval(el, 'paused');
+            // An element attached to a MediaSource plays on the engine's clock, with no
+            // player host (MSE-M2).
+            var r = mcall(el, 'play', mmuted(el), mstate(el).mse != null);
+            if (r === 'none') return Promise.reject(new g.DOMException('The element has no supported sources.', 'NotSupportedError'));
+            if (r === 'blocked') {
+                return Promise.reject(new g.DOMException("play() failed because the user didn't interact with the document first.", 'NotAllowedError'));
+            }
+            var p = new Promise(function (resolve, reject) { l.pending.push([resolve, reject]); });
+            if (!wasPaused && mval(el, 'rs') >= 3) {
+                // Already playing: the promise resolves (HTML §4.8.11.8, play() step 7).
+                var now = l.pending.splice(0);
+                Promise.resolve().then(function () { now.forEach(function (x) { x[0](); }); });
+            }
+            mover(el, { paused: false, ended: false });
+            return p;
         };
+        media.pause = function pause() {
+            if (mcall(this, 'pause') === 'ok') mover(this, { paused: true });
+        };
+        getter(media, 'paused', function () { return mval(this, 'paused') !== false; });
+        getter(media, 'ended', function () { return !!mval(this, 'ended'); });
+        getter(media, 'seeking', function () { return !!mval(this, 'seeking'); });
+        getter(media, 'currentTime', function () { return mval(this, 't') || 0; }, function (v) {
+            v = finite(v, 'currentTime');
+            var st = mstate(this);
+            if (mcall(this, 'seek', v) !== 'ok') return;
+            // Before metadata it is the default playback start position (Chrome 148:
+            // the getter reads it, and the element seeks there once metadata is in).
+            if (st.rs === 0) { mover(this, { t: Math.max(0, v) }); return; }
+            var end = st.duration === null ? v : Math.min(v, st.duration);
+            mover(this, { t: Math.max(0, end), seeking: true, ended: false });
+        });
+        getter(media, 'volume', function () { return mediaLocalOf(this).volume; }, function (v) {
+            v = finite(v, 'volume');
+            if (v < 0 || v > 1) {
+                throw new g.DOMException("Failed to set the 'volume' property on 'HTMLMediaElement': The volume provided (" + v + ") is outside the range [0, 1].", 'IndexSizeError');
+            }
+            var l = mediaLocalOf(this);
+            if (l.volume === v) return;
+            l.volume = v;
+            mcall(this, 'volume', mmuted(this) ? 0 : v, mmuted(this));
+            mcall(this, 'event', 'volumechange');
+        });
+        getter(media, 'muted', function () { return mmuted(this); }, function (v) {
+            v = !!v;
+            var l = mediaLocalOf(this);
+            if (mmuted(this) === v) { l.muted = v; return; }
+            l.muted = v;
+            mcall(this, 'volume', v ? 0 : l.volume, v);
+            mcall(this, 'event', 'volumechange');
+        });
+        getter(media, 'defaultMuted', function () { return this.hasAttribute('muted'); }, function (v) {
+            if (v) this.setAttribute('muted', ''); else this.removeAttribute('muted');
+        });
+        getter(media, 'playbackRate', function () { return mediaLocalOf(this).rate; }, function (v) {
+            v = finite(v, 'playbackRate');
+            // Chrome 148: 0, or [0.0625, 16]; else NotSupportedError, the rate unchanged.
+            if (v !== 0 && (v < 0.0625 || v > 16)) {
+                throw new g.DOMException("Failed to set the 'playbackRate' property on 'HTMLMediaElement': The provided playback rate (" + v + ") is not in the supported playback range.", 'NotSupportedError');
+            }
+            var l = mediaLocalOf(this);
+            if (l.rate === v) return;
+            l.rate = v;
+            mcall(this, 'rate', v);
+            mcall(this, 'event', 'ratechange');
+        });
+        getter(media, 'defaultPlaybackRate', function () { return mediaLocalOf(this).defaultRate; }, function (v) {
+            v = finite(v, 'defaultPlaybackRate');
+            // Chrome 148: a value playbackRate would refuse is ignored, with no error.
+            if (v !== 0 && (v < 0.0625 || v > 16)) return;
+            var l = mediaLocalOf(this);
+            if (l.defaultRate === v) return;
+            l.defaultRate = v;
+            mcall(this, 'defaultRate', v);
+            mcall(this, 'event', 'ratechange');
+        });
+        ['autoplay', 'loop', 'controls'].forEach(function (name) {
+            getter(media, name, function () { return this.hasAttribute(name); }, function (v) {
+                if (v) this.setAttribute(name, ''); else this.removeAttribute(name);
+            });
+        });
         getter(media, 'src', function () {
             var v = this.getAttribute('src');
             if (v === null) return '';
@@ -3547,10 +4894,19 @@ const WRAPPERS_JS: &str = r#"
         getter(media, 'networkState', function () { return mstate(this).ns; });
         getter(media, 'duration', function () { var d = mstate(this).duration; return d === null ? NaN : d; });
         getter(media, 'currentSrc', function () { return mstate(this).src; });
-        getter(media, 'paused', function () { return true; });
-        getter(media, 'ended', function () { return false; });
-        getter(media, 'seeking', function () { return false; });
-        getter(media, 'currentTime', function () { return 0; }, function () {});
+        // srcObject (HTML §4.8.11.2): Chrome 148's MediaProvider is MediaStream or
+        // MediaSourceHandle, neither of which RustKit makes, so only null is taken; a
+        // MediaSource attaches by object URL (media_mse_cft148 src_object).
+        var srcObjects = new WeakMap();
+        getter(media, 'srcObject', function () {
+            var v = srcObjects.get(this);
+            return v === undefined ? null : v;
+        }, function (v) {
+            if (v !== null && v !== undefined && !(typeof g.MediaStream === 'function' && v instanceof g.MediaStream)) {
+                throw new TypeError("Failed to set the 'srcObject' property on 'HTMLMediaElement': The provided value is not of type '(MediaSourceHandle or MediaStream)'.");
+            }
+            srcObjects.set(this, v === undefined ? null : v);
+        });
         getter(media, 'error', function () {
             var st = mstate(this);
             if (st.error === null) return null;
@@ -3579,7 +4935,15 @@ const WRAPPERS_JS: &str = r#"
         getter(TimeRanges.prototype, 'length', function () { var l = rangesOf.get(this); if (!l) throw new TypeError('Illegal invocation'); return l.length; });
         TimeRanges.prototype.start = function start(i) { return rangeAt(this, i, false); };
         TimeRanges.prototype.end = function end(i) { return rangeAt(this, i, true); };
-        getter(media, 'buffered', function () { return ranges(mstate(this).buffered); });
+        // SourceBuffer.buffered (web_mse.js) answers the same interface.
+        __rk.timeRanges = ranges;
+        // An element attached to a MediaSource reads its buffered ranges live (MSE §2.4.4,
+        // as Chrome 148 does at an append's updateend); any other, the engine's state.
+        getter(media, 'buffered', function () {
+            var st = mstate(this);
+            var live = st.mse !== undefined && st.mse !== null && __rk.mseRanges ? __rk.mseRanges(st.mse) : null;
+            return ranges(live || st.buffered);
+        });
         getter(media, 'seekable', function () { return ranges(mstate(this).seekable); });
         var video = made.HTMLVideoElement.prototype;
         getter(video, 'videoWidth', function () { return mstate(this).w; });
@@ -3621,16 +4985,48 @@ const WRAPPERS_JS: &str = r#"
     var fragmentProto = function () { return DocumentFragment.prototype; };
     function wrap(id) {
         if (typeof id !== 'number') return null;
-        var w = cache.get(id);
+        var w = cache[id];
         if (w) return w;
-        var t = N.info(gen, id, 'type');
+        // Marks the node wrapped; 256 is added for a node off the page's tree.
+        var t = N.info(gen, id, 'wrap'), off = t >= 256, tok = null;
+        if (off) {
+            t -= 256;
+            // A node of a detached tree held weakly: its wrapper, or the token a new one joins.
+            tok = tokenOf(id);
+            if (tok) {
+                w = tokenFind(tok, id);
+                if (w) return w;
+            }
+        }
         var proto = t === 1 ? elementProto(id)
                   : t === 3 ? Text.prototype : t === 9 ? Document.prototype
                   : t === 8 ? Comment.prototype : t === 11 ? fragmentProto(id)
                   : Node.prototype;
-        w = objCreate(proto);
-        defineOwn(w, SLOT, { value: slotRecord(id) });
-        cache.set(id, w);
+        // A node in the page's tree is held by the tree (and, once removed, until the sweep
+        // gives it a token). Off the tree, the wrapper is the node's handle.
+        w = (off && N.handle(gen, id, proto)) || objCreate(proto);
+        var rec = slotRecord(id, t);
+        defineOwn(w, SLOT, { value: rec });
+        if (tok) {
+            rec.tok = tok;
+            tok.ws[tok.n++] = w;
+            if (tok.byId) tok.byId[id] = w;
+        } else {
+            cache[id] = w;
+        }
+        return w;
+    }
+    // A node createElement / createTextNode / createComment / createDocumentFragment just made:
+    // its type and interface are known, so no `info(wrap)` call. It is off the page's tree with no
+    // token yet, so its wrapper is its handle, as on wrap()'s off-tree path (DOM-NODE-TABLE).
+    // One descriptor, its `value` set per call: defineProperty reads it at once and keeps nothing of it.
+    var SLOT_DESC = objCreate(null);
+    function wrapNew(id, t, proto) {
+        var w = N.handle(gen, id, proto) || objCreate(proto);
+        SLOT_DESC.value = slotRecord(id, t);
+        defineOwn(w, SLOT, SLOT_DESC);
+        SLOT_DESC.value = undefined;
+        cache[id] = w;
         return w;
     }
     // A wrapper from an older document answers null/empty: its gen no
@@ -3683,6 +5079,11 @@ const WRAPPERS_JS: &str = r#"
     // The document's elements of one tag, for the embedder's scripts
     // (web_frames.js's scan): the native's answer read with plain loops,
     // no string or array method.
+    // Whether a selector query can see a node outside the document (the engine's matcher is set).
+    HOOKS.hasMatcher = function () {
+        var s = doc ? doc[SLOT] : undefined;
+        return !!s && s.gen === gen && N.collect(s.gen, s.id, 'hasMatcher', '') === true;
+    };
     HOOKS.byTag = function (tag) {
         var s = doc ? doc[SLOT] : undefined, out = objCreate(null), n = 0;
         out.length = 0;
@@ -3762,7 +5163,11 @@ const WRAPPERS_JS: &str = r#"
     // textContent = null writes the empty string (DOM: [LegacyNullToEmptyString]).
     function text(v) { return v === null ? '' : String(v); }
     accessor(Node.prototype, 'textContent', function () { return info(this, 'text'); },
-        function (v) { setData(this, 'setText', text(v), null, 'textContent'); });
+        // DOM-NODE-TABLE: a write that replaces the node's children (this, innerHTML, innerText)
+        // changes its tree, as a tree write does: a tree held weakly goes back to strong first, so
+        // the children it detaches are swept as roots of their own (Pollux, #1561 R1). In the
+        // setters, not in setData: an attribute or style write must not pay the check.
+        function (v) { promote(this); setData(this, 'setText', text(v), null, 'textContent'); });
     getter(Node.prototype, 'parentNode', function () { return related(this, 'parent'); });
     getter(Node.prototype, 'parentElement', function () {
         var p = related(this, 'parent'); return p && p.nodeType === 1 ? p : null;
@@ -3775,7 +5180,8 @@ const WRAPPERS_JS: &str = r#"
     // A node in a DOMParser document is owned by it; every other node by
     // the global document.
     getter(Node.prototype, 'ownerDocument', function () {
-        if (info(this, 'type') === 9) return null;
+        var s = slotOf(this);
+        if (s.t === 9) return null;
         // A node of another document, in a tree or not (HTML2).
         var owner = info(this, 'owner');
         if (typeof owner === 'number' && owner > 0) {
@@ -3800,23 +5206,34 @@ const WRAPPERS_JS: &str = r#"
     // `replacing`: `child` is the node this call takes out (replaceChild,
     // and replaceWith while `this` is still in place), so the Document
     // checks do not count it.
+    // A wrapper from an older document names no node here: -1 makes the host answer NotFoundError
+    // instead of reusing its bare id. One function, not one per write (DOM-BINDING-CALL).
+    function here(s) { return s.gen === gen ? s.id : -1; }
     function write(op, parent, node, child, method, replacing) {
-        // A wrapper from an older document names no node here: -1 makes
-        // the host answer NotFoundError instead of reusing its bare id.
-        function here(s) { return s.gen === gen ? s.id : -1; }
         var p = slotOf(parent), n = nodeArg(node, method);
+        // DOM-NODE-TABLE: a tree held weakly goes back to strong before it changes.
+        if (p.tok) promote(parent);
+        if (n.tok) promote(node);
+        if (child != null) promote(child);
         var c = child == null ? null : here(nodeArg(child, method));
+        var isCharData = n.t === 3 || n.t === 8;
         var m = HOOKS.mutation && HOOKS.mutation.tree(op, parent, node, child);
-        var inserted = op === 'insert' && HOOKS.scripts && HOOKS.scripts.inserting(node, parent);
-        var err = N.mutate(gen, op, here(p), here(n), c, !!replacing);
-        if (err) throw new DOMException("Failed to execute '" + method + "' on 'Node'.", err);
+        var inserted = op === 'insert' && HOOKS.freshScripts && HOOKS.scripts.inserting(node, parent);
+        // A fragment's frames are read before it empties (web_frames.js `before`).
+        var inside = op === 'insert' && n.t === 11 && HOOKS.frames ? HOOKS.frames.before(node) : null;
+        var noFrames = N.mutate(gen, op, p.gen === gen ? p.id : -1, n.gen === gen ? n.id : -1, c, !!replacing);
+        if (typeof noFrames === 'string') throw new DOMException("Failed to execute '" + method + "' on 'Node'.", noFrames);
         if (m) m();
         if (inserted) inserted();
-        if (HOOKS.frames) HOOKS.frames.tree(op, node, parent);
+        // A callback could have added frames since the host's check.
+        if (!isCharData && (!noFrames || inserted || m) && HOOKS.frames) HOOKS.frames.tree(op, node, parent, inside, n.t);
         return node;
     }
     Node.prototype.appendChild = function (node) {
-        return write('insert', this, node, null, 'appendChild');
+        var after = HOOKS.appending && HOOKS.appending(node);
+        var result = write('insert', this, node, null, 'appendChild');
+        if (after) after();
+        return result;
     };
     Node.prototype.insertBefore = function (node, child) {
         if (arguments.length < 2) {
@@ -4019,15 +5436,28 @@ const WRAPPERS_JS: &str = r#"
             n = next;
         }
     };
-    ['data', 'nodeValue'].forEach(function (k) {
-        accessor(CharacterData.prototype, k, function () { return info(this, 'text'); },
-            function (v) { setData(this, 'setText', text(v), null, k); });
-    });
+    // `data` is CharacterData's and brand-checks its receiver (WebIDL: Illegal invocation); the
+    // native `setText` on an element or fragment replaces its children, so an unchecked setter
+    // reached it with no promote (Pollux, #1561 delta R1). `nodeValue` is Node's: a CharacterData
+    // node's data, null (and a write that does nothing) for the rest. Chrome for Testing
+    // 148.0.7778.216 (tools/parity_oracle/node_table_promote_log.mjs).
+    function isCharData(o) { var t = info(o, 'type'); return t === 3 || t === 8 || t === 4 || t === 7; }
+    accessor(CharacterData.prototype, 'data',
+        function () { if (!isCharData(this)) throw new TypeError('Illegal invocation'); return info(this, 'text'); },
+        function (v) {
+            if (!isCharData(this)) throw new TypeError('Illegal invocation');
+            // Every caller of setText promotes first (textContent too), so none detaches children
+            // of a tree held weakly.
+            promote(this); setData(this, 'setText', text(v), null, 'data');
+        });
+    accessor(Node.prototype, 'nodeValue',
+        function () { return isCharData(this) ? info(this, 'text') : null; },
+        function (v) { if (isCharData(this)) { promote(this); setData(this, 'setText', text(v), null, 'nodeValue'); } });
     getter(CharacterData.prototype, 'length', function () { return (info(this, 'text') || '').length; });
 
     getter(Element.prototype, 'tagName', function () { return info(this, 'name'); });
     accessor(Element.prototype, 'innerHTML', function () { return info(this, 'innerHTML'); },
-        function (v) { setData(this, 'setHTML', text(v), null, 'innerHTML'); });
+        function (v) { promote(this); setData(this, 'setHTML', text(v), null, 'innerHTML'); });
     // The outerHTML setter: the markup, parsed in the context of the
     // element's parent by a holder of the element's document, replaces the
     // element. As Chrome for Testing 148, and not as the HTML spec (which
@@ -4054,7 +5484,7 @@ const WRAPPERS_JS: &str = r#"
     });
     getter(Element.prototype, 'localName', function () { return info(this, 'local'); });
     accessor(HTMLElement.prototype, 'innerText', function () { return info(this, 'innerText'); },
-        function (v) { setData(this, 'setInnerText', text(v), null, 'innerText'); });
+        function (v) { promote(this); setData(this, 'setInnerText', text(v), null, 'innerText'); });
     // `id` and `className` read the attribute with the engine native and write it with the same
     // write `setAttribute` makes (the mutation record included), without the steps that only act
     // on another name (`on<type>` handlers, `async`, `src`): neither name is one.
@@ -4062,7 +5492,8 @@ const WRAPPERS_JS: &str = r#"
     // `name` is a literal that is already lower case, so the custom-element reaction is only asked for
     // when some definition watches it.
     function putPlain(el, name, text) {
-        var s = slotOf(el);
+        var s = el != null ? el[SLOT] : undefined;
+        if (!s) throw new TypeError('Illegal invocation');
         var m = HOOKS.mutation && HOOKS.mutation.data(el, 'setAttr', name);
         var ar = HOOKS.attrs && HOOKS.watched[name] === true && HOOKS.attrs(el, 'setAttr', name, true);
         var r = N.write(gen, 'setAttr', s.gen === gen ? s.id : -1, name, text);
@@ -4349,7 +5780,14 @@ const WRAPPERS_JS: &str = r#"
             accessor(C.prototype, p[0], function () { return this.hasAttribute(p[1]); },
                 function (v) { this.toggleAttribute(p[1], !!v); });
         });
-        getter(C.prototype, 'form', function () { return this.closest('form'); });
+        getter(C.prototype, 'form', function () {
+            // The form owner (HTML §4.10.17.3): a `form` attribute names it by id
+            // (no form when that is not a form), else the nearest form ancestor.
+            var id = this.getAttribute('form');
+            if (id === null) return this.closest('form');
+            var f = this.isConnected ? this.ownerDocument.getElementById(id) : null;
+            return f && f.localName === 'form' ? f : null;
+        });
     });
     // HTML §4.10.21 form reset, for the controls this rung models: each text
     // control drops its dirty value and shows its default again.
@@ -4399,9 +5837,15 @@ const WRAPPERS_JS: &str = r#"
     // focus()/blur() and document.activeElement are in node_apis.js.
 
     Element.prototype.getAttribute = function (name) {
-        var s = slotOf(this); return N.attr(s.gen, s.id, String(name));
+        var s = this != null ? this[SLOT] : undefined;
+        if (!s) throw new TypeError('Illegal invocation');
+        return N.attr(s.gen, s.id, typeof name === 'string' ? name : String(name));
     };
-    Element.prototype.hasAttribute = function (name) { return this.getAttribute(name) !== null; };
+    Element.prototype.hasAttribute = function (name) {
+        var s = this != null ? this[SLOT] : undefined;
+        if (!s) throw new TypeError('Illegal invocation');
+        return N.attr(s.gen, s.id, typeof name === 'string' ? name : String(name)) !== null;
+    };
     // A write to an `<img>`'s `src` or `srcset` starts its load over
     // (E54): the marks script reads `complete` and `decode()` from are
     // updated at once, not on the next event.
@@ -4555,13 +5999,13 @@ const WRAPPERS_JS: &str = r#"
     }
     // The tokens now; `st.raw` is the class attribute's text (null: no attribute).
     function tokens(st) {
-        var s = slotOf(st.el), v = N.attr(s.gen, s.id, 'class');
+        var s = st.el[SLOT], v = N.attr(s.gen, s.id, 'class');
         if (st.ts !== null && v === st.raw) return st.ts;
         st.raw = v;
         return tlParse(st, v === null ? '' : v);
     }
     function checkToken(t, method) {
-        t = tlStr(t);
+        if (typeof t !== 'string') t = tlStr(t);
         if (t === '') throw new DOMException("Failed to execute '" + method + "' on 'DOMTokenList': The token provided must not be empty.", 'SyntaxError');
         if (tlTest(TL_SPACE, t)) throw new DOMException("Failed to execute '" + method + "' on 'DOMTokenList': The token provided contains HTML space characters.", 'InvalidCharacterError');
         return t;
@@ -4572,7 +6016,7 @@ const WRAPPERS_JS: &str = r#"
     // name: `attributeChanged` (on<type> attributes), `HOOKS.scripts.changed` (`async`, `src`)
     // and `HOOKS.frames.changed` (`src`). It keeps the custom-element reaction (`HOOKS.attrs`). Same write, same mutation record, same errors.
     function putClass(el, text) {
-        var s = slotOf(el);
+        var s = el[SLOT];
         var m = HOOKS.mutation && HOOKS.mutation.data(el, 'setAttr', 'class');
         var ar = HOOKS.attrs && HOOKS.watched.class === true && HOOKS.attrs(el, 'setAttr', 'class', true);
         var r = N.write(gen, 'setAttr', s.gen === gen ? s.id : -1, 'class', text);
@@ -4750,15 +6194,9 @@ const WRAPPERS_JS: &str = r#"
         var out = b ? [rect(b.x - scrollOffset('x'), b.y - scrollOffset('y'), b.rw, b.rh)] : [];
         return out;
     };
-    function metric(name, pick) {
-        getter(HTMLElement.prototype, name, function () {
-            var b = geom(this, 'offset');
-            return b ? pick(b, this) : 0;
-        });
-    }
     function round(v) { return Math.round(v); }
-    metric('offsetWidth', function (b) { return round(b.w); });
-    metric('offsetHeight', function (b) { return round(b.h); });
+    getter(HTMLElement.prototype, 'offsetWidth', function () { return round(finite(info(this, 'offsetWidth'))); });
+    getter(HTMLElement.prototype, 'offsetHeight', function () { return round(finite(info(this, 'offsetHeight'))); });
     // offsetParent: the nearest positioned ancestor with a box, else body
     // (CSSOM View). A static element also stops at the nearest `td`, `th`
     // or `table` with a box: by element name, whatever its display, as
@@ -4964,7 +6402,7 @@ const WRAPPERS_JS: &str = r#"
     }
     function customVars(el) {
         for (var e = el; e; e = e.parentElement) {
-            var raw = info(e, 'computed');
+            var raw = info(e, 'cstyle');
             if (!raw || raw.indexOf('\ncustom\t') < 0) continue;
             var vars = {};
             raw.split('\n').forEach(function (line) {
@@ -4976,8 +6414,33 @@ const WRAPPERS_JS: &str = r#"
         }
         return null;
     }
-    function computedMap(el, pseudo) {
-        var raw = info(el, 'computed');
+    // REBUILD-AUDIT-READS: the properties whose resolved value is the used value, which
+    // only a layout knows (CSSOM §9 "resolved value": `height`, `margin-*`, `padding-*`,
+    // `width` are the used value for an element that is rendered; `bottom`, `left`, `right`,
+    // `top` the used value for a positioned element; Blink's `IsLayoutDependent` adds the
+    // logical sizes and insets, `transform` (a matrix with percentages resolved against the
+    // box), `transform-origin`, `perspective-origin` and the grid templates (the used track
+    // sizes)). `line-height` is the resolved computed value (`normal`, or px from the font
+    // size): no layout. RustKit adds the border widths and styles and the corner radii (and
+    // every shorthand and logical name over them): Blink reads them off the computed style,
+    // but `computed_style_lines` takes the widths from the laid-out box (a `none` style is
+    // told from its zero width) and resolves radii against the border box, so a box that was
+    // never laid out reads 0. A read of one of these lays the page out first (forced layout),
+    // as before; every other property reads a style-only build (`cstyle`). Names arrive
+    // kebab-cased, flow-relative sizes already mapped to `width`/`height`.
+    var LAYOUT_DEPENDENT = { 'width': 1, 'height': 1, 'top': 1, 'right': 1, 'bottom': 1, 'left': 1,
+        'transform': 1, 'transform-origin': 1, 'perspective-origin': 1,
+        'grid-template-columns': 1, 'grid-template-rows': 1, 'grid-template': 1, 'grid': 1 };
+    function layoutDependent(n) {
+        if (hasOwn(WEBKIT_ALIASES, n)) n = WEBKIT_ALIASES[n];
+        if (hasOwn(LAYOUT_DEPENDENT, n) || /^(margin|padding|inset)(-|$)/.test(n)) return true;
+        return /^border(-|$)/.test(n) && !/(-color|^border-(collapse|spacing|image.*))$/.test(n);
+    }
+    // `mode` 'layout' reads the last layout, laid out again after a write (`computed`);
+    // 'style' reads a style-only build (`cstyle`, REBUILD-AUDIT-READS).
+    function computedMap(el, pseudo, mode) {
+        var style = mode === 'style';
+        var raw = info(el, style ? 'cstyle' : 'computed');
         var m = {}, own = null, prefix = pseudo ? pseudo + ' ' : null;
         if (raw) {
             raw.split('\n').forEach(function (line) {
@@ -5002,13 +6465,13 @@ const WRAPPERS_JS: &str = r#"
                 }
             });
             markFill(m, true);
-        } else if (info(el, 'laidout')) {
+        } else if (info(el, style ? 'haslayout' : 'laidout')) {
             m.display = 'none';
             m.visibility = 'visible';
         }
         // Unset radii are 0px, the way Chrome serialises the computed
         // initial value. An empty string makes Number.parseInt return NaN.
-        if (raw || info(el, 'laidout')) {
+        if (raw || info(el, style ? 'haslayout' : 'laidout')) {
             ['border-radius', 'border-top-left-radius', 'border-top-right-radius',
              'border-bottom-right-radius', 'border-bottom-left-radius'].forEach(function (n) {
                 if (!Object.prototype.hasOwnProperty.call(m, n)) m[n] = '0px';
@@ -5028,11 +6491,34 @@ const WRAPPERS_JS: &str = r#"
         // and publishes no row for them, where Chromium reads the value.
         var inline = el.style;
         if (inline) {
-            var stale = !!info(el, 'stale');
+            var stale = !!info(el, style ? 'stale:style' : 'stale');
             var slot = inline.length ? slotOf(el) : null;
+            // A flow-relative size and its physical property are one property (LOGICAL-SIZE):
+            // the later of the two declarations is the one that counts, under the physical name.
+            // Only when the inline style holds a flow-relative size does this change anything.
+            var lastOf = null;
+            for (var i = 0; i < inline.length; i++) {
+                if (hasOwn(LOGICAL_SIZES, inline.item(i))) { lastOf = {}; break; }
+            }
+            if (lastOf) {
+                for (var i = 0; i < inline.length; i++) {
+                    var nm = inline.item(i);
+                    if (hasOwn(LOGICAL_SIZES, nm)) lastOf[LOGICAL_SIZES[nm]] = i;
+                    else if (hasOwn(PHYSICAL_SIZES, nm)) lastOf[nm] = i;
+                }
+            }
             for (var i = 0; i < inline.length; i++) {
                 var name = inline.item(i);
                 var v = inline.getPropertyValue(name);
+                if (lastOf) {
+                    // An earlier declaration of the same size is overridden; a flow-relative one
+                    // stands in for its physical property from here on.
+                    var physical = hasOwn(LOGICAL_SIZES, name) ? LOGICAL_SIZES[name] : name;
+                    if (hasOwn(lastOf, physical)) {
+                        if (lastOf[physical] !== i) continue;
+                        name = physical;
+                    }
+                }
                 if (!v) continue;
                 // An animated property (Web Animations' layer, a CSS
                 // animation or transition) reads the engine's row: the
@@ -5089,8 +6575,23 @@ const WRAPPERS_JS: &str = r#"
         if (named) return '::' + named[1];
         return /^::(marker|selection|backdrop|placeholder)$/.test(p) ? p : null;
     }
+    // css-logical-1 §4.1 in horizontal-tb: the flow-relative sizes are the physical ones.
+    var LOGICAL_SIZES = {
+        'inline-size': 'width', 'block-size': 'height',
+        'min-inline-size': 'min-width', 'min-block-size': 'min-height',
+        'max-inline-size': 'max-width', 'max-block-size': 'max-height'
+    };
+    var PHYSICAL_SIZES = { 'width': 1, 'height': 1, 'min-width': 1, 'min-height': 1, 'max-width': 1, 'max-height': 1 };
     function makeComputed(el, pseudo) {
-        var m = pseudo === null ? {} : computedMap(el, pseudo);
+        // REBUILD-AUDIT-READS: nothing is resolved at the call. The first read of a property
+        // takes the map of its kind (`layoutDependent`): a layout's, or a style-only build's.
+        // Each map is kept once taken, as the one map was before, so a value read stays what
+        // it read; the map not yet taken reads the DOM as it is at its first read.
+        var maps = { layout: null, style: null };
+        function mapOf(mode) {
+            return maps[mode] || (maps[mode] = pseudo === null ? {} : computedMap(el, pseudo, mode));
+        }
+        function mapFor(n) { return mapOf(layoutDependent(n) ? 'layout' : 'style'); }
         // Listed on demand: a read of one property should not pay for the
         // list. Longhands with a value, `-webkit-` names last, as Chromium.
         // Built once per object. Only a published value can be empty; a name
@@ -5104,6 +6605,8 @@ const WRAPPERS_JS: &str = r#"
                 seen[n] = true;
                 list.push(n);
             };
+            // The list is the whole declaration: the layout's map.
+            var m = mapOf('layout');
             for (var n in m) {
                 if (hasOwn(m, n) && m[n] !== '') add(n);
                 else if (hasOwn(m, n)) seen[n] = true;
@@ -5122,7 +6625,9 @@ const WRAPPERS_JS: &str = r#"
         function read(n) {
             var v = cache[n];
             if (v !== undefined) return v;
-            v = computedValue(m, n);
+            // A flow-relative size reads its physical property (horizontal-tb; LOGICAL-SIZE).
+            var name = hasOwn(LOGICAL_SIZES, n) ? LOGICAL_SIZES[n] : n;
+            v = computedValue(mapFor(name), name);
             if (v === undefined) return customValue(n);
             return (cache[n] = v);
         }
@@ -5131,7 +6636,7 @@ const WRAPPERS_JS: &str = r#"
         // A custom property not set inline: the cascaded (inherited) value.
         function customValue(n) {
             if (pseudo === null || n.indexOf('--') !== 0) return '';
-            var vars = m.__vars || customVars(el);
+            var vars = mapOf('style').__vars || customVars(el);
             return vars && Object.prototype.hasOwnProperty.call(vars, n) ? vars[n] : '';
         }
         var own = {
@@ -5157,7 +6662,7 @@ const WRAPPERS_JS: &str = r#"
                 if (c0 >= 48 && c0 <= 57 && /^(0|[1-9][0-9]*)$/.test(p)) return names()[+p];
                 if (p in t) return Reflect.get(t, p, r);
                 var n = p.indexOf('--') === 0 ? p : kebab(p).replace(/^webkit-/, '-webkit-');
-                return p === 'cssFloat' ? (m['float'] || '') : read(n);
+                return p === 'cssFloat' ? (mapOf('style')['float'] || '') : read(n);
             },
             set: function (t, p) { if (typeof p === 'string' && !(p in t)) ro(); return false; }
         });
@@ -5714,8 +7219,8 @@ const WRAPPERS_JS: &str = r#"
 
     // querySelector/All, getElementsBy* on both Document and Element. The
     // collections are static snapshots (pin §4: live HTMLCollection later).
-    function select(o, sel, method) {
-        var ids = collect(o, 'selector', sel);
+    function select(o, sel, method, kind) {
+        var ids = collect(o, kind || 'selector', sel);
         if (ids === false) {
             throw new DOMException("Failed to execute '" + method + "': '" + sel +
                 "' is not a valid selector.", 'SyntaxError');
@@ -5724,7 +7229,7 @@ const WRAPPERS_JS: &str = r#"
     }
     var queries = {
         querySelector: function (sel) {
-            var ids = select(this, sel, 'querySelector');
+            var ids = select(this, sel, 'querySelector', 'selector1');
             return ids ? wrap(Number(ids.split(' ')[0])) : null;
         },
         querySelectorAll: function (sel) {
@@ -5791,17 +7296,52 @@ const WRAPPERS_JS: &str = r#"
         var s = node && node[SLOT], d = doc && doc[SLOT];
         if (s && d && s.gen === gen && d.gen === gen) N.write(gen, 'adoptTo', s.id, d.id);
     };
-    Document.prototype.createElement = function (tag) {
-        tag = String(tag);
-        var el = ownedBy(create('element', tag, 'createElement'), this);
-        if (HOOKS.scripts) HOOKS.scripts.created(el);
+    // The custom element constructor also needs to create an unupgraded
+    // element, without re-entering its own definition.
+    HOOKS.createPlain = function (doc, tag) {
+        tag = typeof tag === 'string' ? tag : String(tag);
+        var d = doc && doc[SLOT];
+        var ownerId = (d && d.gen === gen && d.t === 9) ? d.id : -1;
+        var r = N.write(gen, 'create:element', tag, ownerId);
+        if (typeof r === 'string') {
+            throw new DOMException("Failed to execute 'createElement' on 'Document'.", r);
+        }
+        // The host lowercases ASCII only (`to_ascii_lowercase`); toLowerCase would also fold the
+        // Kelvin sign. createElement makes an HTML element in every document, so its interface is
+        // what elementProto gives the HTML namespace (node_apis.js answers base(id) for it).
+        // A name already in the table is lowercase: the common one answers with one property read, no
+        // regular expression (DOM-BINDING-CALL).
+        var lt = tag, proto = elementProtos[tag];
+        if (!proto) {
+            lt = /[A-Z]/.test(tag) ? tag.replace(/[A-Z]+/g, function (c) { return c.toLowerCase(); }) : tag;
+            proto = elementProtos[lt] || HTMLElement.prototype;
+        }
+        var el = wrapNew(r, 1, proto);
+        // Only a <script> is told of its creation (`created` answers for anything else with no change).
+        if (lt === 'script' && HOOKS.scripts) HOOKS.scripts.created(el);
         return el;
     };
+    Document.prototype.createElement = function (tag) {
+        var el = HOOKS.createPlain(this, tag);
+        return HOOKS.createdElement ? HOOKS.createdElement(el) : el;
+    };
     Document.prototype.createTextNode = function (data) {
-        return ownedBy(create('text', String(data), 'createTextNode'), this);
+        var d = this && this[SLOT];
+        var ownerId = (d && d.gen === gen && d.t === 9) ? d.id : -1;
+        var r = N.write(gen, 'create:text', typeof data === 'string' ? data : String(data), ownerId);
+        if (typeof r === 'string') {
+            throw new DOMException("Failed to execute 'createTextNode' on 'Document'.", r);
+        }
+        return wrapNew(r, 3, Text.prototype);
     };
     Document.prototype.createComment = function (data) {
-        return ownedBy(create('comment', String(data), 'createComment'), this);
+        var d = this && this[SLOT];
+        var ownerId = (d && d.gen === gen && d.t === 9) ? d.id : -1;
+        var r = N.write(gen, 'create:comment', typeof data === 'string' ? data : String(data), ownerId);
+        if (typeof r === 'string') {
+            throw new DOMException("Failed to execute 'createComment' on 'Document'.", r);
+        }
+        return wrapNew(r, 8, Comment.prototype);
     };
     // DOM §4.5 importNode: a copy for this document. Nodes here all share
     // the one Rust Document, so importing is cloning.
@@ -5814,7 +7354,25 @@ const WRAPPERS_JS: &str = r#"
         return ownedBy(node.cloneNode(!!deep), this);
     };
     Document.prototype.createDocumentFragment = function () {
-        return ownedBy(create('fragment', '', 'createDocumentFragment'), this);
+        var d = this && this[SLOT];
+        var ownerId = (d && d.gen === gen && d.t === 9) ? d.id : -1;
+        var r = N.write(gen, 'create:fragment', '', ownerId);
+        if (typeof r === 'string') {
+            throw new DOMException("Failed to execute 'createDocumentFragment' on 'Document'.", r);
+        }
+        return wrapNew(r, 11, DocumentFragment.prototype);
+    };
+    // `new DocumentFragment()`, `new Text(data)` and `new Comment(data)` make
+    // nodes of the current document, as its factories do; cargurus.com's
+    // header (Radix UI Select) builds its portal in a `new DocumentFragment()`.
+    MAKE.DocumentFragment = function () { return Document.prototype.createDocumentFragment.call(g.document); };
+    MAKE.Text = function (data) { return Document.prototype.createTextNode.call(g.document, data === undefined ? '' : data); };
+    MAKE.Comment = function (data) { return Document.prototype.createComment.call(g.document, data === undefined ? '' : data); };
+    // `new Document()`: a new document with no children.
+    MAKE.Document = function () {
+        var d = new g.DOMParser().parseFromString('<html></html>', 'text/html');
+        while (d.firstChild) d.removeChild(d.firstChild);
+        return d;
     };
     // DOM Range (DOM §5) and createContextualFragment (DOM Parsing). A new
     // range is collapsed at the start of its document. createContextualFragment
@@ -6768,16 +8326,63 @@ const WRAPPERS_JS: &str = r#"
     // by the HTMLMediaElement getters. `__rk.mediaEvent(id, type, state)` sets it (when
     // `state` is given, as JSON) and then fires `type` (when given): trusted, at the
     // element only, so a handler reads the state as of its own event.
-    var MEDIA_INITIAL = { rs: 0, ns: 0, duration: null, src: '', error: null, w: 0, h: 0, buffered: [], seekable: [] };
+    // M1.4: what a playback call changed at once (`over`), the volume, muted and rate
+    // script set, and the play() promises waiting (HTML §4.8.11.8): resolved when
+    // `playing` fires, rejected when `pause` or a new load's `emptied` (AbortError) or a
+    // source failure (NotSupportedError) does.
+    var MEDIA_INITIAL = { rs: 0, ns: 0, duration: null, src: '', error: null, w: 0, h: 0, buffered: [], seekable: [], paused: true, seeking: false, ended: false, t: 0, seq: 0 };
     var mediaStates = new WeakMap();
+    var mediaLocal = new WeakMap();
+    function mediaLocalOf(el) {
+        var l = mediaLocal.get(el);
+        if (!l) {
+            l = { seq: 0, over: null, volume: 1, muted: null, rate: 1, defaultRate: 1, pending: [] };
+            mediaLocal.set(el, l);
+        }
+        return l;
+    }
     __rk.mediaEvent = function (id, type, state) {
         var target = typeof id === 'number' ? wrap(id) : null;
         if (!target) return;
-        if (state) mediaStates.set(target, JSON.parse(state));
+        if (state) {
+            var st = JSON.parse(state);
+            // JSON has no Infinity: an MSE stream of unknown length sends it as a string.
+            if (st.duration === 'Infinity') st.duration = Infinity;
+            mediaStates.set(target, st);
+            var l = mediaLocal.get(target);
+            if (l && l.over && st.seq >= l.seq) l.over = null;
+        }
         if (!type) return;
+        // A new load (HTML §4.8.11.5): playbackRate is back to defaultPlaybackRate (the
+        // engine fires `ratechange` when that changed it).
+        var reset = mediaLocal.get(target);
+        if (type === 'emptied' && reset) reset.rate = reset.defaultRate;
         var ev = make('Event', type);
         trust(ev);
         dispatchTo(target, ev);
+        var local = mediaLocal.get(target);
+        if (!local || !local.pending.length) return;
+        if (type === 'emptied') {
+            local.pending.splice(0).forEach(function (x) {
+                x[1](new g.DOMException('The play() request was interrupted by a new load request.', 'AbortError'));
+            });
+        } else if (type === 'playing') {
+            local.pending.splice(0).forEach(function (x) { x[0](); });
+        } else if (type === 'pause') {
+            local.pending.splice(0).forEach(function (x) {
+                x[1](new g.DOMException('The play() request was interrupted by a call to pause().', 'AbortError'));
+            });
+        } else if (type === 'error' && mediaStates.get(target).error === 4) {
+            local.pending.splice(0).forEach(function (x) {
+                x[1](new g.DOMException('The element has no supported sources.', 'NotSupportedError'));
+            });
+        }
+    };
+    // MEDIA-AVF M1 step 5: the engine asks for a `controls` media element's controls
+    // (web_media_controls.js builds them).
+    __rk.mediaControls = function (id) {
+        var target = typeof id === 'number' ? wrap(id) : null;
+        if (target && __rk.buildMediaControls) __rk.buildMediaControls(target);
     };
     __rk.imageLoaded = function (id, width, height, url) {
         var target = typeof id === 'number' ? wrap(id) : null;
@@ -7021,7 +8626,9 @@ const WRAPPERS_JS: &str = r#"
     // (the event is trusted) nor replace it. The key arrives as an
     // argument, never in script source (`DomBindings::fire_key_event`).
     __rk.fireKey = function (id, type, init) {
-            var target = typeof id === 'number' ? wrap(id) : g.document.activeElement;
+            // The focused element itself, inside a shadow tree too (not
+            // `document.activeElement`, its host there).
+            var target = typeof id === 'number' ? wrap(id) : (__rk.focusedElement() || g.document.activeElement);
             if (!target) return true;
             init = bare(init);
             init.bubbles = true;
@@ -7141,7 +8748,7 @@ const WRAPPERS_JS: &str = r#"
     EventTarget.prototype.addEventListener = function (type, cb, opts) {
         if (typeof cb !== 'function' && !(cb && typeof cb.handleEvent === 'function')) return;
         var t = thisTarget(this), all = LISTENERS.get(t);
-        if (!all) { all = {}; LISTENERS.set(t, all); }
+        if (!all) { all = objCreate(null); LISTENERS.set(t, all); }
         type = String(type);
         var list = all[type] || (all[type] = []), capture = flag(opts, 'capture');
         // The `signal` option: an aborted signal adds nothing, and a later
@@ -7257,12 +8864,32 @@ const WRAPPERS_JS: &str = r#"
     //      global document, attached to it or not (`createElement('body')`
     //      forwards too; the spec never asks whether it is THE body element).
     function isBodyOrFrameset(t) {
-        if (t.nodeType !== 1) return false;
+        // The Window is not a node: asking it for `nodeType` would be named access on the
+        // Window, a walk of the whole document per event (STRESS-SPEED).
+        if (t === g || t.nodeType !== 1) return false;
         var n = t.localName;
         return n === 'body' || n === 'frameset';
     }
     function windowHandlerTarget(t) {
         return isBodyOrFrameset(t) ? (t.ownerDocument === doc ? g : null) : t;
+    }
+    // `name` on the Window, its prototypes and EventTarget's, but never named access on the
+    // Window (web_named_access.js's WindowProperties, which walks the whole document): an
+    // element an id or name picks out is not an event handler. Every event that reaches the
+    // Window asks for its `on<type>` (STRESS-SPEED: `ontodo-add` and friends on Speedometer).
+    // The helpers of install time: a page that replaces them (or `Function.prototype.call`)
+    // does not change what dispatch reads.
+    var winProtoOf = Object.getPrototypeOf, winOwnDesc = Object.getOwnPropertyDescriptor;
+    var winTag = Function.prototype.bind.bind(Function.prototype.call)(Object.prototype.toString);
+    var winBindCall = Function.prototype.bind.bind(Function.prototype.call);
+    function windowProperty(name) {
+        var W = g.Window, named = W && winProtoOf(W.prototype);
+        for (var o = g; o; o = winProtoOf(o)) {
+            if (o === named && winTag(o) === '[object WindowProperties]') continue;
+            var d = winOwnDesc(o, name);
+            if (d) return d.get ? winBindCall(d.get)(g) : d.value;
+        }
+        return undefined;
     }
     function handlerOf(t, type) {
         if (PLAIN.has(t)) return undefined;
@@ -7272,6 +8899,7 @@ const WRAPPERS_JS: &str = r#"
         if (WINDOW_HANDLER_TYPES[type] && isBodyOrFrameset(t)) return undefined;
         var a = ASSIGNED.get(t);
         if (a && type in a) return a[type];
+        if (t === g) return windowProperty('on' + type);
         if (!t[SLOT] || t.nodeType !== 1) return t['on' + type];
         // A type with no accessor (a custom event) is still a data property.
         if (!HANDLER_TYPES[type]) {
@@ -7403,12 +9031,16 @@ const WRAPPERS_JS: &str = r#"
         Object.defineProperty(g.HTMLBodyElement.prototype, name, desc);
         Object.defineProperty(g.HTMLFrameSetElement.prototype, name, desc);
     });
-    function invoke(t, event, phase, capture) {
+    function invoke(t, event, phase, capture, at) {
         mapSet(EV_CURRENT, event, t);
         mapSet(EV_PHASE, event, phase);
         // A listener sees the target as its own tree sees it: a node inside a
         // shadow tree is the host to a listener outside.
-        if (HOOKS.retarget && event[ORIGIN]) mapSet(EV_TARGET, event, HOOKS.retarget(event[ORIGIN], t));
+        var pinfo = at === undefined ? undefined : mapGet(PINFO, event);
+        if (pinfo) {
+            mapSet(EV_TARGET, event, pinfo.tgt[at]);
+            if (pinfo.rt0) setRelated(event, pinfo.rt[at]);
+        } else if (HOOKS.retarget && event[ORIGIN]) mapSet(EV_TARGET, event, HOOKS.retarget(event[ORIGIN], t));
         var type = evType(event);
         var all = LISTENERS.get(t), list = all && all[type];
         // A replayed `load` (below) reaches only what its record holds.
@@ -7420,7 +9052,7 @@ const WRAPPERS_JS: &str = r#"
         if (legacy && mapHas(EVTYPE, event) && !(list && list.length) && typeof handlerOf(t, type) !== 'function' &&
             ((all && all[legacy] && all[legacy].length) || typeof handlerOf(t, legacy) === 'function')) {
             mapSet(EVTYPE, event, legacy);
-            try { invoke(t, event, phase, capture); } finally { mapSet(EVTYPE, event, type); }
+            try { invoke(t, event, phase, capture, at); } finally { mapSet(EVTYPE, event, type); }
             return;
         }
         if (list) {
@@ -7457,6 +9089,51 @@ const WRAPPERS_JS: &str = r#"
         var p = n.parentNode;
         // A composed event goes on from a shadow root to its host.
         return p || (HOOKS.shadowParent ? HOOKS.shadowParent(n, event) : null);
+    }
+    // The engine's own relatedTarget field is a plain own property: a listener sees the one its tree
+    // sees (DOM §2.9 sets it per node of the path).
+    function setRelated(event, v) {
+        if (hasOwn(event, 'relatedTarget')) { try { event.relatedTarget = v; } catch (_) {} }
+    }
+    // DOM §2.9 "dispatch": the event path through shadow trees, one entry per node, from the target
+    // out: `tgt` the target a listener there sees, `rt` its relatedTarget, `rootClosed` and
+    // `slotClosed` what composedPath() hides. A parent is a node's assigned slot, else its parent;
+    // a shadow root's is its host, unless the event is not composed and the root is the target's own.
+    // The walk stops at the relatedTarget's retargeting: an event between two nodes of one closed
+    // tree never reaches outside it, and an event at a host whose relatedTarget is inside it
+    // reaches no listener at all (an empty path).
+    function shadowPath(t, event) {
+        var SE = HOOKS.shadowEvent, nodes = [];
+        var rt0 = hasOwn(event, 'relatedTarget') ? event.relatedTarget : null;
+        if (rt0 !== null && rt0 !== g && rt0 !== doc && !(typeof rt0 === 'object' && rt0[SLOT])) rt0 = null;
+        var info = { tgt: [], rt: [], adj: [], rootClosed: [], slotClosed: [], shadowed: [], rt0: rt0 };
+        // The parent chain, in one host call; the Window after the document (not for `load`).
+        var chain = t === g || t === doc ? null : SE.path(t, !!event.composed);
+        if (!chain) return null;
+        var n = chain.nodes.length;
+        if (chain.nodes[n - 1] === doc && evType(event) !== 'load') {
+            chain.nodes.push(g); chain.flags.push(0); chain.ids.push(-1); chain.roots.push(-1);
+        }
+        var total = chain.nodes.length;
+        var related = rt0 ? HOOKS.retarget(rt0, t) : null;
+        if (t === related && t !== rt0) return { nodes: nodes, info: info };
+        function add(k, adj, rel, cur) {
+            nodes.push(chain.nodes[k]); info.tgt.push(cur); info.adj.push(adj); info.rt.push(rel);
+            info.shadowed.push((chain.flags[k] & 16) !== 0); info.rootClosed.push((chain.flags[k] & 2) !== 0); info.slotClosed.push((chain.flags[k] & 4) !== 0);
+        }
+        add(0, t, related, t);
+        var cur = t, troot = chain.roots[0], inside = true;
+        // Out of the target's own tree: the next node is the host of the tree's root.
+        if (total > 1 && (chain.flags[1] & 8) && chain.ids[0] === troot) inside = false;
+        for (var k = 1; k < total; k++) {
+            var parent = chain.nodes[k];
+            var rel = rt0 ? HOOKS.retarget(rt0, parent) : null;
+            if (parent === g || inside) add(k, null, rel, cur);
+            else if (parent === rel) break;
+            else { cur = parent; troot = chain.roots[k]; inside = true; add(k, parent, rel, cur); }
+            if (k + 1 < total && (chain.flags[k + 1] & 8) && chain.ids[k] === troot) inside = false;
+        }
+        return { nodes: nodes, info: info };
     }
     // What a `load` dispatched at `target` right now would call: its own
     // listeners and handler, and the capturing listeners above it (`load`
@@ -7524,19 +9201,25 @@ const WRAPPERS_JS: &str = r#"
         // Only the engine's own event, on its one dispatch, is trusted.
         stamp(event);
         if (setHas(UNDISPATCHED, event)) setDrop(UNDISPATCHED, event); else setDrop(TRUSTED, event);
-        var t = thisTarget(this), path = [], i;
-        for (var n = t; n; n = eventParent(n, event)) path.push(n);
+        var t = thisTarget(this), path = [], i, pinfo = null;
+        if (HOOKS.shadowEvent) {
+            var built = shadowPath(t, event);
+            if (built) { path = built.nodes; pinfo = built.info; mapSet(PINFO, event, pinfo); }
+        }
+        if (!pinfo) {
+            for (var n = t; n; n = eventParent(n, event)) path.push(n);
+        }
         mapSet(EV_TARGET, event, t);
         event[ORIGIN] = t;
         event[PATH] = path;
-        var activated = activationFor(t, event);
+        var activated = path.length ? activationFor(t, event) : null;
         setAdd(DISPATCHING, event);
         try {
-            for (i = path.length - 1; i > 0 && !event[STOP]; i--) invoke(path[i], event, 1, true);
-            if (!event[STOP]) invoke(t, event, 2, true);
-            if (!event[STOP]) invoke(t, event, 2, false);
+            for (i = path.length - 1; i > 0 && !event[STOP]; i--) invoke(path[i], event, 1, true, pinfo ? i : undefined);
+            if (path.length && !event[STOP]) invoke(t, event, 2, true, pinfo ? 0 : undefined);
+            if (path.length && !event[STOP]) invoke(t, event, 2, false, pinfo ? 0 : undefined);
             if (event.bubbles) {
-                for (i = 1; i < path.length && !event[STOP]; i++) invoke(path[i], event, 3, false);
+                for (i = 1; i < path.length && !event[STOP]; i++) invoke(path[i], event, 3, false, pinfo ? i : undefined);
             }
         } finally {
             setDrop(DISPATCHING, event);
@@ -7545,7 +9228,20 @@ const WRAPPERS_JS: &str = r#"
             mapSet(EV_PHASE, event, 0);
             // After dispatch the target is the outermost host (the node
             // itself when it is in the document), and there is no path.
-            mapSet(EV_TARGET, event, HOOKS.retarget ? HOOKS.retarget(t, g) : t);
+            if (pinfo) {
+                // The last node with a target of its own: if that target, or its relatedTarget, is in a
+                // shadow tree, both read null once the dispatch is over; an event no listener heard has
+                // no target.
+                var last = -1;
+                for (var j = pinfo.adj.length - 1; j >= 0 && last < 0; j--) if (pinfo.adj[j]) last = j;
+                var SEnd = HOOKS.shadowEvent;
+                if (last < 0) mapSet(EV_TARGET, event, null);
+                else if (pinfo.shadowed[last] || (pinfo.rt[last] && SEnd && SEnd.inShadow(pinfo.rt[last]))) {
+                    mapSet(EV_TARGET, event, null);
+                    if (pinfo.rt0) setRelated(event, null);
+                } else mapSet(EV_TARGET, event, pinfo.adj[last]);
+                mapSet(PINFO, event, null);
+            } else mapSet(EV_TARGET, event, HOOKS.retarget ? HOOKS.retarget(t, g) : t);
             event[ORIGIN] = null;
             event[PATH] = null;
         }
@@ -7666,7 +9362,35 @@ const WRAPPERS_JS: &str = r#"
         enumerable: true, configurable: true
     });
     // The nodes the event is going through, target first; empty outside dispatch.
-    Event.prototype.composedPath = function () { return this[PATH] ? this[PATH].slice() : []; };
+    // DOM §2.2 composedPath(): the path as the current listener may see it. A node inside a closed
+    // tree is hidden from a listener outside it (and a closed tree's slot, from the tree it slots into).
+    Event.prototype.composedPath = function () {
+        var path = this[PATH];
+        if (!path) return [];
+        var pi = mapGet(PINFO, this);
+        if (!pi) return path.slice();
+        var current = mapGet(EV_CURRENT, this);
+        if (!current || !path.length) return [];
+        var out = [current], level = 0, at = 0, idx;
+        for (idx = path.length - 1; idx >= 0; idx--) {
+            if (pi.rootClosed[idx]) level++;
+            if (path[idx] === current) { at = idx; break; }
+            if (pi.slotClosed[idx]) level--;
+        }
+        var now = level, max = level;
+        for (idx = at - 1; idx >= 0; idx--) {
+            if (pi.rootClosed[idx]) now++;
+            if (now <= max) out.unshift(path[idx]);
+            if (pi.slotClosed[idx]) { now--; if (now < max) max = now; }
+        }
+        now = level; max = level;
+        for (idx = at + 1; idx < path.length; idx++) {
+            if (pi.slotClosed[idx]) now++;
+            if (now <= max) out.push(path[idx]);
+            if (pi.rootClosed[idx]) { now--; if (now < max) max = now; }
+        }
+        return out;
+    };
     Event.prototype.stopPropagation = function () { this[STOP] = true; };
     // DOM §2.2: the legacy alias. Reading it is the stop-propagation flag;
     // setting it true is stopPropagation(), setting it false does nothing.
@@ -7701,8 +9425,17 @@ const WRAPPERS_JS: &str = r#"
         this.detail = detail === undefined ? null : detail;
     };
     g.Event = Event;
-    // Defined by index: no array method of another window's realm runs.
-    fixed(EVENT_PROTOS, EVENT_PROTOS.length, Event.prototype);
+    // Defined by index: no array method of another window's realm runs. The
+    // first slot a gone realm left, else a new one (REALM-LEAK-FIX).
+    var ownProto = Event.prototype, ownProtoSlot = 0;
+    while (ownProtoSlot < EVENT_PROTOS.length && EVENT_PROTOS[ownProtoSlot] !== null) ownProtoSlot++;
+    if (ownProtoSlot < EVENT_PROTOS.length) EVENT_PROTOS[ownProtoSlot] = ownProto;
+    else fixed(EVENT_PROTOS, ownProtoSlot, ownProto);
+    // This realm's document is going away (`DomBindings::drop_child`): its
+    // `Event.prototype` leaves the table every realm of the tree shares.
+    __rk.dropEventProto = function () {
+        if (EVENT_PROTOS[ownProtoSlot] === ownProto) EVENT_PROTOS[ownProtoSlot] = null;
+    };
     g.CustomEvent = CustomEvent;
     __rk.keepCtor('Event', Event);
     __rk.keepCtor('CustomEvent', CustomEvent);
@@ -7753,6 +9486,109 @@ const WRAPPERS_JS: &str = r#"
     // The global `document` becomes the Document wrapper.
     var doc = g.document;
     Object.setPrototypeOf(doc, Document.prototype);
+    // DOCUMENT-ACCESSORS-ON-PROTOTYPE: readyState, cookie, referrer, URL,
+    // domain and lastModified are accessors on Document.prototype, as in
+    // Chrome for Testing 148 (enumerable, configurable; cookie and domain
+    // with setters; a getter called on a non-document throws TypeError), not
+    // own data properties of `document`. A page that wraps one does
+    // Object.getOwnPropertyDescriptor(Document.prototype, name).get.call(document)
+    // (Transcend's airgap.js on vimeo): that descriptor was undefined.
+    // Each document's values live here; the engine writes them through
+    // __rk.setDocState, since a page's assignment to a getter-only docAccessor
+    // does nothing (TypeError in strict code), as in Chrome.
+    var docStateMap = new WeakMap();
+    function docPad2(n) { return (n < 10 ? '0' : '') + n; }
+    function docLastModifiedNow() {
+        var t = new Date();
+        return docPad2(t.getMonth() + 1) + '/' + docPad2(t.getDate()) + '/' + t.getFullYear() + ' ' +
+            docPad2(t.getHours()) + ':' + docPad2(t.getMinutes()) + ':' + docPad2(t.getSeconds());
+    }
+    // A document no engine code set up (DOMParser's, createHTMLDocument's)
+    // reads Chrome's defaults: complete, the creator's URL, no referrer.
+    function docStateOf(d) {
+        // A real document is a host node (slotOf throws 'Illegal
+        // invocation' for an object that only inherits the prototype).
+        if (!(d instanceof Document)) throw new TypeError('Illegal invocation');
+        slotOf(d);
+        var st = docStateMap.get(d);
+        if (!st) {
+            st = { readyState: 'complete', URL: docStateMap.get(doc) ? docStateMap.get(doc).URL : 'about:blank',
+                   referrer: '', lastModified: docLastModifiedNow() };
+            docStateMap.set(d, st);
+        }
+        return st;
+    }
+    docStateMap.set(doc, {
+        readyState: Object.prototype.hasOwnProperty.call(doc, 'readyState') ? String(doc.readyState) : 'loading',
+        URL: Object.prototype.hasOwnProperty.call(doc, 'URL') ? String(doc.URL) : 'about:blank',
+        referrer: Object.prototype.hasOwnProperty.call(doc, 'referrer') ? String(doc.referrer) : '',
+        lastModified: docLastModifiedNow()
+    });
+    ['readyState', 'cookie', 'referrer', 'URL', 'domain', 'lastModified'].forEach(function (k) { delete doc[k]; });
+    // The window's effective domain (HTML "document.domain"): the host of
+    // the page's URL until script sets a parent domain. Every document of
+    // this window reads it, as Chrome's DOMParser and createHTMLDocument
+    // documents do.
+    var docEffectiveDomain = null;
+    function docHostOf(url) {
+        var m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^@\/?#]*@)?(\[[^\]]*\]|[^:\/?#]*)/i.exec(url);
+        return m ? m[1].toLowerCase() : '';
+    }
+    var docCookieAccess = null;
+    function docAccessor(name, get, set) {
+        // No `set` key at all for a getter-only member: Boa refuses an
+        // explicit `set: undefined`.
+        var desc = { get: get, enumerable: true, configurable: true };
+        if (set) desc.set = set;
+        Object.defineProperty(Document.prototype, name, desc);
+    }
+    docAccessor('readyState', function () { return docStateOf(this).readyState; });
+    docAccessor('URL', function () { return docStateOf(this).URL; });
+    docAccessor('referrer', function () { return docStateOf(this).referrer; });
+    docAccessor('lastModified', function () { return docStateOf(this).lastModified; });
+    docAccessor('domain', function () {
+        docStateOf(this);
+        return docEffectiveDomain !== null ? docEffectiveDomain : docHostOf(docStateOf(doc).URL);
+    }, function (v) {
+        docStateOf(this);
+        // HTML "document.domain" setter: a document with no browsing context
+        // (DOMParser's, createHTMLDocument's) refuses it, as Chrome 148 does.
+        if (this !== doc) {
+            throw new DOMException("Failed to set the 'domain' property on 'Document': " +
+                "the document has no browsing context.", 'SecurityError');
+        }
+        var now = docEffectiveDomain !== null ? docEffectiveDomain : docHostOf(docStateOf(doc).URL);
+        v = String(v).toLowerCase();
+        // A single label is a public suffix ('test', 'com'); Chrome refuses it.
+        // Multi-label public suffixes (co.uk) need the public suffix list,
+        // which the engine does not carry yet.
+        if (v.indexOf('.') < 0) {
+            throw new DOMException("Failed to set the 'domain' property on 'Document': '" + v +
+                "' is a top-level domain.", 'SecurityError');
+        }
+        // The current host or a parent of it; anything else is refused.
+        if (v === '' || !(v === now || (now.length > v.length && now.slice(-(v.length + 1)) === '.' + v))) {
+            throw new DOMException("Failed to set the 'domain' property on 'Document': '" + v +
+                "' is not a suffix of '" + now + "'.", 'SecurityError');
+        }
+        docEffectiveDomain = v;
+    });
+    // The page's own document reads and writes the cookie jar the engine
+    // hands over (__rk.cookieAccess); any other document has no cookies.
+    docAccessor('cookie', function () {
+        docStateOf(this);
+        return this === doc && docCookieAccess ? docCookieAccess.get() : '';
+    }, function (v) {
+        docStateOf(this);
+        if (this === doc && docCookieAccess) docCookieAccess.set(String(v));
+    });
+    __rk.cookieAccess = function (get, set) { docCookieAccess = { get: get, set: set }; };
+    // The engine's writes: `document.readyState = ...` and friends from Rust.
+    __rk.setDocState = function (d, name, value) {
+        var st = docStateOf(d);
+        st[name] = String(value);
+        if (name === 'URL') docEffectiveDomain = d === doc ? null : docEffectiveDomain;
+    };
     // The stub's own factories would shadow the Rust-backed ones.
     delete doc.createElement;
     delete doc.createTextNode;
@@ -7771,9 +9607,23 @@ const WRAPPERS_JS: &str = r#"
             var s = el != null ? el[SLOT] : undefined;
             if (s && s.gen === gen) N.checked(s.gen, s.id, v);
         },
+        noteIndeterminate: function (el, v) {
+            var s = el != null ? el[SLOT] : undefined;
+            if (s && s.gen === gen) N.indeterminate(s.gen, s.id, !!v);
+        },
         noteSubmit: function (form, submitter) {
             var s = form != null ? form[SLOT] : undefined, b = submitter != null ? submitter[SLOT] : undefined;
             if (s && s.gen === gen) N.submit(s.gen, s.id, b && b.gen === gen ? b.id : null);
+        },
+        // The DOM's form generation: equal readings mean no form control could
+        // have joined or left a form in between.
+        formGen: function (el) {
+            var s = el != null ? el[SLOT] : undefined;
+            return s && s.gen === gen ? N.info(s.gen, s.id, 'formGen') : null;
+        },
+        anyFormAttr: function (el) {
+            var s = el != null ? el[SLOT] : undefined;
+            return s && s.gen === gen ? N.info(s.gen, s.id, 'anyFormAttr') : null;
         },
         setActivation: function (f) { activation = f; },
         // The engine's own click, reset and dispatch, for the activation
@@ -7784,8 +9634,23 @@ const WRAPPERS_JS: &str = r#"
         setImplicitSubmit: function (f) { implicitSubmit = f; },
         setPickOption: function (f) { pickOption = f; }
     };
+    // window.stop(): drops the navigations script has asked for and stops the load (the engine
+    // takes the flag). The script goes on running. Defined over web_platform.js's no-op.
+    Object.defineProperty(g, 'stop', { value: function stop() {
+        N.stop();
+        // Chrome 148: the document is complete inside the stopping script, and readystatechange
+        // fires for it, from a classic parser script as from a deferred or module one (c19, c20).
+        if (doc.readyState !== 'complete') {
+            __rk.setDocState(doc, 'readyState', 'complete');
+            __rk.fire('document', 'readystatechange');
+        }
+        // What is in flight is aborted, after this script: a fetch rejects with a TypeError, an
+        // XHR fires abort. What the page starts afterwards is not touched.
+        var mark = __rk.net && __rk.net.mark ? __rk.net.mark() : 0;
+        Promise.resolve().then(function () { if (__rk.net && __rk.net.stopAll) __rk.net.stopAll(mark); });
+    }, writable: true, configurable: true, enumerable: true });
     // For web_history.js, which deletes it: script asks for a navigation.
-    g.__rkNavInternals = { navigate: function (url, replace) { N.navigate(String(url), !!replace); } };
+    g.__rkNavInternals = { navigate: function (url, replace, kind) { N.navigate(String(url), !!replace, String(kind || 'assign')); } };
     // For web_scripts.js, which deletes it: a script element to fetch and run.
     g.__rkScriptInternals = {
         fetch: function (el, url, inOrder) {
@@ -7821,6 +9686,14 @@ const WRAPPERS_JS: &str = r#"
         if (!s || s.gen !== gen) return -1;
         return N.info(s.gen, s.id, 'sheetGen');
     };
+    // web_cssom.js: a <link rel=stylesheet>'s loaded sheet. Without `text`:
+    // a number that changes when the sheet does, 0 while it has none. With
+    // `text`: the sheet's text, or null when it is another origin's.
+    __rk.linkSheet = function (node, text) {
+        var s = node != null ? node[SLOT] : undefined;
+        if (!s || s.gen !== gen) return text ? null : 0;
+        return N.info(s.gen, s.id, text ? 'linkSheetText' : 'linkSheet');
+    };
 
     // For dom/editing.js, which deletes it.
     g.__rkEditInternals = {
@@ -7846,10 +9719,12 @@ const WRAPPERS_JS: &str = r#"
 
     __rk.domReset = function (newGen) {
         gen = newGen;
-        cache = new Map();
+        cache = objCreate(null);
+        TOKENS = objCreate(null);
+        tokCount = 0;
         var root = N.root(gen, 'document');
-        Object.defineProperty(doc, SLOT, { value: slotRecord(root), configurable: true });
-        if (typeof root === 'number') cache.set(root, doc);
+        Object.defineProperty(doc, SLOT, { value: slotRecord(root, 9), configurable: true });
+        if (typeof root === 'number') cache[root] = doc;
     };
     __rk.domReset(0);
 })(globalThis);
@@ -8338,6 +10213,12 @@ mod tests {
             ]
         );
         assert_eq!(log.records[5].child, Some(outside));
+        // POSITIONAL-REMOVALS: what leaves a parent records its place; what joins one does not. `outside`
+        // was appended after `main`'s own element, which is the one before its gap.
+        assert!(log.records[5].gap.is_some(), "the old side of a move");
+        assert_eq!(log.records[6].gap, None, "the new side of a move");
+        assert!(log.records[7].gap.is_some_and(|g| g.after.is_some()), "a remove");
+        assert!(log.records[9..13].iter().all(|r| r.gap.is_none()), "inserts");
         assert!(b.take_mutation_log().is_empty(), "taking resets it");
         assert_eq!(b.take_dirty(), DomDirty::Style, "the bucket is unchanged by the log");
     }
@@ -8355,6 +10236,32 @@ mod tests {
         assert!(log.full && log.records.is_empty());
         assert!(!log.is_empty());
         assert!(b.take_mutation_log().is_empty());
+    }
+
+    /// #2945: past the cap the frame's view is full and keeps no records, but the writes since the
+    /// last forced build are kept for its splice, up to the same cap of their own.
+    #[test]
+    fn a_full_log_keeps_the_writes_since_the_last_forced_build() {
+        let record = |node| crate::MutationRecord { node, kind: crate::MutationKind::Attribute, attr: Some("class".into()), old: None, child: None, gap: None };
+        let mut log = crate::MutationLog::default();
+        for i in 0..crate::MUTATION_LOG_CAP + 10 {
+            log.push(record(i));
+        }
+        assert!(log.forced_since(false).full, "no forced build yet: the suffix is the whole log");
+        log.forced_built();
+        log.push(record(1));
+        log.push(record(2));
+        let suffix = log.forced_since(false);
+        assert!(!suffix.full);
+        assert_eq!(suffix.records.iter().map(|r| r.node).collect::<Vec<_>>(), vec![1, 2]);
+        assert!(log.forced_since(true).full, "an unlogged mark since the forced build");
+        for i in 0..crate::MUTATION_LOG_CAP {
+            log.push(record(i));
+        }
+        assert!(log.forced_since(false).full, "the suffix has the same cap");
+        let frame = log.take_frame();
+        assert!(frame.full && frame.records.is_empty(), "the frame's view stays full");
+        assert!(log.take_frame().is_empty(), "taking resets both");
     }
 
     /// Exact `LABEL_PART_MAX` (48) keeps the id; one more character adds `…`.
@@ -8396,4 +10303,59 @@ fn layer_reads<'a>(props: impl Iterator<Item = &'a str>) -> Option<u8> {
         };
     }
     Some(reads)
+}
+
+/// A document's named-access index: each id, and each name on an embed/form/img/object, to its
+/// elements in tree order; `true` where an iframe/frame carries the name (and no id says it).
+type NamedIndex = HashMap<String, (Vec<std::rc::Weak<Node>>, bool)>;
+
+thread_local! {
+    /// How many times named access on the Window walked a whole document (WINDOW-NAMED-INDEX).
+    static NAMED_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The last index built: for which document, at which DOM mutation generation. Weak nodes, so
+    /// it keeps no node (and no document) alive.
+    static NAMED_INDEX: RefCell<Option<(usize, u64, NamedIndex)>> = const { RefCell::new(None) };
+}
+
+/// Named access on the Window object (HTML §7.2.2.3): the elements whose id is `name`, or whose
+/// name is `name` on an embed, form, img or object, in tree order, and whether an iframe/frame
+/// carries the name. WINDOW-NAMED-INDEX: answered from an index of the whole document built in
+/// one walk and kept until any DOM tree on this thread changes (`mutation_generation`), so a page
+/// that reads missing globals (or the engine's own dispatch, before STRESS-SPEED's fix) no longer
+/// walks the document per read. The answers are the walk's: same matches, same order.
+fn named_lookup(document: &Document, name: &str) -> (Vec<Rc<Node>>, bool) {
+    let key = (document as *const Document as usize, rustkit_dom::mutation_generation());
+    NAMED_INDEX.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if !matches!(&*slot, Some((p, g, _)) if (*p, *g) == key) {
+            NAMED_WALKS.with(|w| w.set(w.get() + 1));
+            let mut index = NamedIndex::new();
+            document.traverse(|n| {
+                let Some(tag) = n.tag_name() else { return };
+                let is = |names: &[&str]| names.iter().any(|k| tag.eq_ignore_ascii_case(k));
+                let id = n.get_attribute("id").filter(|v| !v.is_empty());
+                if let Some(id) = id {
+                    index.entry(id.to_string()).or_default().0.push(Rc::downgrade(n));
+                }
+                if let Some(nm) = n.get_attribute("name").filter(|v| !v.is_empty() && Some(*v) != id) {
+                    if is(&["embed", "form", "img", "object"]) {
+                        index.entry(nm.to_string()).or_default().0.push(Rc::downgrade(n));
+                    } else if is(&["iframe", "frame"]) {
+                        index.entry(nm.to_string()).or_default().1 = true;
+                    }
+                }
+            });
+            *slot = Some((key.0, key.1, index));
+        }
+        match slot.as_ref().and_then(|(_, _, index)| index.get(name)) {
+            Some((nodes, frame)) => (nodes.iter().filter_map(std::rc::Weak::upgrade).collect(), *frame),
+            None => (Vec::new(), false),
+        }
+    })
+}
+
+/// This thread's count of named-access document walks (a test's count).
+#[cfg(test)]
+pub(crate) fn named_walks() -> u64 {
+    NAMED_WALKS.with(|w| w.get())
 }

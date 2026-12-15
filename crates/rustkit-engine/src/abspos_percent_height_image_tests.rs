@@ -215,3 +215,33 @@ fn a_positioned_image_with_a_z_index_paints_over_a_later_sibling() {
     assert_eq!(engine.devtools_node_at(view, 50.0, 50.0).unwrap(), Some(node("#over")));
     assert_eq!(engine.devtools_node_at(view, 50.0, 450.0).unwrap(), Some(node("#later2")));
 }
+
+/// ebay Live's card thumbnails: an abspos `<img>` (`width: 100%; height:
+/// 100%`) inside a non-positioned inline `<a>`. Its containing block is the
+/// positioned card, not the `<a>`, but the re-anchor only reached the card's
+/// direct children, so the image kept the size it got against the inline
+/// (0 wide). `b` is the block control that already matched; `d` follows the
+/// 1:1 ratio from a `50%` width; `e` sits two inlines deep. Pete's hand test
+/// 12-06. Chrome for Testing 148.0.7778.216:
+/// `a:0:0:245:375 c:0:750:245:375 d:0:1125:123:123 e:0:1500:245:375`.
+#[test]
+#[cfg(all(target_os = "macos", feature = "headless"))]
+fn an_abspos_image_in_an_inline_takes_its_percentages_from_the_positioned_ancestor() {
+    let html = format!(
+        "<!doctype html><html><head><style>\
+         body {{ margin: 0 }}\
+         .card {{ position: relative; width: 245px; height: 375px }}\
+         .fill {{ position: absolute; width: 100%; height: 100%; top: 0 }}\
+         </style></head><body>\
+         <div class=card><a href='#'><img id=a class=fill src='{PNG}'></a></div>\
+         <div class=card><a href='#'><div id=b class=fill></div></a></div>\
+         <div class=card><a href='#'><img id=c class=fill src='{PNG}'>text</a></div>\
+         <div class=card><span><img id=d src='{PNG}' style='position: absolute; width: 50%; top: 0'></span></div>\
+         <div class=card><span><b><img id=e class=fill src='{PNG}' style='left: 0'></b></span></div>\
+         </body></html>"
+    );
+    assert_eq!(
+        image_rects(&html),
+        "a:0:0:245:375 c:0:750:245:375 d:0:1125:123:123 e:0:1500:245:375"
+    );
+}

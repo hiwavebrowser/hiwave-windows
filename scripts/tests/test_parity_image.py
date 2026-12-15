@@ -7,7 +7,7 @@ something plausible-but-wrong is a way the gate reports a number that means
 nothing, so the tests below are organised around those ways: a format it does
 not support, a truncated file, a header it half-understands.
 
-The decoder itself is checked against the 32 committed Chrome baselines rather
+The decoder itself is checked against the 33 committed Chrome baselines rather
 than a synthetic PNG. A hand-rolled fixture exercises the filter types the
 fixture author thought of; the real captures exercise the ones Chrome emits.
 """
@@ -83,7 +83,7 @@ def test_every_committed_baseline_decodes_to_its_declared_viewport():
     import json
 
     pngs = sorted(BASELINES.glob("*/*/baseline.png"))
-    assert len(pngs) == 32, f"expected 32 baselines, found {len(pngs)}"
+    assert len(pngs) == 35, f"expected 35 baselines, found {len(pngs)}"
     for path in pngs:
         image = read_png(path)
         rects = json.loads((path.parent / "layout-rects.json").read_text(encoding="utf-8"))

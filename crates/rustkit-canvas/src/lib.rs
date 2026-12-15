@@ -585,6 +585,15 @@ impl Path2D {
     }
 }
 
+/// Squared distance from `p` to segment `a`-`b`.
+fn point_segment_distance_sq(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 == 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) };
+    let (cx, cy) = (a.0 + t * dx, a.1 + t * dy);
+    (p.0 - cx).powi(2) + (p.1 - cy).powi(2)
+}
+
 // ==================== Canvas State ====================
 
 /// Line cap style.
@@ -1204,6 +1213,17 @@ impl CanvasRenderingContext2D {
         self.path = Path2D::new();
     }
 
+    /// Run `f` with `path` standing in for the current path, then put the current path back: the
+    /// `Path2D` overloads of fill, stroke, clip, isPointInPath and isPointInStroke (HTML
+    /// §4.12.5.1.14). Like the current path, `path` is in user space and goes through the
+    /// transform at use.
+    pub fn with_path<R>(&mut self, path: Path2D, f: impl FnOnce(&mut Self) -> R) -> R {
+        let kept = std::mem::replace(&mut self.path, path);
+        let out = f(self);
+        self.path = kept;
+        out
+    }
+
     /// Move to.
     pub fn move_to(&mut self, x: f32, y: f32) {
         self.path.move_to(x, y);
@@ -1368,6 +1388,99 @@ impl CanvasRenderingContext2D {
     }
 
     /// Fill the current path under the even-odd rule or non-zero.
+    /// `isPointInPath`: whether canvas-space point (`x`, `y`) is inside the
+    /// current path, filled by the winding rule `even_odd` names (HTML
+    /// 4.12.5.1.14). Open sub-paths count as closed; a point on an edge is
+    /// inside (Chrome 148). The path is kept in user space, so the point
+    /// goes back through the transform first. A point that is not finite,
+    /// or a transform that cannot be inverted, is outside.
+    pub fn is_point_in_path(&self, x: f32, y: f32, even_odd: bool) -> bool {
+        let Some((px, py)) = self.user_point(x, y) else {
+            return false;
+        };
+        let (mut winding, mut crossings) = (0i32, 0u32);
+        for sub in self.path.to_line_segments() {
+            let n = sub.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                let (a, b) = (sub[i], sub[(i + 1) % n]);
+                if a == b {
+                    continue;
+                }
+                if point_segment_distance_sq((px, py), a, b) == 0.0 {
+                    return true;
+                }
+                if (a.1 <= py) != (b.1 <= py) {
+                    let t = (py - a.1) / (b.1 - a.1);
+                    if px < a.0 + t * (b.0 - a.0) {
+                        crossings += 1;
+                        winding += if b.1 > a.1 { 1 } else { -1 };
+                    }
+                }
+            }
+        }
+        if even_odd { crossings % 2 == 1 } else { winding != 0 }
+    }
+
+    /// `isPointInStroke`: whether canvas-space point (`x`, `y`) is under the
+    /// stroke of the current path at the current line width and cap. Joins
+    /// count as round and dashes are not applied: the stroke it answers for
+    /// is the solid one (the part a dash leaves out is still "in").
+    pub fn is_point_in_stroke(&self, x: f32, y: f32) -> bool {
+        let Some((px, py)) = self.user_point(x, y) else {
+            return false;
+        };
+        let half = self.state.line_width / 2.0;
+        let cap = self.state.line_cap;
+        for sub in self.path.to_line_segments() {
+            let n = sub.len();
+            let closed = n > 2 && sub[0] == sub[n - 1];
+            for i in 0..n.saturating_sub(1) {
+                let (a, b) = (sub[i], sub[i + 1]);
+                let (len2, ends_open) = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2), !closed && (i == 0 || i + 2 == n));
+                if len2 == 0.0 {
+                    if point_segment_distance_sq((px, py), a, a) <= half * half && cap == LineCap::Round {
+                        return true;
+                    }
+                    continue;
+                }
+                // Along the segment (0..len) and across it.
+                let len = len2.sqrt();
+                let (dx, dy) = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+                let (along, across) = ((px - a.0) * dx + (py - a.1) * dy, ((px - a.0) * -dy + (py - a.1) * dx).abs());
+                let (lo, hi) = match cap {
+                    LineCap::Square if ends_open => (if i == 0 { -half } else { 0.0 }, if i + 2 == n { len + half } else { len }),
+                    _ => (0.0, len),
+                };
+                if along >= lo && along <= hi && across <= half {
+                    return true;
+                }
+                // Round joins everywhere; round caps at the open ends.
+                let round_end = |p: (f32, f32)| point_segment_distance_sq((px, py), p, p) <= half * half;
+                let interior_a = closed || i > 0;
+                let interior_b = closed || i + 2 < n;
+                if (interior_a || cap == LineCap::Round) && round_end(a) {
+                    return true;
+                }
+                if (interior_b || cap == LineCap::Round) && round_end(b) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// A canvas-space point in the path's user space.
+    fn user_point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let (ux, uy) = self.state.transform.inverse()?.apply(x, y);
+        (ux.is_finite() && uy.is_finite()).then_some((ux, uy))
+    }
+
     pub fn fill_with_rule(&mut self, even_odd: bool) {
         let segments = self.path.to_line_segments();
         if segments.is_empty() {
@@ -1434,32 +1547,6 @@ impl CanvasRenderingContext2D {
         }
         self.state.clip_rect = Some(b);
         self.record_clip();
-    }
-
-    /// Check if point is in path.
-    pub fn is_point_in_path(&self, x: f32, y: f32) -> bool {
-        // Simple bounding box check for now
-        let segments = self.path.to_line_segments();
-        for segment in &segments {
-            if segment.len() < 3 {
-                continue;
-            }
-            // Point-in-polygon test using ray casting
-            let mut inside = false;
-            let mut j = segment.len() - 1;
-            for i in 0..segment.len() {
-                let (xi, yi) = segment[i];
-                let (xj, yj) = segment[j];
-                if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
-                    inside = !inside;
-                }
-                j = i;
-            }
-            if inside {
-                return true;
-            }
-        }
-        false
     }
 
     // ==================== Text ====================
@@ -2294,9 +2381,9 @@ mod tests {
         ctx.rect(10.0, 10.0, 50.0, 50.0);
         
         // Point inside
-        assert!(ctx.is_point_in_path(25.0, 25.0));
+        assert!(ctx.is_point_in_path(25.0, 25.0, false));
         // Point outside
-        assert!(!ctx.is_point_in_path(5.0, 5.0));
+        assert!(!ctx.is_point_in_path(5.0, 5.0, false));
     }
     // ---- Bounded recording (PR #905 R1 HOLD, blocker 2)
 

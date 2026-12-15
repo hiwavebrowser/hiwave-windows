@@ -338,6 +338,18 @@ fn min_inner_main_size(container: &LayoutBox) -> f32 {
     }
 }
 
+/// A `min-height` that carries a percentage, resolved against `base`, the
+/// DEFINITE height of the container's containing block, as an inner size.
+/// `None` when `min-height` has no percentage (`min_inner_main_size` covers
+/// those). css-sizing-3 §5.1: a percentage min-height against a definite
+/// containing block is a length like any other, and the container's main
+/// size is clamped by it before its items flex (css-flexbox-1 §9.2 step 4,
+/// §9.7: the free space is that of the clamped main size).
+pub(crate) fn percent_min_inner_main_size(container: &LayoutBox, base: f32) -> Option<f32> {
+    let l = &container.style.min_height;
+    has_percentage(l).then(|| inner_main_from_spec(container, container.length_to_px(l, base)))
+}
+
 /// The `max-height` ceiling on a vertical main size, as an inner size, or
 /// infinity when there is none (or it is a percentage, which needs the
 /// containing block). The analogue of [`min_inner_main_size`].
@@ -442,6 +454,20 @@ pub(crate) fn layout_flex_container_at_resolved_percent_height(
     layout_flex_container_at(container, &container_box, None, None, Some(inner_height));
 }
 
+/// As [`layout_flex_container`], for a column on the block path whose
+/// `min-height` carries a percentage that resolves against a definite
+/// containing block (`min-height: 100%` under a `height: 800px` parent).
+/// `min_inner_main_size` reads style alone and cannot see that base, so the
+/// column was sized by its content stack and its `flex-grow` items never got
+/// the free space up to the floor (PERPLEXITY-CENTERING, Chrome 148: a
+/// `flex-grow: 1` item beside a 50px one is 750 tall in an 800 floor).
+pub(crate) fn layout_flex_container_with_percent_min_height(container: &mut LayoutBox, min_inner: f32) {
+    let container_box = container.dimensions.clone();
+    container.flex_layout_memoised(&container_box, None, None, None, Some(min_inner), |c| {
+        layout_flex_container_at_run(c, &container_box, None, None, None, Some(min_inner))
+    });
+}
+
 /// As [`layout_flex_container_in`], for a container that is itself a flex
 /// item whose parent flex has already fixed its used inner HEIGHT.
 ///
@@ -460,6 +486,22 @@ fn layout_flex_container_at(
     used_inner_height: Option<f32>,
     resolved_percent_inner_height: Option<f32>,
 ) {
+    container.flex_layout_memoised(container_box, positioning_cb, used_inner_height, resolved_percent_inner_height, None, |c| {
+        layout_flex_container_at_run(c, container_box, positioning_cb, used_inner_height, resolved_percent_inner_height, None)
+    });
+}
+
+/// `layout_flex_container_at` itself: the flex algorithm, run when the memo has no result
+/// (FLEX-MEMO, `LayoutBox::flex_layout_memoised`).
+fn layout_flex_container_at_run(
+    container: &mut LayoutBox,
+    container_box: &Dimensions,
+    positioning_cb: Option<&Dimensions>,
+    used_inner_height: Option<f32>,
+    resolved_percent_inner_height: Option<f32>,
+    percent_min_inner_main: Option<f32>,
+) {
+    crate::count_flex_layout();
     // A flex item is a formatting root (css-flexbox-1 §3): it encloses its
     // floats. Marked before anything lays an item out.
     for child in &mut container.children {
@@ -482,8 +524,12 @@ fn layout_flex_container_at(
     // viewport (Chromium 143: 800 and 800).
     let used_inner_cross_height = used_inner_height
         .or(resolved_percent_inner_height.filter(|_| container.style.flex_direction.is_row()));
-    let style_min_inner_main = min_inner_main_size(container);
+    let style_min_inner_main =
+        min_inner_main_size(container).max(percent_min_inner_main.unwrap_or(0.0));
     let style_max_inner_main = max_inner_main_size(container);
+    // A row's cross axis is the height, so the same min/max-height reads are
+    // its line's clamp in §9.4.8 rule 3 (step 5 and step 11b).
+    let row_cross_clamp = (min_inner_main_size(container), max_inner_main_size(container));
 
     let style = &container.style;
 
@@ -818,9 +864,16 @@ fn layout_flex_container_at(
     // definite cross size, the line's cross size IS the container's inner
     // cross size. Items align within that, never within a taller
     // content-derived line (oversized content overflows instead).
+    // Rule 3: with no definite cross size, a single line's content-derived
+    // cross size is clamped by the container's min/max cross size, so items
+    // align within a `min-height`. github's header bar (`height: 100%` of an
+    // auto-height header, `min-height: 68px`, `align-items: center`) centred
+    // its logo and menu in a 36px line at the bar's top, 16px above Chrome.
     if wrap == FlexWrap::NoWrap {
         if let (Some(cross), Some(line)) = (definite_inner_cross, lines.first_mut()) {
             line.cross_size = cross;
+        } else if let (Axis::Vertical, Some(line)) = (cross_axis, lines.first_mut()) {
+            line.cross_size = line.cross_size.min(row_cross_clamp.1).max(row_cross_clamp.0);
         }
     }
 
@@ -1068,13 +1121,24 @@ fn layout_flex_container_at(
                     // own height: google's logo block (two items in one
                     // cell, `height: calc(100% - 560px)`) was laid out 184
                     // tall, 92 + 92, in a 150px box, and on a doodle day 460.
+                    //
+                    // When flex decided none, a percentage `height` has no
+                    // definite base here and behaves as `auto` (CSS 2.1
+                    // §10.5): the grid sizes its rows from content. A cross
+                    // height counts only when it resolved (`explicit_cross_size`):
+                    // `height: 100%` in an auto-height row is "explicit" in
+                    // style and resolves to nothing.
                     if item.layout_box.style.display.is_grid() {
                         let inner = item.layout_box.dimensions.content;
-                        let height = resolved_main_height
-                            .or(definite_cross_height)
-                            .or(fixed_by_flex)
-                            .unwrap_or(inner.height);
-                        crate::grid::layout_grid_container(item.layout_box, inner.width, height);
+                        let cross = definite_cross_height
+                            .filter(|_| item.explicit_cross_size.is_some());
+                        let decided = resolved_main_height.or(cross).or(fixed_by_flex);
+                        crate::grid::layout_grid_container_at_percent_height(
+                            item.layout_box,
+                            inner.width,
+                            decided.unwrap_or(inner.height),
+                            decided,
+                        );
                     }
                     // A flex item is a formatting-context root, so its last
                     // in-flow child's bottom margin never collapses through
@@ -1270,6 +1334,9 @@ fn layout_flex_container_at(
         if wrap == FlexWrap::NoWrap {
             if let Some(cross) = definite_inner_cross {
                 line.cross_size = cross;
+            } else if cross_axis == Axis::Vertical {
+                // Rule 3 again (see step 5).
+                line.cross_size = line.cross_size.min(row_cross_clamp.1).max(row_cross_clamp.0);
             }
         }
     }
@@ -1493,6 +1560,15 @@ fn layout_flex_container_at(
                     item.flex_basis = laid_out + item.main_pb();
                     item.hypothetical_main_size = new_hyp;
                     item.target_main_size = new_hyp;
+                    any_changed = true;
+                } else if (item.target_main_size - (laid_out + item.main_pb())).abs() > 0.01 {
+                    // The guess was right, but steps 4–10 flexed the item
+                    // off it, and step 11's flow wrote the content height
+                    // back over the flexed one. css-flexbox-1 §9.7: the used
+                    // main size is the flexed size. The rerun below is what
+                    // writes it back (PERPLEXITY-CENTERING: a one-line
+                    // `flex-grow: 1` item in an 800 column stayed 18 tall
+                    // while its sibling sat at 750; Chrome 148: 750).
                     any_changed = true;
                 }
             }
@@ -1823,7 +1899,7 @@ pub(crate) fn place_static_position_children(
         // top of the padding box, not the content box.
         let free_main = used_inner_main - outer_main;
         let main_start = match container_justify {
-            JustifyContent::FlexStart | JustifyContent::SpaceBetween => 0.0,
+            JustifyContent::Normal | JustifyContent::FlexStart | JustifyContent::SpaceBetween => 0.0,
             JustifyContent::FlexEnd => free_main,
             JustifyContent::Center
             | JustifyContent::SpaceAround
@@ -2029,6 +2105,18 @@ fn create_flex_item<'a>(
             get_intrinsic_main_size(layout_box, main_axis, definite_inner_cross) + main_pb
         }
         FlexBasis::Percent(pct) => spec_main_to_border_box(pct / 100.0 * container_main),
+        // A sum with a percentage of an indefinite main size is `content`,
+        // as a plain percentage is.
+        FlexBasis::Calc(sum) if sum.percent != 0.0 && !main_is_definite => {
+            main_size_from_content = content_sized_box;
+            content_basis = true;
+            get_intrinsic_main_size(layout_box, main_axis, definite_inner_cross) + main_pb
+        }
+        FlexBasis::Calc(sum) => spec_main_to_border_box(resolve_length(
+            layout_box,
+            &Length::Calc(Box::new(sum)),
+            container_main,
+        )),
     };
 
     // Get min/max constraints from CSS
@@ -2195,7 +2283,35 @@ fn create_flex_item<'a>(
         Axis::Horizontal => &layout_box.style.height,
         Axis::Vertical => &layout_box.style.width,
     };
+    // css-sizing-3 §3.2: `fit-content`, `max-content` and `min-content` are the
+    // item's own intrinsic sizes, not `auto`: the item does not stretch. On a
+    // column's cross axis (the width) they are measured here; `fit-content`
+    // used to read as 0px (`Length::to_px`), so netflix's FAQ heading box was
+    // 0 wide, and `max-content` (a flag beside an `auto` width) stretched. A
+    // row item's `height: fit-content` is its content height (no stretch).
+    let cross_keyword = match main_axis {
+        Axis::Vertical => {
+            let style = &layout_box.style;
+            matches!(explicit_cross_length, rustkit_css::Length::FitContent)
+                || (matches!(explicit_cross_length, rustkit_css::Length::Auto)
+                    && (style.width_max_content || style.width_min_content))
+        }
+        Axis::Horizontal => matches!(explicit_cross_length, rustkit_css::Length::FitContent),
+    };
     let explicit_cross_size = match explicit_cross_length {
+        _ if cross_keyword && matches!(main_axis, Axis::Horizontal) => None,
+        _ if cross_keyword => {
+            let pb = crate::grid::horizontal_padding_border(&layout_box.style);
+            Some(if layout_box.style.width_max_content {
+                crate::grid::own_max_content_width(layout_box)
+            } else if layout_box.style.width_min_content {
+                crate::grid::own_min_content_width(layout_box)
+            } else {
+                let available =
+                    (container_cross - cross_margin_start - cross_margin_end - pb).max(0.0);
+                crate::shrink_to_fit_content_width(layout_box, available) + pb
+            })
+        }
         rustkit_css::Length::Auto => None,
         // css-sizing-3 §5.1: a percentage resolves against the containing
         // block's corresponding size when that size is DEFINITE, and behaves
@@ -2218,7 +2334,8 @@ fn create_flex_item<'a>(
             container_cross,
         ))),
     };
-    let has_explicit_cross_size = !matches!(explicit_cross_length, rustkit_css::Length::Auto);
+    let has_explicit_cross_size =
+        cross_keyword || !matches!(explicit_cross_length, rustkit_css::Length::Auto);
 
     // An author's `min-height: 0` (or `min-width: 0` in a column) is a
     // minimum too, not the absence of one: the intrinsic floor below is
@@ -3106,7 +3223,7 @@ fn distribute_main_axis(
         free_space
     };
     let (initial_offset, spacing) = match justify_content {
-        JustifyContent::FlexStart => (0.0, main_gap),
+        JustifyContent::Normal | JustifyContent::FlexStart => (0.0, main_gap),
         // `center` / `flex-end` place the signed space (auto margins take
         // none of a negative one, §9.5.12); the space-* values read the
         // clamped one, so they fall back to the start, as in Chromium.
@@ -3374,13 +3491,31 @@ fn content_suggestion_border_height(b: &LayoutBox) -> f32 {
 fn content_border_height_impl(b: &LayoutBox, ignore_own_height: bool) -> f32 {
     let d = &b.dimensions;
     let pb = d.padding.vertical() + d.border_with_gutter().vertical();
+    // CSS 2.1 §10.7: the height is clamped by `max-height`, then `min-height`
+    // wins. A percentage resolves against the parent's height, which is not
+    // known while its content is measured: `none` (as in Chrome 148). Without
+    // the clamp, netflix's FAQ answers (`overflow: hidden; max-height: 0`)
+    // kept their lines' height in their column flex items.
+    let max = match &b.style.max_height {
+        Length::Auto | Length::FitContent => f32::INFINITY,
+        l if has_percentage(l) => f32::INFINITY,
+        l => spec_height_to_border_box(b, b.length_to_px(l, 0.0)),
+    };
+    let min = match b.style.min_height {
+        Length::Px(h) => spec_height_to_border_box(b, h),
+        ref l if crate::grid::is_font_or_viewport_relative(l) => {
+            spec_height_to_border_box(b, b.length_to_px(l, 0.0))
+        }
+        _ => 0.0,
+    };
+    let clamp = |h: f32| h.min(max).max(min);
     let pct_height = if ignore_own_height {
         // The box's used height is not a content measure here, so an empty
         // extent means no content: never fall back to `content.height`
         // unless the height is `auto` (as `content_border_height` does).
         !matches!(b.style.height, Length::Auto | Length::FitContent)
     } else { match b.style.height {
-        Length::Px(h) => return spec_height_to_border_box(b, h),
+        Length::Px(h) => return clamp(spec_height_to_border_box(b, h)),
         // `fit-content` is content-sized like `auto`. On the `_` arm it read
         // the box's own height, which for a squeezed `flex: 1` item is the 0
         // it was squeezed to: linkedin's hero wrapper (`flex: 1; height:
@@ -3389,15 +3524,8 @@ fn content_border_height_impl(b: &LayoutBox, ignore_own_height: bool) -> f32 {
         Length::Auto | Length::FitContent => false,
         Length::Percent(_) => true,
         // Any other length (vh, em, calc…) is already resolved.
-        _ => return d.content.height + pb,
+        _ => return clamp(d.content.height + pb),
     } };
-    let min = match b.style.min_height {
-        Length::Px(h) => spec_height_to_border_box(b, h),
-        ref l if crate::grid::is_font_or_viewport_relative(l) => {
-            spec_height_to_border_box(b, b.length_to_px(l, 0.0))
-        }
-        _ => 0.0,
-    };
     let in_flow = |c: &&LayoutBox| {
         !matches!(
             c.style.position,
@@ -3465,7 +3593,7 @@ fn content_border_height_impl(b: &LayoutBox, ignore_own_height: bool) -> f32 {
             d.content.height
         }
     };
-    (content.max(0.0) + pb).max(min)
+    clamp(content.max(0.0) + pb)
 }
 
 /// css-flexbox-1 §9.2.3 B / css-sizing-4 §5.1: an item whose flex base size
@@ -3715,6 +3843,23 @@ fn get_intrinsic_main_size(layout_box: &crate::LayoutBox, main_axis: Axis, defin
                 // skips childless items, so the guess would stand: a UA `<hr>`
                 // in an auto-height column came out 19 tall instead of 2.
                 Axis::Vertical if layout_box.children.is_empty() => 0.0,
+                // Nor has an item whose only children are out of flow
+                // (css-flexbox-1 §4.1: they do not take part in its
+                // layout). The guess would stand: step 11 lays a nested
+                // flex item out at it as a used height, and 11d then reads
+                // the guess back as content (PERPLEXITY-CENTERING: a
+                // column item holding only an abspos hero was 18 tall,
+                // Chrome 148: 0).
+                Axis::Vertical
+                    if layout_box.children.iter().all(|c| {
+                        matches!(
+                            c.style.position,
+                            rustkit_css::Position::Absolute | rustkit_css::Position::Fixed
+                        )
+                    }) =>
+                {
+                    0.0
+                }
                 Axis::Vertical => crate::resolve_line_height(style, font_size),
             }
         }
@@ -4661,7 +4806,7 @@ mod tests {
             let mut holder = grid_row.clone();
             holder.style.display = rustkit_css::Display::Flex;
             assert!(crate::fragment::in_l0_inline_class(&holder));
-            inner.style = Box::new(ComputedStyle::new());
+            inner.style = ComputedStyle::new().into();
             edit(&mut inner.style);
             holder.children.push(inner.clone());
             assert!(!crate::fragment::in_l0_inline_class(&holder));

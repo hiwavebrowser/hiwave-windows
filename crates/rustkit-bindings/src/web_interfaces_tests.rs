@@ -192,9 +192,11 @@ fn existing_singletons_get_their_interfaces_and_the_rest_are_interface_only() {
     // Constructors for features the engine does not have stay UNDEFINED, so
     // `typeof WebAssembly` style feature detection keeps working.
     assert_eq!(
-        ev(&b, "[typeof WebAssembly, typeof Notification, typeof AudioContext, typeof OffscreenCanvas, typeof BroadcastChannel].join()"),
-        "undefined,undefined,undefined,undefined,undefined"
+        ev(&b, "[typeof WebAssembly, typeof Notification, typeof AudioContext, typeof OffscreenCanvas].join()"),
+        "undefined,undefined,undefined,undefined"
     );
+    // BroadcastChannel is real now (web_broadcast.js, web_broadcast_tests.rs).
+    assert_eq!(ev(&b, "typeof BroadcastChannel"), "function");
 }
 
 #[test]
@@ -329,4 +331,50 @@ fn audio_named_constructor_makes_a_detached_audio_element() {
     );
     // Nothing plays: the element answers as a fresh media element does.
     assert_eq!(ev(&b, "String([a.paused, a.readyState, a.networkState].join('|'))"), "true|0|0");
+}
+
+/// cargurus.com's header (Radix UI Select) calls `new DocumentFragment()` and
+/// HiWave threw "Illegal constructor"; React's error boundary then took the
+/// page down. Chrome lets script construct DocumentFragment, Text, Comment,
+/// Range, Document and StaticRange (DOM §4.7, §4.10, §4.11, §4.14, §4.5,
+/// §5.4); Node, CharacterData, Element, HTMLElement, CDATASection,
+/// ProcessingInstruction and AbstractRange stay illegal.
+#[test]
+fn dom_node_constructors_match_chrome() {
+    let b = bound();
+    // DocumentFragment: an empty fragment of the current document.
+    assert_eq!(ev(&b, "var f = new DocumentFragment(); [f.nodeType, f.ownerDocument === document, f instanceof DocumentFragment, f instanceof Node, f.childNodes.length, Object.prototype.toString.call(f)].join()"),
+        "11,true,true,true,0,[object DocumentFragment]");
+    // It works as one: appendChild, querySelector, then moved into the document later (a portal's container).
+    assert_eq!(ev(&b, "var f2 = new DocumentFragment(); var sp = document.createElement('span'); sp.id = 'portal'; f2.appendChild(sp); \
+        var found = f2.querySelector('#portal') === sp; document.body.appendChild(f2); \
+        [found, document.getElementById('portal') === sp, sp.parentNode === document.body, f2.childNodes.length].join()"),
+        "true,true,true,0");
+    // Text and Comment take their data, default empty.
+    assert_eq!(ev(&b, "var t = new Text('x'); [t.data, t.nodeType, t instanceof Text, t.ownerDocument === document, new Text().data === ''].join()"),
+        "x,3,true,true,true");
+    assert_eq!(ev(&b, "var c = new Comment('c'); [c.data, c.nodeType, c instanceof Comment, c.ownerDocument === document, new Comment().data === ''].join()"),
+        "c,8,true,true,true");
+    assert_eq!(ev(&b, "var t2 = new Text('moved'); document.getElementById('sp').appendChild(t2); document.getElementById('sp').textContent"), "moved");
+    // Range: collapsed at the start of the document.
+    assert_eq!(ev(&b, "var r = new Range(); [r.collapsed, r.startContainer === document, r.startOffset, r instanceof Range].join()"),
+        "true,true,0,true");
+    // Document: a new, empty document.
+    assert_eq!(ev(&b, "var d = new Document(); [d.nodeType, d instanceof Document, d !== document, d.childNodes.length].join()"),
+        "9,true,true,0");
+    // StaticRange from its four members.
+    assert_eq!(ev(&b, "var n = document.getElementById('d'); var s = new StaticRange({ startContainer: n, startOffset: 0, endContainer: n, endOffset: 1 }); \
+        [s.startContainer === n, s.endOffset, s.collapsed, s instanceof StaticRange].join()"),
+        "true,1,false,true");
+    // A subclass of a constructible interface gets its own prototype.
+    assert_eq!(ev(&b, "class MyFrag extends DocumentFragment {} var mf = new MyFrag(); [mf instanceof MyFrag, mf instanceof DocumentFragment, mf.nodeType].join()"),
+        "true,true,11");
+    // Still illegal.
+    for name in ["Node", "CharacterData", "Element", "HTMLElement", "CDATASection", "ProcessingInstruction", "AbstractRange"] {
+        assert_eq!(ev(&b, &format!("var e1; try {{ new {name}(); e1 = 'no throw'; }} catch (e) {{ e1 = e.name; }} e1")), "TypeError", "new {name}()");
+    }
+    // Called without `new`, the constructible ones throw a TypeError too.
+    for name in ["DocumentFragment", "Text", "Comment", "Range", "Document"] {
+        assert_eq!(ev(&b, &format!("var e2; try {{ {name}(); e2 = 'no throw'; }} catch (e) {{ e2 = e.name; }} e2")), "TypeError", "{name}()");
+    }
 }

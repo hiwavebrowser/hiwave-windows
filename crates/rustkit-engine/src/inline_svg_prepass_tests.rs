@@ -267,3 +267,113 @@ fn paint_rules_on_an_ancestor_and_on_a_sibling_follow_changes() {
     run(&mut engine, view, "document.getElementById('m').className = 'mark'");
     assert!(fills(&engine, view).contains(&(0, 255, 0)), "sibling class: {:?}", fills(&engine, view));
 }
+
+fn paint_computes() -> usize {
+    SVG_PAINT_COMPUTES.with(std::cell::Cell::get)
+}
+
+/// SVG-PREPASS-CACHE: two documents laid out in turn (a page and its frame, Speedometer's runner
+/// and a Complex-DOM workload) each keep their svg paint rules, so a DOM change in one that
+/// touches no svg recomputes no svg element's paint style. The rules were kept in one slot: each
+/// document's layout replaced the other's, the rules were read again as a new set, and every
+/// element's kept style was dropped (Lit-Complex: 3,637 elements recomputed, ~385 ms, on every
+/// relayout after a change; docs/diagnostics/2026-11-24/STRESS-SPEED-lit-complex.md).
+#[test]
+fn two_documents_laid_out_in_turn_each_keep_their_svg_paint_styles() {
+    let page = reduced_page().replace("<body>", "<body><p id=\"t\">0</p>");
+    let other = "<!DOCTYPE html><html><head><style>.o path{fill:#123456}</style></head><body>\
+                 <svg class=\"o\" width=\"10\" height=\"10\"><path d=\"M0 0h10v10H0z\"/></svg></body></html>";
+    let mut engine = Engine::new(EngineConfig::default()).expect("engine");
+    let a = engine.create_headless_view(Bounds { x: 0, y: 0, width: 800, height: 600 }).expect("view a");
+    let b = engine.create_headless_view(Bounds { x: 0, y: 0, width: 400, height: 300 }).expect("view b");
+    engine.load_html(a, &page).expect("load a");
+    engine.load_html(b, other).expect("load b");
+    engine.relayout(a).expect("relayout a");
+    engine.relayout(b).expect("relayout b");
+    let before = paint_computes();
+    for i in 1..4 {
+        engine
+            .execute_script(a, &format!("document.getElementById('t').textContent = '{i}'"))
+            .expect("script");
+        engine.relayout(b).expect("relayout b");
+    }
+    let computes = paint_computes() - before;
+    assert_eq!(
+        computes, 0,
+        "a text change in one document, the other laid out between: {computes} svg paint styles computed again"
+    );
+}
+
+fn selector_parses() -> usize {
+    SVG_PAINT_SELECTOR_PARSES.with(std::cell::Cell::get)
+}
+
+/// SVG-PAINT-SELECTOR-CACHE: an svg element's author paint style is computed again after a DOM
+/// change whenever a paint rule can read more than the element's ancestors (`:first-child` here,
+/// as in the TodoMVC Complex-DOM pages). Each computation split every candidate rule's selector
+/// list and computed each matching member's specificity from the text again, though the rules
+/// were kept: 24-50% of the TodoMVC *-Complex-DOM workloads' CPU was `cache_svg_paint_styles`,
+/// most of it `split_top_level_commas` and `selector_specificity_nested`
+/// (findings OVERLAP-2026-12). The lists are now split, and the specificities computed, once per
+/// kept rule set: a second relayout after a DOM change parses none.
+#[test]
+fn svg_paint_selectors_are_parsed_once_per_rule_set() {
+    let mut html = String::from(
+        "<!DOCTYPE html><html><head><style>\
+         .k path:first-child, .k rect { fill: #00ff00 }\
+         .k path:first-child, .m path { stroke: #0000ff }\
+         </style></head><body><p id=\"t\">0</p>",
+    );
+    for i in 0..40 {
+        html.push_str(&format!(
+            r#"<svg class="k" width="10" height="10"><path d="M0 0h{w}v10H0z"/><path d="M0 0h1v1H0z"/></svg>"#,
+            w = 1 + i % 9
+        ));
+    }
+    html.push_str("</body></html>");
+    let (mut engine, view) = view_with(&html, 800, 600);
+    engine.relayout(view).expect("relayout");
+    assert!(fills(&engine, view).contains(&(0, 255, 0)), "the paint rule applies: {:?}", fills(&engine, view));
+    let (computes, parses) = (paint_computes(), selector_parses());
+    run(&mut engine, view, "document.getElementById('t').textContent = '1'");
+    let computes = paint_computes() - computes;
+    let parses = selector_parses() - parses;
+    assert!(computes >= 80, "the non-local rule recomputes every svg element: {computes}");
+    assert_eq!(parses, 0, "{computes} svg paint styles computed again parsed {parses} selector lists/members");
+    assert!(fills(&engine, view).contains(&(0, 255, 0)), "still painted: {:?}", fills(&engine, view));
+}
+
+const GREEN: (u8, u8, u8) = (0, 255, 0);
+
+/// SVG-PAINT-SELECTOR-CACHE (#1627 R1): the cached selector members belong to the rule set they
+/// were read from. A paint rule whose selector text is edited in place (same declarations, other
+/// members), and a style element swapped for another, must each repaint from the new selectors, not
+/// from members cached for the old ones.
+#[test]
+fn an_edited_or_swapped_paint_rule_repaints_from_its_new_selectors() {
+    let (mut engine, view) = view_with(
+        "<!DOCTYPE html><html><head><style id=\"s\">.k path:first-child, .k rect { fill: #00ff00 }</style>\
+         </head><body>\
+         <svg class=\"k\" width=\"10\" height=\"10\"><path d=\"M0 0h10v10H0z\"/></svg>\
+         <svg class=\"m\" width=\"10\" height=\"10\"><path d=\"M0 0h9v10H0z\"/></svg>\
+         </body></html>",
+        200,
+        100,
+    );
+    engine.relayout(view).expect("relayout");
+    let got = fills(&engine, view);
+    assert!(got.contains(&GREEN) && !got.contains(&RED), "first sheet: {got:?}");
+    // Edited in place: other members, so the cached `.k path:first-child` must not match any more.
+    run(&mut engine, view, "document.getElementById('s').textContent = '.m path:first-child, .q rect { fill: #ff0000 }'");
+    let got = fills(&engine, view);
+    assert!(got.contains(&RED) && !got.contains(&GREEN), "selector edited: {got:?}");
+    // Swapped for a new style element with a third rule.
+    run(
+        &mut engine,
+        view,
+        "var s = document.getElementById('s'); var n = document.createElement('style'); \
+         n.textContent = '.k path { fill: #0000ff }'; s.parentNode.replaceChild(n, s)",
+    );
+    let got = fills(&engine, view);
+    assert!(got.contains(&BLUE) && !got.contains(&RED) && !got.contains(&GREEN), "sheet swapped: {got:?}");
+}

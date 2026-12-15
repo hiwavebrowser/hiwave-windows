@@ -1,0 +1,15 @@
+{
+"fromAsync_shape": {"setup": "globalThis.__r = typeof Array.fromAsync + ',' + Array.fromAsync.length + ',' + Array.fromAsync.name + ',' + Object.getOwnPropertyDescriptor(Array, 'fromAsync').enumerable", "read": "return globalThis.__r"},
+"fromAsync_async_generator": {"setup": "globalThis.__r = 'pending'; Array.fromAsync((async function* () { yield 1; yield 2; })()).then(function (v) { globalThis.__r = JSON.stringify(v); }, function (e) { globalThis.__r = 'rejected:' + e.name; })", "read": "return globalThis.__r"},
+"fromAsync_sync_iterable": {"setup": "globalThis.__r = 'pending'; Array.fromAsync(new Set([3, 4])).then(function (v) { globalThis.__r = JSON.stringify(v); })", "read": "return globalThis.__r"},
+"fromAsync_array_like": {"setup": "globalThis.__r = 'pending'; Array.fromAsync({ length: 2, 0: 'a', 1: 'b' }).then(function (v) { globalThis.__r = JSON.stringify(v); })", "read": "return globalThis.__r"},
+"fromAsync_mapfn_and_this": {"setup": "globalThis.__r = 'pending'; Array.fromAsync([1, 2], function (x) { return x * this.k; }, { k: 10 }).then(function (v) { globalThis.__r = JSON.stringify(v); })", "read": "return globalThis.__r"},
+"fromAsync_awaits_promises": {"setup": "globalThis.__r = 'pending'; Array.fromAsync([Promise.resolve(5), 6]).then(function (v) { globalThis.__r = JSON.stringify(v); })", "read": "return globalThis.__r"},
+"fromAsync_bad_mapfn_rejects": {"setup": "globalThis.__r = 'pending'; Array.fromAsync([1], 5).then(function () { globalThis.__r = 'resolved'; }, function (e) { globalThis.__r = 'rejected:' + e.name; })", "read": "return globalThis.__r"},
+"fromAsync_this_constructor": {"setup": "globalThis.__r = 'pending'; function C() { this.made = true; } Array.fromAsync.call(C, [1]).then(function (v) { globalThis.__r = (v instanceof C) + ',' + v.length + ',' + v[0]; })", "read": "return globalThis.__r"},
+"isError_shape": {"setup": "globalThis.__r = typeof Error.isError + ',' + Error.isError.length + ',' + Error.isError.name", "read": "return globalThis.__r"},
+"isError_values": {"setup": "globalThis.__r = [Error.isError(new Error('x')), Error.isError(new TypeError), Error.isError(new AggregateError([])), Error.isError({}), Error.isError(null), Error.isError(undefined), Error.isError(Object.create(Error.prototype)), Error.isError(function () {}), Error.isError(new (class E extends Error {})())].join()", "read": "return globalThis.__r"},
+"pause_shape": {"setup": "globalThis.__r = typeof Atomics.pause + ',' + Atomics.pause.length + ',' + Atomics.pause.name", "read": "return globalThis.__r"},
+"pause_values": {"setup": "globalThis.__r = [String(Atomics.pause()), String(Atomics.pause(0)), String(Atomics.pause(5)), String(Atomics.pause(undefined))].join()", "read": "return globalThis.__r"},
+"pause_rejects_non_integers": {"setup": "globalThis.__r = [1.5, '1', NaN, Infinity, -1, null].map(function (v) { try { Atomics.pause(v); return 'ok'; } catch (e) { return e.name; } }).join()", "read": "return globalThis.__r"}
+}

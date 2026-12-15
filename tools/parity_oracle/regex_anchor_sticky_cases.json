@@ -1,0 +1,95 @@
+{
+ "cases": [
+  {
+   "name": "anchored_fails_off_the_start",
+   "js": "[/^#/.test('abc#'),/^a/.test('ab'),/^ab/.test('xab'),/^$/.test(''),/^$/.test('x')].join()",
+   "chrome": "false,true,false,true,false"
+  },
+  {
+   "name": "anchored_global_from_lastIndex",
+   "js": "(function(){var r=/^a/g;r.lastIndex=1;var a=r.test('aa'),b=r.lastIndex,c=r.test('aa'),d=r.lastIndex,e=r.test('aa'),f=r.lastIndex;return [a,b,c,d,e,f].join()})()",
+   "chrome": "false,0,true,1,false,0"
+  },
+  {
+   "name": "anchored_only_in_one_alternative",
+   "js": "[/^b|c/.exec('abc').index,/(^a)|b/.exec('xb').index,/(?:^a|^b)c/.test('xbc'),/(?:^a|^b)c/.test('bc')].join()",
+   "chrome": "2,1,false,true"
+  },
+  {
+   "name": "anchored_multiline_matches_after_newline",
+   "js": "[/^b/m.exec('a\\nb').index,/^b/.test('a\\nb'),'x\\ny\\nz'.replace(/^/gm,'>')].join('|')",
+   "chrome": "2|false|>x\n>y\n>z"
+  },
+  {
+   "name": "anchored_captures",
+   "js": "'key=123 other=456'.match(/^(\\w+)=(\\d+)/).join()",
+   "chrome": "key=123,key,123"
+  },
+  {
+   "name": "anchored_match_all_and_replace",
+   "js": "[[...'aa'.matchAll(/^a/g)].length,'aaa'.replace(/^a/g,'x'),'a\\u4e2da'.replace(/^a/g,'x'),'aba'.split(/^a/).join('|')].join()",
+   "chrome": "1,xaa,x中a,|ba"
+  },
+  {
+   "name": "anchored_lookbehind_and_lookahead",
+   "js": "[/^(?=a)ab/.test('ab'),/^(?<!x)b/.test('xb'),/^(?<!x)a/.test('ab')].join()",
+   "chrome": "true,false,true"
+  },
+  {
+   "name": "sticky_one_position",
+   "js": "(function(){var r=/a/y,o=[];o.push(r.test('ba'),r.lastIndex);r.lastIndex=1;o.push(r.test('ba'),r.lastIndex,r.test('ba'),r.lastIndex);return o.join()})()",
+   "chrome": "false,0,true,2,false,0"
+  },
+  {
+   "name": "sticky_with_caret",
+   "js": "(function(){var r=/^a/y,o=[];r.lastIndex=1;o.push(r.test('aa'),r.lastIndex);var m=/^a/my;m.lastIndex=2;o.push(m.test('b\\na'),m.lastIndex);return o.join()})()",
+   "chrome": "false,0,true,3"
+  },
+  {
+   "name": "sticky_global_replace",
+   "js": "['aaba'.replace(/a/gy,'x'),'baaa'.replace(/a/gy,'x'),'aaba'.match(/a/gy).length].join()",
+   "chrome": "xxba,baaa,2"
+  },
+  {
+   "name": "sticky_empty_match",
+   "js": "(function(){var r=/a*/y;r.lastIndex=1;var m=r.exec('ba'),o=[m[0],m.index,r.lastIndex];var s=/x*/y;s.lastIndex=1;var n=s.exec('ab');o.push(JSON.stringify(n[0]),n.index,s.lastIndex);return o.join()})()",
+   "chrome": "a,1,2,\"\",1,1"
+  },
+  {
+   "name": "sticky_captures_reset",
+   "js": "(function(){var r=/(a)|b/y;r.lastIndex=1;var m=r.exec('ab');return [m[0],m[1]===undefined,m.index,r.lastIndex].join()})()",
+   "chrome": "b,true,1,2"
+  },
+  {
+   "name": "sticky_lookbehind_sees_before_lastIndex",
+   "js": "(function(){var r=/(?<=a)b/y;r.lastIndex=1;var s=/(?<=x)b/y;s.lastIndex=1;return [r.test('ab'),s.test('ab'),/\\bb/y.test('b')].join()})()",
+   "chrome": "true,false,true"
+  },
+  {
+   "name": "sticky_two_byte_string",
+   "js": "(function(){var r=/\\u4e2d/y;r.lastIndex=1;var a=r.test('x\\u4e2d'),b=r.lastIndex;r.lastIndex=0;return [a,b,r.test('x\\u4e2d'),r.lastIndex].join()})()",
+   "chrome": "true,2,false,0"
+  },
+  {
+   "name": "sticky_unicode_astral",
+   "js": "(function(){var r=/./uy,o=[];r.lastIndex=0;var m=r.exec('\\u{1F600}x');o.push(m[0].length,r.lastIndex);r.lastIndex=2;m=r.exec('\\u{1F600}x');o.push(m[0],r.lastIndex);return o.join()})()",
+   "chrome": "2,2,x,3"
+  },
+  {
+   "name": "sticky_past_the_end",
+   "js": "(function(){var r=/a/y;r.lastIndex=5;var a=r.test('aa');return [a,r.lastIndex].join()})()",
+   "chrome": "false,0"
+  },
+  {
+   "name": "split_uses_a_sticky_splitter",
+   "js": "['a,b,,c'.split(/,/).join('|'),'a1b2c'.split(/(\\d)/).join('|'),'abc'.split(/(?:)/).join('|'),'\\u{1F600}a'.split(/(?:)/u).length,'a, b ,c'.split(/\\s*,\\s*/).join('|'),'x'.split(/x/).length].join(' ; ')",
+   "chrome": "a|b||c ; a|1|b|2|c ; a|b|c ; 2 ; a|b|c ; 2"
+  },
+  {
+   "name": "tokenizer_style_sticky_loop",
+   "js": "(function(){var src='let x = 10 + foo(y);',re=/\\s*(?:(\\d+)|(\\w+)|(.))/y,out=[],m;while(re.lastIndex<src.length&&(m=re.exec(src)))out.push(m[1]?'n':m[2]?'w':m[3]);return out.join('')})()",
+   "chrome": "ww=n+w(w);"
+  }
+ ],
+ "chrome_version": "148.0.7778.216"
+}

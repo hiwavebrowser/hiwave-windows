@@ -1,6 +1,10 @@
 //! Implements a set type that preserves insertion order.
 
-use crate::{JsData, JsValue, builtins::map::ordered_map::MapKey, object::JsObject};
+use crate::{
+    JsData, JsValue,
+    builtins::map::ordered_map::{COMPACT_MIN_EMPTY, MapKey},
+    object::JsObject,
+};
 use boa_gc::{Finalize, Trace, custom_trace};
 use indexmap::IndexSet;
 use std::fmt::Debug;
@@ -87,16 +91,30 @@ impl OrderedSet {
     ///
     /// Return `false` if `value` is not in set.
     ///
-    /// Computes in **O(n)** time (average).
+    /// HIWAVE PATCH (map-delete): the value is replaced in place by an empty
+    /// entry, as `OrderedMap::remove` does; empty entries are dropped when
+    /// they reach half the set and nothing iterates it.
+    ///
+    /// Computes in **O(1)** time (amortised average).
     pub fn delete(&mut self, value: &JsValue) -> bool {
-        if self.lock == 0 {
-            self.inner.shift_remove(value)
-        } else if self.inner.contains(value) {
-            self.inner.insert(MapKey::Empty(self.empty_count));
-            self.empty_count += 1;
-            self.inner.swap_remove(value)
-        } else {
-            false
+        if !self.inner.contains(value) {
+            return false;
+        }
+        self.inner.insert(MapKey::Empty(self.empty_count));
+        self.empty_count += 1;
+        let removed = self.inner.swap_remove(value);
+        self.compact_if_sparse();
+        removed
+    }
+
+    /// HIWAVE PATCH (map-delete): see `OrderedMap::compact_if_sparse`.
+    fn compact_if_sparse(&mut self) {
+        if self.lock == 0
+            && self.empty_count >= COMPACT_MIN_EMPTY
+            && self.empty_count * 2 >= self.inner.len()
+        {
+            self.inner.retain(|k| matches!(k, MapKey::Key(_)));
+            self.empty_count = 0;
         }
     }
 
@@ -151,7 +169,8 @@ impl OrderedSet {
     /// Decreases the lock counter and, if 0, removes all empty entries.
     pub(crate) fn unlock(&mut self) {
         self.lock -= 1;
-        if self.lock == 0 {
+        // HIWAVE PATCH (map-delete): skip the O(n) pass when there is nothing to drop.
+        if self.lock == 0 && self.empty_count > 0 {
             self.inner.retain(|k| matches!(k, MapKey::Key(_)));
             self.empty_count = 0;
         }

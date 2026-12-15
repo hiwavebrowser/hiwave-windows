@@ -124,6 +124,9 @@ pub enum InputKind {
     /// The app hands `token` to `finish_key_equivalent`: a chord the page
     /// did not claim goes on to the main menu.
     KeyEquivalent { key: PendingKey, token: u64 },
+    /// What an assistive client asked a node of the view's page to do
+    /// (CH3.A8): press it, focus it, scroll it into view.
+    Accessibility(rustkit_a11y::AxAction),
 }
 
 /// A focused text field's state as the page last reported it, kept for the

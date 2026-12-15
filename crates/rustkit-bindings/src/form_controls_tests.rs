@@ -145,6 +145,32 @@ fn form_elements_length_and_named_access() {
     );
 }
 
+/// R2 on #1820: `form.elements` is kept until the DOM changes. Each change that
+/// moves a control in or out of the form shows on the next read: a control
+/// added inside, one outside naming the form with `form=`, that attribute
+/// removed, the form's id changed, and a control removed. Run by
+/// `cargo test -p rustkit-bindings --lib form_controls_tests`.
+#[test]
+fn form_elements_follows_every_change_to_the_dom() {
+    let b = bound();
+    assert_eq!(
+        ev(
+            &b,
+            "var f = document.getElementById('f'), r = [f.elements.length, f.elements.length]; \
+             var a = document.createElement('input'); a.name = 'added'; f.appendChild(a); \
+             r.push(f.elements.length); \
+             var o = document.createElement('input'); o.setAttribute('form', 'f'); document.body.appendChild(o); \
+             r.push(f.elements.length, f.elements[f.elements.length - 1] === o); \
+             o.removeAttribute('form'); r.push(f.elements.length); \
+             o.setAttribute('form', 'f'); r.push(f.elements.length); \
+             f.id = 'g'; r.push(f.elements.length); \
+             f.id = 'f'; a.remove(); r.push(f.elements.length); \
+             r.join(',')"
+        ),
+        "11,11,12,13,true,12,13,12,12"
+    );
+}
+
 #[test]
 fn request_submit_fires_a_cancelable_submit_event_after_validation() {
     let b = bound();
@@ -390,3 +416,4 @@ fn the_engines_form_entry_points_are_not_the_pages() {
     b.implicit_submit(s).unwrap();
     assert_eq!(ev(&b, "hits + ' ' + log.join(' ')"), "0 input:s:true:true:2 change:s:true:true:2 input:s:true:true:2");
 }
+
