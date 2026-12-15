@@ -256,7 +256,7 @@ impl ContentPage {
     pub fn scroll_at(&self, x: f32, y: f32, dx: f32, dy: f32) {
         // WM_MOUSEWHEEL carries no gesture phase (a precision touchpad arrives as wheel messages
         // too), so each is a wheel on its own: not a gesture step, and no gesture begins.
-        self.thread.input(PageInput::ScrollAt { x, y, dx, dy, gesture: false, began: false });
+        self.thread.input(PageInput::ScrollAt { window: None, x, y, dx, dy, gesture: false, began: false });
     }
 
     /// A key for the page's focused element (or the page itself, which scrolls an
