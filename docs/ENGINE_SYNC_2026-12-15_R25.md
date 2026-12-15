@@ -12,9 +12,9 @@ the newest). Windows base: develop `95b14145` (refresh #24 merged).
    entries for `regress` and `boa_gc` (the vendored boa needs `boa_gc::gc_epoch`). `Cargo.lock`: wasmi
    2.0.0 is yanked on crates.io, so its entries were seeded from upstream's lock to keep the same pin.
 3. `scripts/apply_windows_patches.py`: patch 649 retired (upstream landed it as a ratio test,
-   HOSTED-LAYER-BUDGET); new 664 and 665 (below).
+   HOSTED-LAYER-BUDGET); new 664 to 667 (below).
 4. `scripts/sync_engine_fixtures.py` (44 added, 2 refreshed) and `scripts/sync_parity_tooling.py` (420
-   files). The fixture script does not follow a `format!()` path, so `fixtures/media/mse/` (read at run
+   files). The fixture script did not follow a `format!()` path when this refresh started (it does now, see Known issues), so `fixtures/media/mse/` (read at run
    time by rustkit-media and rustkit-bindings) was copied by hand from the same commit.
 
 ## New Windows patches
