@@ -549,6 +549,8 @@ fn a_run_longer_than_core_text_kerns_is_shaped_whole() {
             .is_none(),
         "a run of 10,241 units is shaped whole"
     );
+    // Windows: DirectWrite-side shaping kerns the whole run at any length; only Core Text stops.
+    #[cfg(not(windows))]
     assert_eq!(
         whole(&past).glyphs[0].advance,
         whole("1").glyphs[0].advance,
