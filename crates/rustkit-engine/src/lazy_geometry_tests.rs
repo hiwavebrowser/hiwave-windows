@@ -74,6 +74,20 @@ fn a_page_that_never_reads_geometry_never_builds_the_snapshot() {
 }
 
 #[test]
+fn body_size_flushes_writes_without_building_the_geometry_map() {
+    let (mut engine, view, _server) = load(PAGE);
+    assert_eq!(read(&mut engine, view, "document.body.offsetWidth"), "400");
+    assert_eq!(read(&mut engine, view, "document.body.offsetHeight"), "50");
+    assert_eq!(read(&mut engine, view,
+        "(document.getElementById('a').style.height='51px', document.body.offsetHeight)"), "81");
+    assert_eq!(read(&mut engine, view, "document.body.offsetHeight"), "81");
+    assert_eq!(builds(&engine, view), 0);
+    assert_eq!(read(&mut engine, view, "document.getElementById('b').offsetTop"), "51");
+    assert_eq!(read(&mut engine, view, "document.body.offsetHeight"), "81");
+    assert_eq!(builds(&engine, view), 1);
+}
+
+#[test]
 fn a_read_after_a_mutation_relayout_sees_the_new_geometry() {
     let (mut engine, view, _server) = load(PAGE);
     assert_eq!(

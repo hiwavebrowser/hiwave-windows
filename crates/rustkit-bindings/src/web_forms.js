@@ -15,6 +15,16 @@
     var Button = g.HTMLButtonElement.prototype, Label = g.HTMLLabelElement.prototype;
     var FieldSet = g.HTMLFieldSetElement.prototype, Img = g.HTMLImageElement.prototype;
 
+    // The form owner (HTML §4.10.17.3): a `form` attribute names it by id (no
+    // form when that is not a form), else the nearest form ancestor. Every form
+    // association here goes through it; `closest('form')` missed `form="id"`
+    // controls (NAV-FORMS).
+    function formOwner(el) {
+        var id = el.getAttribute('form');
+        if (id === null) return el.closest('form');
+        var f = el.isConnected ? el.ownerDocument.getElementById(id) : null;
+        return f && f.localName === 'form' ? f : null;
+    }
     function getter(proto, name, fn) {
         Object.defineProperty(proto, name, { get: fn, configurable: true, enumerable: true });
     }
@@ -90,6 +100,17 @@
     }
     accessor(Input, 'checked', function () { return isChecked(this); }, function (v) { check(this, v); });
 
+    // `indeterminate` (HTML §4.10.5.1.15): a checkbox's own flag, script's alone. The engine styles
+    // `:indeterminate` from what it is told here.
+    var indeterminates = new WeakMap();
+    var noteIndeterminate = internals.noteIndeterminate || function () {};
+    function setIndeterminate(el, v) {
+        indeterminates.set(el, v);
+        noteIndeterminate(el, v);
+    }
+    accessor(Input, 'indeterminate', function () { return indeterminates.get(this) === true; },
+        function (v) { setIndeterminate(this, !!v); });
+
     // ---- activation behaviour of a click (HTML §4.10.5.1.15 checkbox,
     // §4.10.5.1.16 radio button, §4.10.4 label, §4.11.2 summary). dom.rs's
     // dispatch asks before the listeners run and calls the answer after them.
@@ -152,7 +173,7 @@
         if (!checkable(el)) {
             // A submit or reset button acts on its form (HTML §4.10.6).
             return function (ok) {
-                var form = ok ? el.closest('form') : null;
+                var form = ok ? formOwner(el) : null;
                 if (!form) return;
                 if (isSubmitButton(el)) submit(form, el); else resetAll(form);
             };
@@ -161,10 +182,14 @@
         // when the click's listeners run, and a cancelled click undoes it.
         var was = isChecked(el), radio = el.type === 'radio';
         var before = radio ? radioGroup(el).filter(isChecked)[0] : null;
+        // A checkbox click clears `indeterminate`, and a cancelled one puts it back.
+        var wasIndeterminate = !radio && indeterminates.get(el) === true;
+        if (wasIndeterminate) setIndeterminate(el, false);
         check(el, radio ? true : !was);
         return function (ok) {
             if (!ok) {
                 check(el, was);
+                if (wasIndeterminate) setIndeterminate(el, true);
                 if (before) check(before, true);
                 return;
             }
@@ -275,7 +300,7 @@
         }
         states(this, true);
     };
-    getter(Select, 'form', function () { return this.closest('form'); });
+    getter(Select, 'form', function () { return formOwner(this); });
     reflectBool(Select, 'multiple', 'multiple');
     reflectBool(Select, 'disabled', 'disabled');
     reflectBool(Select, 'required', 'required');
@@ -325,7 +350,7 @@
     reflectBool(Button, 'disabled', 'disabled');
     reflectString(Button, 'name', 'name');
     reflectString(Button, 'value', 'value');
-    getter(Button, 'form', function () { return this.closest('form'); });
+    getter(Button, 'form', function () { return formOwner(this); });
 
     var LABELABLE = /^(button|input|meter|output|progress|select|textarea)$/;
     function labelable(el) {
@@ -349,14 +374,41 @@
     reflectBool(FieldSet, 'disabled', 'disabled');
     reflectString(FieldSet, 'name', 'name');
     getter(FieldSet, 'type', function () { return 'fieldset'; });
-    getter(FieldSet, 'form', function () { return this.closest('form'); });
+    getter(FieldSet, 'form', function () { return formOwner(this); });
     getter(FieldSet, 'elements', function () { return collection(descendants(this, LISTED)); });
 
     // ---- form (HTML §4.10.3). Image buttons are not in `elements`.
+    // In tree order: the form's own listed elements and those a `form="id"` ties
+    // to it from anywhere in its tree.
+    // A form's listed controls in tree order: its descendants, and when some control
+    // in the document has a `form` attribute, the document's controls that name it.
+    // Pages read `form.elements` in loops, so the walk is kept until a control could
+    // have joined or left a form (the form generation: an element inserted or
+    // removed, or a tag, form, id or type change; class, value and text writes
+    // keep it), and the whole document is walked only when a `form` attribute
+    // exists (R2 on #1820; NAV-FORMS-2 item 5).
+    var formGen = internals.formGen || function () { return null; };
+    var nativeAnyFormAttr = internals.anyFormAttr || function () { return null; };
+    var listedCache = new WeakMap(), formAttrCache = new WeakMap();
+    function anyFormAttribute(form, doc, gen) {
+        var hit = gen !== null ? formAttrCache.get(doc) : undefined;
+        if (hit && hit.gen === gen) return hit.any;
+        var any = nativeAnyFormAttr(form);
+        if (any === null) any = true;
+        if (gen !== null) formAttrCache.set(doc, { gen: gen, any: any });
+        return any;
+    }
     function listedOf(form) {
-        return descendants(form, LISTED).filter(function (el) {
-            return !(el.localName === 'input' && el.type === 'image') && el.closest('form') === form;
+        var gen = formGen(form);
+        var hit = gen !== null ? listedCache.get(form) : undefined;
+        if (hit && hit.gen === gen) return hit.list.slice();
+        var doc = form.ownerDocument;
+        var root = form.isConnected && form.id && anyFormAttribute(form, doc, gen) ? doc : form;
+        var list = descendants(root, LISTED).filter(function (el) {
+            return !(el.localName === 'input' && el.type === 'image') && formOwner(el) === form;
         });
+        if (gen !== null) listedCache.set(form, { gen: gen, list: list });
+        return list.slice();
     }
     getter(Form, 'elements', function () { return collection(listedOf(this)); });
     getter(Form, 'length', function () { return listedOf(this).length; });
@@ -397,14 +449,27 @@
     // Implicit submission (HTML §4.10.21.2): Enter in a text field clicks
     // the form's default button, its first submit button. A form with none
     // is submitted as it is. A textarea takes the Enter itself.
+    // HTML §4.10.21.2 implicit submission, as Chrome 148 does it (NAV-FORMS-2): Enter in
+    // a field clicks the form's default button, the first submit button in tree order
+    // whose form owner is the form (a `form="id"` one anywhere in the document
+    // included); a disabled one does nothing. With no default button the form is
+    // submitted only when at most one of its fields blocks implicit submission.
+    var BLOCKS_IMPLICIT = /^(text|search|url|tel|email|password|date|month|week|time|datetime-local|number)$/;
     if (internals.setImplicitSubmit) internals.setImplicitSubmit(function (el) {
-        var form = el.localName === 'input' ? el.closest('form') : null;
+        var form = el.localName === 'input' ? formOwner(el) : null;
         if (!form) return;
-        var button = descendants(form, /^(button|input)$/).filter(function (b) {
-            return isSubmitButton(b) && b.closest('form') === form;
+        var root = form.isConnected && form.id ? form.ownerDocument : form;
+        var button = descendants(root, /^(button|input)$/).filter(function (b) {
+            return isSubmitButton(b) && formOwner(b) === form;
         })[0];
-        if (!button) return submit(form, null);
-        if (!button.hasAttribute('disabled')) button.click();
+        if (button) {
+            if (!button.hasAttribute('disabled')) button.click();
+            return;
+        }
+        var blocking = listedOf(form).filter(function (f) {
+            return f.localName === 'input' && BLOCKS_IMPLICIT.test(f.type);
+        }).length;
+        if (blocking <= 1) submit(form, null);
     });
     Form.requestSubmit = function (submitter) {
         if (submitter != null) {

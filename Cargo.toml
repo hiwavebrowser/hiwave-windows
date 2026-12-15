@@ -1,7 +1,8 @@
 [workspace]
 resolver = "2"
-# Vendored with a patch, not a workspace member (see third_party/boa_engine/PATCHES.md).
-exclude = ["third_party/boa_engine"]
+# Vendored with a patch, not workspace members (see third_party/boa_engine/PATCHES.md,
+# third_party/regress/PATCHES.md and third_party/boa_gc/PATCHES.md).
+exclude = ["third_party/boa_engine", "third_party/regress", "third_party/boa_gc"]
 members = [
     "crates/hiwave-core",
     "crates/hiwave-shield",
@@ -14,6 +15,7 @@ members = [
     "crates/rustkit-common",
     "crates/rustkit-core",
     "crates/rustkit-viewhost",
+    "crates/rustkit-flight",
     "crates/rustkit-compositor",
     "crates/rustkit-dom",
     "crates/rustkit-css",
@@ -36,6 +38,7 @@ members = [
     "crates/rustkit-idb",
     "crates/rustkit-sw",
     "crates/rustkit-worker",
+    "crates/rustkit-wasm",
     "crates/rustkit-media",
     "crates/rustkit-text",
     "crates/rustkit-renderer",
@@ -116,6 +119,7 @@ rustkit-webgl = { path = "crates/rustkit-webgl" }
 rustkit-idb = { path = "crates/rustkit-idb" }
 rustkit-sw = { path = "crates/rustkit-sw" }
 rustkit-worker = { path = "crates/rustkit-worker" }
+rustkit-wasm = { path = "crates/rustkit-wasm" }
 rustkit-media = { path = "crates/rustkit-media" }
 rustkit-text = { path = "crates/rustkit-text" }
 rustkit-renderer = { path = "crates/rustkit-renderer" }
@@ -132,6 +136,18 @@ rustkit-a11y = { path = "crates/rustkit-a11y" }
 # checks and debug assertions are unchanged (they are not tied to opt-level).
 [profile.dev.package."*"]
 opt-level = 2
+
+# wasmi's tail-call dispatch (rustkit-wasm) keeps the native stack flat only
+# when LLVM turns its calls into jumps. In this dev profile it did not at
+# opt-level 2, nor at 3 with debug assertions and overflow checks on (a long
+# wasm loop overflowed a 16 MiB thread); with all three below it does, as in
+# parity and release.
+# rustkit-js's wasm_tests::a_long_wasm_loop_does_not_grow_the_native_stack
+# guards it; the batch also runs it in a parity build.
+[profile.dev.package.wasmi]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.dev.package.rustkit-js]
 opt-level = 2
@@ -165,3 +181,6 @@ strip = false
 boa_engine = { path = "third_party/boa_engine" }
 boa_parser = { path = "third_party/boa_parser" }
 boa_ast = { path = "third_party/boa_ast" }
+regress = { path = "third_party/regress" }
+# boa_gc 0.22.0 with a process-wide collection epoch (IC-MONO-V2). See third_party/boa_gc/PATCHES.md.
+boa_gc = { path = "third_party/boa_gc" }

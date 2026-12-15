@@ -30,6 +30,26 @@ REPO_ROOT = Path(__file__).parent.parent
 BASELINES_DIR = REPO_ROOT / "baselines" / os.environ.get("PARITY_BASELINE_SET", "chrome-148")
 DEFAULT_RESULTS_ROOT = REPO_ROOT / "parity-results"
 
+
+def cargo_target_dir() -> Path:
+    """Where cargo puts build output: CARGO_TARGET_DIR when it is set, else `target/` in the repo.
+
+    CI's self-hosted runner sets CARGO_TARGET_DIR to a directory outside the
+    workspace (parity.yml, "PR runner routing"), so a path built from
+    REPO_ROOT / "target" would miss the binary cargo just built. A relative
+    value is taken from the repo root, where the build runs.
+    """
+    value = os.environ.get("CARGO_TARGET_DIR", "")
+    if not value:
+        return REPO_ROOT / "target"
+    path = Path(value)
+    return path if path.is_absolute() else REPO_ROOT / path
+
+
+def parity_capture_binary() -> Path:
+    """The release parity-capture binary under cargo's target dir."""
+    return cargo_target_dir() / "release" / "parity-capture"
+
 # Case definitions — SINGLE SOURCE OF TRUTH: cases/registry.json.
 # (R0, VIEWPORT_RESOLUTION_PLAN P0.2: parity_lib and parity_test carried
 # separately-maintained copies of this table; they had already diverged by
@@ -435,7 +455,7 @@ def run_rustkit_capture(
     layout_output.parent.mkdir(parents=True, exist_ok=True)
     
     capture_cmd = [
-        str(REPO_ROOT / "target" / "release" / ("parity-capture.exe" if os.name == "nt" else "parity-capture")),
+        str(parity_capture_binary()),
         "--html-file", str(REPO_ROOT / html_path),
         "--width", str(width),
         "--height", str(height),
@@ -748,7 +768,7 @@ def aggregate_iterations(results: List[CaseResult], max_variance: float = 0.10) 
 
 def ensure_parity_capture_built() -> bool:
     """Build parity-capture if needed. Returns True on success."""
-    binary = REPO_ROOT / "target" / "release" / ("parity-capture.exe" if os.name == "nt" else "parity-capture")
+    binary = parity_capture_binary()
     
     # Always rebuild to ensure latest
     build_cmd = ["cargo", "build", "--release", "-p", "parity-capture"]

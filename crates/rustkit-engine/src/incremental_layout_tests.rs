@@ -972,6 +972,36 @@ fn a_change_in_a_content_sized_column_flex_item_falls_back() {
     assert_eq!(verify.mismatches, 0, "{verify:?}");
 }
 
+/// Items with a length height that shrank to fit read their automatic minimum (their content): a
+/// change inside one moves both, so the container is laid out whole. Their laid heights fill the
+/// container as an exact fit does (`flex_column_definite_height_tests`, padded so the
+/// items' margins do not collapse: 302/198, then 250/250).
+#[test]
+fn a_change_in_a_shrunk_column_flex_item_falls_back() {
+    let html = "<style>body{margin:0;height:500px;display:flex;flex-direction:column} .i{height:300px;padding:1px 0}</style>\
+                <div class=i><div id=t style='height:320px'></div></div><div class=i><div style='height:100px'></div></div>";
+    let read = "Array.prototype.map.call(document.querySelectorAll('.i'), function (e) { return e.offsetHeight; }).join('/')";
+    for mode in [Mode::Verify, Mode::On] {
+        let _mode = ModeGuard::set(mode);
+        // Count the mismatches rather than panic at the first, for the message below.
+        set_count_only_for_test(true);
+        let mut engine = Engine::new(EngineConfig::default()).expect("engine");
+        let view = engine
+            .create_headless_view(Bounds::new(0, 0, 400, 600))
+            .expect("view");
+        engine.load_html(view, html).expect("load_html");
+        let before = engine.execute_script(view, read).expect("read");
+        engine
+            .execute_script(view, "document.getElementById('t').style.height = '150px';")
+            .expect("shrink");
+        let after = engine.execute_script(view, read).expect("read");
+        let s = stats(&engine, view);
+        assert_eq!(s.mismatches, 0, "{mode:?}: {before} then {after}: {s:?}");
+        assert!(!s.last.starts_with("relaid"), "{mode:?}: the item was laid out alone: {s:?}");
+        assert_eq!(after, "String(\"250/250\")", "{mode:?}: {s:?}");
+    }
+}
+
 /// A fixed-height `overflow: auto` box with a styled (space-taking)
 /// scrollbar: a boundary whose scroll extent and bar follow its content
 /// (Prometheus #1064 MED). `#t` is inside it, `#u` after it.

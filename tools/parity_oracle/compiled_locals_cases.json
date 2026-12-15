@@ -329,6 +329,106 @@
    "name": "postfix-symbol-keeps",
    "js": "function f() { var s = Symbol('k'), r = 'none'; try { r = s++ } catch (e) {} return typeof s + ',' + r } f()",
    "chrome": "symbol,none"
+  },
+  {
+   "name": "other-name-assign-keeps-read",
+   "js": "function f() { var a = 1, b = 0; var r = a + (b = a + 5) + a; return r + ',' + b } f()",
+   "chrome": "8,6"
+  },
+  {
+   "name": "same-name-assign-after-read",
+   "js": "function f() { var a = 1; var r = a + (a = 10) + a; return r + ',' + a } f()",
+   "chrome": "21,10"
+  },
+  {
+   "name": "prefix-inc-key-then-read",
+   "js": "function f() { var x = [10, 20, 30], i = 0; var r = x[++i] + i; return r + ',' + i } f()",
+   "chrome": "21,1"
+  },
+  {
+   "name": "read-then-prefix-inc-key",
+   "js": "function f() { var x = [10, 20, 30], i = 0; var r = i + x[++i]; return r + ',' + i } f()",
+   "chrome": "20,1"
+  },
+  {
+   "name": "prefix-inc-then-assign-same",
+   "js": "function f() { var i = 1; var r = ++i + (i = 10); return r + ',' + i } f()",
+   "chrome": "12,10"
+  },
+  {
+   "name": "prefix-inc-then-postfix",
+   "js": "function f() { var i = 1; var r = ++i + i++; return r + ',' + i } f()",
+   "chrome": "4,3"
+  },
+  {
+   "name": "prefix-inc-twice",
+   "js": "function f() { var i = 1; var r = ++i * ++i; return r + ',' + i } f()",
+   "chrome": "6,3"
+  },
+  {
+   "name": "prefix-dec-string",
+   "js": "function f() { var s = '5'; var r = --s + s; return r + ',' + typeof s } f()",
+   "chrome": "8,number"
+  },
+  {
+   "name": "prefix-inc-valueof-throws",
+   "js": "function f() { var o = { valueOf() { throw new Error('v') } }, r = 'none'; try { r = 1 + ++o } catch (e) { r = e.message + ',' + typeof o } return r } f()",
+   "chrome": "v,object"
+  },
+  {
+   "name": "prefix-inc-bigint",
+   "js": "function f() { var n = 1n; var r = ++n + n; return String(r) + ',' + typeof n } f()",
+   "chrome": "4,bigint"
+  },
+  {
+   "name": "member-store-key-assigned-by-value",
+   "js": "function f() { var o = {}, k = 'a'; o[k] = (k = 'b'); return JSON.stringify(o) + ',' + k } f()",
+   "chrome": "{\"a\":\"b\"},b"
+  },
+  {
+   "name": "member-store-object-assigned-by-value",
+   "js": "function f() { var o = {}, p = {}, k = 'a'; o[k] = (o = p, 1); return JSON.stringify(p) + ',' + (o === p) } f()",
+   "chrome": "{},true"
+  },
+  {
+   "name": "member-store-object-assigned-by-key",
+   "js": "function f() { var o = {}, p = {}; o[(o = p, 'z')] = 2; return JSON.stringify(p) + JSON.stringify(o) } f()",
+   "chrome": "{}{}"
+  },
+  {
+   "name": "member-store-other-assign-in-value",
+   "js": "function f() { var o = {}, k = 'a', j = 0; o[k] = (j = 5) + j; return JSON.stringify(o) + ',' + j } f()",
+   "chrome": "{\"a\":10},5"
+  },
+  {
+   "name": "member-read-object-assigned-by-key",
+   "js": "function f() { var o = { z: 1 }, p = { z: 2 }; var r = o[(o = p, 'z')]; return r + ',' + (o === p) } f()",
+   "chrome": "1,true"
+  },
+  {
+   "name": "member-read-key-prefix-inc",
+   "js": "function f() { var x = [1, 2, 3, 4], i = 1; var r = x[++i]; return r + ',' + i } f()",
+   "chrome": "3,2"
+  },
+  {
+   "name": "compound-other-name-in-rhs",
+   "js": "function f() { var x = 1, y = 0; x += (y = 3) + y; return x + ',' + y } f()",
+   "chrome": "7,3"
+  },
+  {
+   "name": "compound-same-name-in-rhs",
+   "js": "function f() { var x = 1; x += (x = 3) + x; return String(x) } f()",
+   "chrome": "7"
+  },
+  {
+   "name": "destructuring-assign-in-later",
+   "js": "function f() { var a = 1, b; var r = a + ([a, b] = [9, 8])[0] + a; return r + ',' + a + ',' + b } f()",
+   "chrome": "19,9,8"
+  },
+  {
+   "name": "shadowing-param-in-arrow",
+   "js": "function f() { var a = 1; var r = a + ((a) => (a = 5))(2) + a; return r + ',' + a } f()",
+   "chrome": "7,1"
   }
  ],
  "chrome_version": "148.0.7778.216"

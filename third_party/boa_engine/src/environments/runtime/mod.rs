@@ -10,6 +10,7 @@ mod declarative;
 mod private;
 
 use self::declarative::ModuleEnvironment;
+pub use self::declarative::eval_lists_made;
 pub(crate) use self::{
     declarative::{
         DeclarativeEnvironment, DeclarativeEnvironmentKind, FunctionEnvironment, FunctionSlots,
@@ -570,6 +571,30 @@ impl Context {
             locator.set_scope(b.scope());
             locator.set_binding_index(b.binding_index());
         }
+    }
+
+    // HIWAVE PATCH (computed-data): the ordinary stack case of
+    // find_runtime_binding followed by get_binding. Walk to the captured
+    // environment once, without copying the locator or its name. Leave
+    // dynamic scopes, deleted bindings and the TDZ to normal resolution.
+    #[inline]
+    pub(crate) fn read_stack_binding(&self, locator: &BindingLocator) -> Option<JsValue> {
+        let BindingLocatorScope::Stack(index) = locator.scope() else {
+            return None;
+        };
+        let frame = self.vm.frame();
+        let current = frame.environments.current_declarative_ref(frame.realm.environment())?;
+        if current.with() || current.poisoned() {
+            return None;
+        }
+        let Environment::Declarative(env) = self.environment_expect(index) else {
+            return None;
+        };
+        let binding = locator.binding_index();
+        if env.is_deleted_binding(binding) {
+            return None;
+        }
+        env.get(binding)
     }
 
     /// Finds the object environment that contains the binding and returns the `this` value of the object environment.

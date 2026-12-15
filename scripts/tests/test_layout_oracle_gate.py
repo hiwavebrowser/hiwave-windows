@@ -652,7 +652,7 @@ def test_the_holdout_scope_does_not_gate():
         gating = run_gate(Path(empty))
         with_holdout = run_gate(Path(empty), include_non_gating=True)
     assert gating["summary"]["total_cases"] == 26
-    assert with_holdout["summary"]["total_cases"] == 32
+    assert with_holdout["summary"]["total_cases"] == 35
 
 
 if __name__ == "__main__":

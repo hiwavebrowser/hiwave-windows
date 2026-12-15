@@ -20,15 +20,16 @@
 //!   rejection is kept for the reports only after its event, and only when
 //!   no listener canceled it.
 //!
-//! With either on, a rejection costs a walk of the engine-owned promises
-//! (the modules loaded, at most [`MAX_IGNORED`]) and of the ones pending,
-//! and a handler added to a rejected promise a walk of the pending ones (a
-//! turn's own, at most [`MAX_PENDING`]) and of the announced ones (at most
-//! [`MAX_OUTSTANDING`]).
+//! With either on, a handler added to a rejected promise costs a walk of the
+//! pending ones (a turn's own, at most [`MAX_PENDING`]) and of the announced
+//! ones (at most [`MAX_OUTSTANDING`]).
 //!
 //! The engine's own promises (a module's load and evaluation) are not the
-//! page's: their rejections are reported as the module's error, so they are
-//! [`forget`](RejectionHooks::forget)-ten here.
+//! page's: their rejections are reported as the module's error. The runtime
+//! gives each a do-nothing rejection handler when it makes it
+//! (`module::mark_engine_owned`), so the engine never sees them as unhandled
+//! (`[[PromiseIsHandled]]`) and nothing here holds them. (REALM-RETAINED: a
+//! list of them held here kept every frame that ran a module script alive.)
 //!
 //! Describing a rejection runs none of the page's code (see `diag`).
 
@@ -46,8 +47,6 @@ use boa_engine::{Context, JsObject, JsValue};
 /// with events off it bounds what waits for the next report. Past it the
 /// oldest is dropped, and the first drop is said once in the log.
 const MAX_PENDING: usize = 10_000;
-/// Engine-owned promises remembered; past it the oldest is forgotten.
-const MAX_IGNORED: usize = 1024;
 /// Promises announced as unhandled and remembered in case a handler comes
 /// (HTML's "outstanding rejected promises", which is a weak set; these are
 /// strong, so there is a bound). Past it the oldest is forgotten: a handler
@@ -65,8 +64,6 @@ pub(crate) struct RejectionHooks {
     /// The runtime announces rejections to the embedder's scripts.
     pub(crate) events: Cell<bool>,
     pending: RefCell<VecDeque<Rejected>>,
-    /// Engine-owned promises: never reported.
-    ignored: RefCell<VecDeque<JsObject>>,
     /// The promise whose `unhandledrejection` is being dispatched, and
     /// whether it got a handler meanwhile.
     dispatching: RefCell<Option<(JsObject, bool)>>,
@@ -99,9 +96,6 @@ impl HostHooks for RejectionHooks {
             return;
         }
         let promise = promise.clone().upcast();
-        if self.ignored.borrow().iter().any(|p| JsObject::equals(p, &promise)) {
-            return;
-        }
         match operation {
             OperationType::Reject => {
                 let mut pending = self.pending.borrow_mut();
@@ -144,16 +138,6 @@ impl HostHooks for RejectionHooks {
 impl RejectionHooks {
     fn active(&self) -> bool {
         self.tracking.get() || self.events.get()
-    }
-
-    /// `promise` is the engine's own: drop it if it is pending, and never
-    /// report it.
-    pub(crate) fn forget(&self, promise: &JsObject) {
-        if !self.active() {
-            return;
-        }
-        self.pending.borrow_mut().retain(|(p, _)| !JsObject::equals(p, promise));
-        push_bounded(&mut self.ignored.borrow_mut(), promise.clone(), MAX_IGNORED);
     }
 
     /// The reasons of the rejections to report, oldest first, each with

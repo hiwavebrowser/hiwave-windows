@@ -173,6 +173,10 @@ fn surface_box(cmd: &DisplayCommand) -> Option<Rect> {
             visible(color.a).then(|| points_box(points, width.abs() / 2.0))??
         }
         C::FillPolygon { points, color } => visible(color.a).then(|| points_box(points, 0.0))??,
+        C::FillQuads { .. } => return None, // multiple boxes, handled individually below
+        C::GradientPolygon { points, colors } => {
+            colors.iter().any(|c| visible(c.a)).then(|| points_box(points, 0.0))??
+        }
         C::BoxShadow { .. }
         | C::PushClip(_)
         | C::PushClipRounded { .. }
@@ -264,20 +268,30 @@ pub fn painted_boxes(list: &DisplayList, scroll: (f32, f32), within: Rect) -> Ve
         if *opacity.last().unwrap_or(&1.0) <= 0.0 {
             continue;
         }
-        let Some(local) = surface_box(cmd) else {
-            continue;
+        let mut record = |local| {
+            let Some(mut screen) = map_rect(m, local) else {
+                return;
+            };
+            if let Some(clip) = clip {
+                screen = intersect(screen, clip);
+            }
+            let over = intersect(screen, within);
+            if area(&over) > 0.0 && area(&over) < backdrop {
+                found.push(over);
+            }
         };
-        let Some(mut screen) = map_rect(m, local) else {
-            continue;
-        };
-        if let Some(clip) = clip {
-            screen = intersect(screen, clip);
+        if let DisplayCommand::FillQuads { quads, color } = cmd {
+            // Joining the bounds could reveal a gap between the pieces.
+            if color.a > 0.0 {
+                for quad in quads.iter() {
+                    if let Some(local) = points_box(quad, 0.0) {
+                        record(local);
+                    }
+                }
+            }
+        } else if let Some(local) = surface_box(cmd) {
+            record(local);
         }
-        let over = intersect(screen, within);
-        if area(&over) <= 0.0 || area(&over) >= backdrop {
-            continue;
-        }
-        found.push(over);
     }
     // Largest first; a box inside one already kept adds nothing.
     found.sort_by(|a, b| area(b).total_cmp(&area(a)));

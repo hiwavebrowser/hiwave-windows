@@ -60,6 +60,7 @@
         InvalidStateError: 11, SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14, InvalidAccessError: 15,
         TypeMismatchError: 17, SecurityError: 18, NetworkError: 19, AbortError: 20, URLMismatchError: 21,
         QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25 };
+    Object.setPrototypeOf(CODES, null);
     class DOMException extends Error {
         constructor(message, name) {
             super(message === undefined ? '' : String(message));
@@ -213,7 +214,7 @@
         delete loc.ua;
         loc.toString = function () { return loc.href; };
         hide('location', loc);
-        hide('navigator', { userAgent: ua, hardwareConcurrency: 1, onLine: true, language: 'en-US', languages: ['en-US'] });
+        hide('navigator', { userAgent: ua, appVersion: ua.replace(/^Mozilla\//, ''), hardwareConcurrency: 1, onLine: true, language: 'en-US', languages: ['en-US'] });
     });
     hide('__rk_worker_dispatch', function (json) {
         if (closing) return;

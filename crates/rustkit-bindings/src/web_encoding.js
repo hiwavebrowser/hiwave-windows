@@ -115,6 +115,7 @@
         'iso-8859-1': 'windows-1252', 'latin1': 'windows-1252', 'ascii': 'windows-1252',
         'us-ascii': 'windows-1252', 'windows-1252': 'windows-1252', 'l1': 'windows-1252'
     };
+    Object.setPrototypeOf(LABELS, null);
     function toBytes(input) {
         if (input === undefined) return new Uint8Array(0);
         if (input instanceof ArrayBuffer) return new Uint8Array(input);

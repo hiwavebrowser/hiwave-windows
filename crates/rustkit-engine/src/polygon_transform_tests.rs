@@ -149,7 +149,7 @@ fn an_inline_svg_path_scrolls_with_its_page() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(engine.load_url(view, url)).expect("load_url");
 
-    let list = engine.views[&view].display_list.as_ref().expect("display list").commands.clone();
+    let list = engine.views[&view].display_list.as_ref().expect("display list").commands.to_vec();
     assert!(
         list.iter().any(|c| matches!(c, DisplayCommand::FillPolygon { .. })),
         "the path is filled as a polygon"

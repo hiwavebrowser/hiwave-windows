@@ -31,7 +31,7 @@
 //! ```
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use crate::hashers::FxHashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Intrinsic sizing mode for cache lookups.
@@ -66,10 +66,10 @@ thread_local! {
     static TL_EPOCH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 
     /// Thread-local cache for inline (width) intrinsic sizes.
-    static INLINE_CACHE: RefCell<HashMap<CacheKey, CacheEntry>> = RefCell::new(HashMap::new());
+    static INLINE_CACHE: RefCell<FxHashMap<CacheKey, CacheEntry>> = RefCell::new(FxHashMap::default());
 
     /// Thread-local cache for block (height) intrinsic sizes.
-    static BLOCK_CACHE: RefCell<HashMap<CacheKey, CacheEntry>> = RefCell::new(HashMap::new());
+    static BLOCK_CACHE: RefCell<FxHashMap<CacheKey, CacheEntry>> = RefCell::new(FxHashMap::default());
 }
 
 /// Set the cache epoch for the current layout pass.

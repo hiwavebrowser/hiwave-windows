@@ -1,0 +1,191 @@
+{
+ "chrome_version": "Chrome for Testing 148.0.7778.216",
+ "cases": [
+  {
+   "name": "open on a click, relative under base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('rel.html'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/rel.html+opener ret=handle closed=false page=stayed"
+  },
+  {
+   "name": "open without a user activation is blocked",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><script>onload=function(){var w = window.open('rel.html'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed}</script></body></html>",
+   "act": "load",
+   "chrome": "tabs=none ret=null page=stayed"
+  },
+  {
+   "name": "two opens in one click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var a = window.open('a.html'), b = window.open('b.html'); window.__ret = [a === null ? 'null' : 'handle', b === null ? 'null' : 'handle'].join('/')\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/a.html+opener ret=handle/null page=stayed"
+  },
+  {
+   "name": "open with noopener",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('rel.html', '_blank', 'noopener'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/rel.html ret=null page=stayed"
+  },
+  {
+   "name": "open with noreferrer",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('rel.html', '_blank', 'noreferrer'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/rel.html ret=null page=stayed"
+  },
+  {
+   "name": "open with a width and height",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('rel.html', 'win', 'width=400,height=300'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/rel.html+opener ret=handle closed=false page=stayed"
+  },
+  {
+   "name": "open to _self on a click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('rel.html', '_self'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=none ret=gone page=/one/rel.html"
+  },
+  {
+   "name": "open an absolute URL on a click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('/abs.html'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/abs.html+opener ret=handle closed=false page=stayed"
+  },
+  {
+   "name": "open from a timer just after a click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"setTimeout(function () { var w = window.open('rel.html'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed }, 100)\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/rel.html+opener ret=handle closed=false page=stayed"
+  },
+  {
+   "name": "open with no URL, then set its location",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open(''); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed; if (w) w.location.href = '/two/x.html'\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/two/x.html+opener ret=handle closed=false page=stayed"
+  },
+  {
+   "name": "a target=_blank, a person's click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><a id=a href=\"next.html\" target=_blank style=\"display:block;margin:0;width:200px;height:40px\">next</a></body></html>",
+   "act": "click:a",
+   "chrome": "tabs=/one/next.html ret=undefined page=stayed"
+  },
+  {
+   "name": "a target=_blank rel=opener, a person's click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><a id=a href=\"next.html\" target=_blank rel=opener style=\"display:block;margin:0;width:200px;height:40px\">next</a></body></html>",
+   "act": "click:a",
+   "chrome": "tabs=/one/next.html+opener ret=undefined page=stayed"
+  },
+  {
+   "name": "a target=_blank, script click() on load",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><a id=a href=\"next.html\" target=_blank>next</a><script>onload=function(){document.getElementById('a').click()}</script></body></html>",
+   "act": "load",
+   "chrome": "tabs=none ret=undefined page=stayed"
+  },
+  {
+   "name": "a target=_blank, script click() in a click handler",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><a id=a href=\"next.html\" target=_blank>next</a><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"document.getElementById('a').click()\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/next.html ret=undefined page=stayed"
+  },
+  {
+   "name": "a target=named, a person's click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><a id=a href=\"next.html\" target=other style=\"display:block;margin:0;width:200px;height:40px\">next</a></body></html>",
+   "act": "click:a",
+   "chrome": "tabs=/one/next.html+opener ret=undefined page=stayed"
+  },
+  {
+   "name": "form target=_blank, a person's click on submit",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><form action=\"s\" target=_blank><input name=q value=x><button id=b style=\"display:block;margin:0;width:200px;height:40px\">go</button></form></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/s?q=x ret=undefined page=stayed"
+  },
+  {
+   "name": "form target=_blank, requestSubmit on load",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><form id=f action=\"s\" target=_blank><input name=q value=x></form><script>onload=function(){document.getElementById('f').requestSubmit()}</script></body></html>",
+   "act": "load",
+   "chrome": "tabs=none ret=undefined page=stayed"
+  },
+  {
+   "name": "open in mousedown and again in click, one person's click (tabs only)",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onmousedown=\"window.open('a.html')\" onclick=\"window.open('b.html')\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/a.html+opener ret=undefined page=stayed"
+  },
+  {
+   "name": "open in mouseup only, one person's click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onmouseup=\"window.__ret = window.open('a.html') === null ? 'null' : 'handle'\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/a.html+opener ret=handle page=stayed"
+  },
+  {
+   "name": "open with noopener=foo keeps the handle",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('rel.html', '_blank', 'noopener=foo'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/rel.html+opener ret=handle closed=false page=stayed"
+  },
+  {
+   "name": "open with noopener=1",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('rel.html', '_blank', 'noopener=1'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/rel.html ret=null page=stayed"
+  },
+  {
+   "name": "open with noreferrer=yes",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('rel.html', '_blank', 'noreferrer=yes'); window.__ret = w === null ? 'null' : 'handle closed=' + w.closed\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/rel.html ret=null page=stayed"
+  },
+  {
+   "name": "form method=post target=_blank, a person's click on submit",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><form method=post action=\"s\" target=_blank><input name=q value=x><input name=r value=\"a b&amp;c\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\">go</button></form></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/s+POST:q=x&r=a+b%26c ret=undefined page=stayed"
+  },
+  {
+   "name": "form target=_self, submitter formmethod=post formtarget=_blank, a person's click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><form action=\"s\"><input name=q value=y><button id=b formmethod=post formtarget=_blank style=\"display:block;margin:0;width:200px;height:40px\">go</button></form></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/s+POST:q=y ret=undefined page=stayed"
+  },
+  {
+   "name": "form method=post target=_blank, requestSubmit on load",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><form id=f method=post action=\"s\" target=_blank><input name=q value=x></form><script>onload=function(){document.getElementById('f').requestSubmit()}</script></body></html>",
+   "act": "load",
+   "chrome": "tabs=none ret=undefined page=stayed"
+  },
+  {
+   "name": "open in pointerdown and again in click, one person's click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onpointerdown=\"window.open('a.html')\" onclick=\"window.open('b.html')\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/a.html+opener ret=undefined page=stayed"
+  },
+  {
+   "name": "window.open with a name: the handle's name",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('rel.html', 'win1'); window.__ret = w === null ? 'null' : 'name=' + w.name\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/rel.html+opener ret=name=win1 page=stayed"
+  },
+  {
+   "name": "window.open _blank: the handle's name",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><button id=b style=\"display:block;margin:0;width:200px;height:40px\" onclick=\"var w = window.open('rel.html'); window.__ret = w === null ? 'null' : 'name=' + JSON.stringify(w.name)\">go</button></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/rel.html+opener ret=name=\"\" page=stayed"
+  },
+  {
+   "name": "form target=_blank rel=opener, a person's click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><form action=\"s\" target=_blank rel=opener><input type=hidden name=q value=x><button id=b style=\"display:block;margin:0;width:200px;height:40px\">go</button></form></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/s?q=x+opener ret=undefined page=stayed"
+  },
+  {
+   "name": "form target=_blank rel=\"opener noopener\", a person's click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><form action=\"s\" target=_blank rel=\"opener noopener\"><input type=hidden name=q value=x><button id=b style=\"display:block;margin:0;width:200px;height:40px\">go</button></form></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/s?q=x ret=undefined page=stayed"
+  },
+  {
+   "name": "form with a named target, a person's click",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body style=\"margin:0\"><form action=\"s\" target=win2><input type=hidden name=q value=x><button id=b style=\"display:block;margin:0;width:200px;height:40px\">go</button></form></body></html>",
+   "act": "click:b",
+   "chrome": "tabs=/one/s?q=x+opener ret=undefined page=stayed"
+  }
+ ]
+}

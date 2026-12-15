@@ -2271,6 +2271,23 @@ impl Promise {
         Ok(result_promise)
     }
 
+    /// HIWAVE PATCH (promise-mark-handled): HTML's "mark as handled": set
+    /// `[[PromiseIsHandled]]` with no reaction and no derived promise, so no page code runs (no
+    /// `constructor`, no `@@species`). A promise already rejected and not yet handled is first
+    /// reported to the host as handled, as `PerformPromiseThen` step 11.c does; that is all of
+    /// `PerformPromiseThen`'s effect on the promise itself (step 12).
+    pub(crate) fn mark_as_handled(promise: &JsObject<Promise>, context: &mut Context) {
+        let (rejected, handled) = {
+            let promise = promise.borrow();
+            let promise = promise.data();
+            (matches!(promise.state, PromiseState::Rejected(_)), promise.handled)
+        };
+        if rejected && !handled {
+            context.host_hooks().promise_rejection_tracker(promise, OperationType::Handle, context);
+        }
+        promise.borrow_mut().data_mut().handled = true;
+    }
+
     /// `PerformPromiseThen ( promise, onFulfilled, onRejected [ , resultCapability ] )`
     ///
     /// More information:

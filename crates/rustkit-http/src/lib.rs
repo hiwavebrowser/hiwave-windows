@@ -26,8 +26,73 @@ use url::Url;
 
 mod addr;
 pub mod cookies;
-pub use cookies::{CookieJar, CookieSource};
+#[cfg(test)]
+mod cookies_persist_tests;
+#[cfg(test)]
+mod no_body_tests;
+#[cfg(test)]
+mod redirect_method_tests;
+pub use cookies::{CookieChange, CookieJar, CookieKey, CookieObserver, CookieSource, PersistentCookie};
 pub use addr::{is_local_name, is_public_ip, AddressPolicy, Resolve, ResolveFuture, SystemResolver};
+
+/// The request that follows a redirect (Fetch "HTTP-redirect fetch", step 12), as Chrome 148 sends
+/// it (measured with a form POST, 2026-12-09).
+///
+/// - A GET or HEAD with no body keeps its method (HEAD stays HEAD) and carries nothing else:
+///   the long-standing behaviour for page loads, unchanged here.
+/// - A POST after a 301 or 302, and any method but GET or HEAD after a 303, becomes a GET with
+///   no body, and drops the body's headers (Content-Type, Content-Length, Content-Encoding,
+///   Content-Language, Content-Location) and Origin.
+/// - Anything else (a 307 or 308, or a method the 301/302/303 rule leaves alone) keeps its method,
+///   body and headers.
+/// - The Cookie header is never carried (the jar sends each hop its own). Across origins
+///   Authorization goes too, the Referer shrinks to the origin alone (and goes on an https to
+///   http downgrade), and an Origin that is kept reads `null`.
+fn redirect_request(
+    method: &Method,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &Option<Bytes>,
+    from: &Url,
+    to: &Url,
+) -> (Method, HeaderMap, Option<Bytes>) {
+    use http::header::{
+        AUTHORIZATION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, COOKIE,
+        ORIGIN, PROXY_AUTHORIZATION, REFERER,
+    };
+    if (method == Method::GET || method == Method::HEAD) && body.is_none() {
+        let next = if method == Method::HEAD { Method::HEAD } else { Method::GET };
+        return (next, HeaderMap::new(), None);
+    }
+    let code = status.as_u16();
+    let becomes_get = ((code == 301 || code == 302) && method == Method::POST) || code == 303;
+    let mut next = headers.clone();
+    next.remove(COOKIE);
+    let (next_method, next_body) = if becomes_get {
+        for name in [CONTENT_TYPE, CONTENT_LENGTH, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LOCATION, ORIGIN] {
+            next.remove(name);
+        }
+        (Method::GET, None)
+    } else {
+        (method.clone(), body.clone())
+    };
+    if from.origin() != to.origin() {
+        next.remove(AUTHORIZATION);
+        next.remove(PROXY_AUTHORIZATION);
+        if next.contains_key(ORIGIN) {
+            next.insert(ORIGIN, HeaderValue::from_static("null"));
+        }
+        if let Some(referer) = next.get(REFERER).and_then(|v| v.to_str().ok()).and_then(|v| Url::parse(v).ok()) {
+            let downgrade = referer.scheme() == "https" && to.scheme() == "http";
+            let origin = referer.origin();
+            match HeaderValue::from_str(&format!("{}/", origin.ascii_serialization())) {
+                Ok(value) if !downgrade && origin.is_tuple() => next.insert(REFERER, value),
+                _ => next.remove(REFERER),
+            };
+        }
+    }
+    (next_method, next, next_body)
+}
 
 /// HTTP client errors.
 #[derive(Error, Debug)]
@@ -117,21 +182,19 @@ impl Response {
     }
 }
 
-/// The honest HiWave user agent: real product, real engine, real platform.
+pub use rustkit_common::identity;
+
+/// HiWave's user agent: the one network identity profile
+/// (docs/NETWORK_IDENTITY.md, `rustkit_common::identity`).
 ///
-/// NEVER Chrome's UA — the network lane's constitution. The Mozilla/5.0
-/// prefix is the universal compatibility token every shipping browser keeps;
-/// everything after it says exactly what we are. amazon's WAF measurably
-/// scores UA/TLS coherence (diagnosis, exchange #276), so this string ships
-/// in the same change as the rustls profile, never separately.
+/// A Chromium-family compatibility string naming the pinned Chrome major,
+/// with HiWave as the product token, and the same identity everywhere: this
+/// header, its `Sec-CH-UA` client hints and the page's `navigator`. amazon's
+/// WAF measurably scores UA/TLS coherence (diagnosis, exchange #276), and the
+/// Safari 17.4 claim this replaced was incoherent with a rustls + h2 client
+/// and with a navigator that said "RustKit/1.0".
 pub fn default_user_agent() -> String {
-    #[cfg(target_os = "macos")]
-    let platform = "Macintosh; Intel Mac OS X 10_15_7";
-    #[cfg(target_os = "windows")]
-    let platform = "Windows NT 10.0; Win64; x64";
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let platform = "X11; Linux x86_64";
-    format!("Mozilla/5.0 ({platform}) HiWave/1.0 RustKit/1.0")
+    identity::user_agent().to_string()
 }
 
 
@@ -530,6 +593,11 @@ impl Client {
         self
     }
 
+    /// Whether this client follows redirects itself.
+    pub fn follows_redirects(&self) -> bool {
+        self.config.follow_redirects
+    }
+
     /// The same client, following redirects or not. With `false` a 3xx comes
     /// back as the response (status, `Location` and all) for the caller to
     /// vet and follow itself, hop by hop.
@@ -646,9 +714,18 @@ impl Client {
                     .join(location)
                     .map_err(|e| HttpError::InvalidUrl(e.to_string()))?;
                 debug!(from = %url, to = %redirect_url, "Following redirect");
-                let mut followed =
-                    Box::pin(self.request_url(Method::GET, redirect_url, HeaderMap::new(), None, redirect_count + 1))
-                        .await?;
+                // The next hop's method, headers and body (Fetch "HTTP-redirect fetch"): see
+                // `redirect_request`.
+                let (next_method, next_headers, next_body) =
+                    redirect_request(&method, response.status, &headers, &body, &url, &redirect_url);
+                let mut followed = Box::pin(self.request_url(
+                    next_method,
+                    redirect_url,
+                    next_headers,
+                    next_body,
+                    redirect_count + 1,
+                ))
+                .await?;
                 followed.redirect_chain.insert(0, (url, response.status));
                 return Ok(followed);
             }
@@ -714,7 +791,8 @@ impl Client {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut send_request, connection) = h2::client::handshake(stream)
+        let (mut send_request, connection) = h2_client_builder()
+            .handshake(stream)
             .await
             .map_err(|e| HttpError::ConnectionFailed(format!("h2 handshake: {e}")))?;
 
@@ -839,6 +917,13 @@ impl Client {
         writeln!(request, "Host: {}\r", host_header)?;
         writeln!(request, "Connection: keep-alive\r")?;
         writeln!(request, "User-Agent: {}\r", self.config.user_agent)?;
+        if identity::sends_client_hints(url.scheme(), host) {
+            for (name, value) in identity::client_hint_headers(&self.config.user_agent).into_iter().flatten() {
+                // Lowercase, as Chromium writes these on HTTP/1.1 (measured:
+                // Chromium 143 to a loopback server).
+                writeln!(request, "{}: {}\r", name, value)?;
+            }
+        }
 
         let canonical = |name: &str| -> String {
             // HTTP/1.1 browser casing: Title-Case per hyphenated segment,
@@ -890,7 +975,7 @@ image/avif,image/webp,*/*;q=0.8",
 
         // Remaining caller headers, canonical casing, after the known set.
         for (name, value) in headers.iter() {
-            if name.as_str() == "host" || written.contains(&name.as_str()) {
+            if name.as_str() == "host" || written.contains(&name.as_str()) || is_identity_header(name.as_str()) {
                 continue;
             }
             if let Ok(v) = value.to_str() {
@@ -915,36 +1000,54 @@ image/avif,image/webp,*/*;q=0.8",
 
         writer.flush().await?;
 
-        // Read response status line
-        let mut status_line = String::new();
-        reader.read_line(&mut status_line).await?;
+        // Read the status line and headers. Interim 1xx responses (100
+        // Continue, 103 Early Hints) come ahead of the final one on the same
+        // connection and are discarded with their headers (RFC 9110 §15.2);
+        // 101 Switching Protocols is final.
+        let (version, status, response_headers) = loop {
+            let mut status_line = String::new();
+            reader.read_line(&mut status_line).await?;
+            let (version, status) = parse_status_line(&status_line)?;
 
-        let (version, status) = parse_status_line(&status_line)?;
+            let mut response_headers = HeaderMap::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await?;
+                let line = line.trim();
+                if line.is_empty() {
+                    break;
+                }
 
-        // Read headers
-        let mut response_headers = HeaderMap::new();
-        loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).await?;
-            let line = line.trim();
-            if line.is_empty() {
-                break;
-            }
-
-            if let Some((name, value)) = line.split_once(':') {
-                if let (Ok(n), Ok(v)) = (
-                    HeaderName::try_from(name.trim()),
-                    HeaderValue::try_from(value.trim()),
-                ) {
-                    response_headers.insert(n, v);
+                if let Some((name, value)) = line.split_once(':') {
+                    if let (Ok(n), Ok(v)) = (
+                        HeaderName::try_from(name.trim()),
+                        HeaderValue::try_from(value.trim()),
+                    ) {
+                        response_headers.insert(n, v);
+                    }
                 }
             }
-        }
 
-        // Read body
-        let body = read_body(&mut reader, &response_headers, self.max_body).await?;
-        let encoded_len = body.len() as u64;
-        let body = decode_content_encoding_capped(body, &mut response_headers, self.max_body)?;
+            if status.is_informational() && status != StatusCode::SWITCHING_PROTOCOLS {
+                trace!(status = %status, "Interim response skipped");
+                continue;
+            }
+            break (version, status, response_headers);
+        };
+        let mut response_headers = response_headers;
+
+        // Read body. A response to HEAD, and any 1xx/204/304, ends at the
+        // blank line whatever its Content-Length or Transfer-Encoding says
+        // (RFC 9112 §6.3): reading on would wait forever on a keep-alive
+        // connection (vk's adblock HEAD probe: 301 + chunked, no body).
+        // Its headers are kept as sent, so no decoding either.
+        let (body, encoded_len) = if response_has_no_body(method, status) {
+            (Bytes::new(), 0)
+        } else {
+            let body = read_body(&mut reader, &response_headers, self.max_body).await?;
+            let encoded_len = body.len() as u64;
+            (decode_content_encoding_capped(body, &mut response_headers, self.max_body)?, encoded_len)
+        };
 
         trace!(status = %status, body_len = body.len(), "Response received");
 
@@ -1077,6 +1180,40 @@ fn is_h2_illegal_request_header(name: &str) -> bool {
     )
 }
 
+/// SETTINGS_INITIAL_WINDOW_SIZE the h2 client advertises: how many body bytes
+/// one stream may receive before it must send WINDOW_UPDATE. The protocol
+/// default is 65,535, which turned a 2.26 MB download into ~35 round trips
+/// (H2-WINDOW-SIZE). Chrome advertises 6 MiB (6,291,456); we match it.
+const H2_INITIAL_STREAM_WINDOW: u32 = 6 * 1024 * 1024;
+
+/// Connection-level receive window, sent as a WINDOW_UPDATE on stream 0 right
+/// after the preface (the connection window cannot be set via SETTINGS).
+/// Chrome uses 15 MiB (15,728,640); we match it.
+const H2_INITIAL_CONNECTION_WINDOW: u32 = 15 * 1024 * 1024;
+
+/// The one h2 client configuration every h2 connection uses. Only the flow
+/// control windows differ from h2's defaults. Max frame size stays at the
+/// 16,384 default, which is also what Chrome advertises. Chrome's header table
+/// size (65,536) and max header list size (262,144) are not mirrored: each h2
+/// connection carries one request today, so a larger HPACK table buys nothing.
+/// Capacity is released per received chunk in `send_request_h2`, so the window
+/// refills as the body is read.
+fn h2_client_builder() -> h2::client::Builder {
+    let mut builder = h2::client::Builder::new();
+    builder
+        .initial_window_size(H2_INITIAL_STREAM_WINDOW)
+        .initial_connection_window_size(H2_INITIAL_CONNECTION_WINDOW);
+    builder
+}
+
+/// Headers the client's identity owns (`User-Agent` and the UA client
+/// hints): a caller's copy is never sent, so a document's identity is the
+/// one its client was built with (docs/NETWORK_IDENTITY.md, frozen per
+/// document).
+fn is_identity_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("user-agent") || name.to_ascii_lowercase().starts_with("sec-ch-ua")
+}
+
 /// Header pairs `send_request_h2` writes onto the request, in emission order.
 /// Caller headers that are connection-specific, already emitted, or the
 /// user-agent (set from config) are dropped.
@@ -1105,6 +1242,14 @@ image/avif,image/webp,*/*;q=0.8",
         HeaderName::from_static("user-agent"),
         HeaderValue::from_str(user_agent).unwrap_or_else(|_| HeaderValue::from_static("")),
     ));
+    // h2 here is always TLS: a potentially trustworthy origin, so the
+    // profile's low-entropy client hints ride with its UA.
+    for (name, value) in identity::client_hint_headers(user_agent).into_iter().flatten() {
+        out.push((
+            HeaderName::from_static(name),
+            HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("")),
+        ));
+    }
     let mut written: Vec<&str> = vec![];
     for (name, default) in ORDERED_H2 {
         // Same as before the extract: a non-UTF-8 caller value falls through
@@ -1124,7 +1269,7 @@ image/avif,image/webp,*/*;q=0.8",
     }
     for (name, value) in headers.iter() {
         let n = name.as_str();
-        if written.contains(&n) || is_h2_illegal_request_header(n) || n == "user-agent" {
+        if written.contains(&n) || is_h2_illegal_request_header(n) || is_identity_header(n) {
             continue;
         }
         out.push((name.clone(), value.clone()));
@@ -1199,6 +1344,14 @@ fn decode_content_encoding_capped(
     headers.remove("content-encoding");
     headers.remove("content-length");
     Ok(Bytes::from(out))
+}
+
+/// RFC 9112 §6.3: these responses carry no body regardless of framing headers.
+fn response_has_no_body(method: &Method, status: StatusCode) -> bool {
+    *method == Method::HEAD
+        || status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
 }
 
 /// Read response body based on headers.
@@ -1398,9 +1551,17 @@ impl Client {
         };
         let path = if path.is_empty() { "/" } else { &path };
 
+        // The same identity as every other request: UA, then its client
+        // hints to a potentially trustworthy origin.
+        let mut hints = String::new();
+        if identity::sends_client_hints(url.scheme(), host) {
+            for (name, value) in identity::client_hint_headers(&self.config.user_agent).into_iter().flatten() {
+                hints.push_str(&format!("{name}: {value}\r\n"));
+            }
+        }
         let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
-            path, host, self.config.user_agent
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\n{}Accept: */*\r\nConnection: close\r\n\r\n",
+            path, host, self.config.user_agent, hints
         );
 
         stream.write_all(request.as_bytes()).await?;
@@ -1504,6 +1665,29 @@ pub mod blocking {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The profile's UA travels with its client hints, right after it, and a
+    /// caller's own copies of either never reach the wire: the header and
+    /// the hints cannot disagree (docs/NETWORK_IDENTITY.md).
+    #[test]
+    fn h2_request_headers_carry_the_profile_client_hints() {
+        let ua = rustkit_common::identity::user_agent();
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static("Spoof/1.0"));
+        headers.insert("sec-ch-ua", HeaderValue::from_static("\"Spoof\";v=\"1\""));
+        let pairs = h2_request_headers(ua, &headers);
+        let names: Vec<&str> = pairs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(&names[..4], &["user-agent", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"]);
+        assert_eq!(pairs[0].1.to_str().unwrap(), ua);
+        assert_eq!(pairs[1].1.to_str().unwrap(), rustkit_common::identity::sec_ch_ua());
+        assert_eq!(pairs[2].1.to_str().unwrap(), "?0");
+        assert_eq!(names.iter().filter(|n| **n == "sec-ch-ua").count(), 1);
+        assert_eq!(names.iter().filter(|n| **n == "user-agent").count(), 1);
+
+        // Any other UA (a test tool's) sends no hints at all.
+        let pairs = h2_request_headers("HiWave/test", &HeaderMap::new());
+        assert!(pairs.iter().all(|(n, _)| !n.as_str().starts_with("sec-ch-ua")));
+    }
 
     #[test]
     fn h2_request_headers_strip_connection_specific_fields() {
@@ -1826,6 +2010,44 @@ mod tests {
         enc.finish().unwrap()
     }
 
+    /// HTTP/1.1 to a potentially trustworthy origin (loopback) sends the
+    /// profile's UA once, with its client hints; a caller's `User-Agent`
+    /// is not sent beside it.
+    #[test]
+    fn http1_sends_the_profile_ua_and_client_hints_once() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            tx.send(String::from_utf8_lossy(&request).to_string()).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+        });
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let client = Client::builder().build().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static("Spoof/1.0"));
+        rt.block_on(client.request(Method::GET, &format!("http://127.0.0.1:{port}/"), headers, None))
+            .unwrap();
+        let request = rx.recv().unwrap();
+        let lower = request.to_ascii_lowercase();
+        let ua = rustkit_common::identity::user_agent();
+        assert!(request.contains(&format!("\r\nUser-Agent: {ua}\r\n")), "{request}");
+        assert_eq!(lower.matches("\r\nuser-agent:").count(), 1, "{request}");
+        assert!(request.contains(&format!("\r\nsec-ch-ua: {}\r\n", rustkit_common::identity::sec_ch_ua())), "{request}");
+        assert!(request.contains("\r\nsec-ch-ua-mobile: ?0\r\n"), "{request}");
+        assert!(lower.contains("\r\nsec-ch-ua-platform: \""), "{request}");
+    }
+
     #[test]
     fn requests_gzip_and_decodes_it() {
         // Serves gzip only to a client that asks for it, as real sites do;
@@ -2048,10 +2270,11 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = ClientConfig2::default();
-        assert!(config.user_agent.starts_with("Mozilla/5.0 ("));
-        assert!(config.user_agent.contains("HiWave/1.0"));
-        assert!(config.user_agent.contains("RustKit/1.0"));
-        assert!(!config.user_agent.contains("Chrome"), "never Chrome\'s UA");
+        // The one network identity (docs/NETWORK_IDENTITY.md), never a
+        // Safari claim.
+        assert_eq!(config.user_agent, rustkit_common::identity::user_agent());
+        assert!(!config.user_agent.contains("Version/17"));
+        assert!(!config.user_agent.contains("605.1.15"));
         assert_eq!(config.timeout, Duration::from_secs(30));
         assert_eq!(config.max_redirects, 10);
         assert!(config.follow_redirects);
@@ -2213,5 +2436,131 @@ mod governed_tests {
         let (p, _) = serve(ok.as_bytes().to_vec()).await;
         let r = small.get(&format!("http://127.0.0.1:{p}/")).await.unwrap();
         assert_eq!(r.text().unwrap(), "hello");
+    }
+}
+
+/// H2-WINDOW-SIZE: the h2 client's advertised flow-control windows, checked from
+/// the server side of a loopback h2 connection (prior-knowledge h2 over plain TCP,
+/// straight into `send_request_h2`). No wall-clock assertions: the timeouts below
+/// are hang guards only.
+#[cfg(test)]
+mod h2_window_tests {
+    use super::*;
+    use std::future::poll_fn;
+    use tokio::net::{TcpListener, TcpStream};
+
+    const TWO_MB: usize = 2 * 1024 * 1024;
+
+    /// One h2 connection on a loopback listener. For the single request it
+    /// reserves `body_len` of send capacity and reports the capacity the client
+    /// granted BEFORE any byte of body is sent (so before the client could
+    /// release anything), then sends the body in capacity-sized pieces.
+    async fn serve_h2_once(
+        body_len: usize,
+    ) -> (u16, tokio::sync::oneshot::Receiver<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (granted_tx, granted_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            // The server's own send buffer (h2 default 400 KiB) would cap the
+            // capacity it can report; lift it so only the client's windows limit.
+            let mut conn = h2::server::Builder::new()
+                .max_send_buffer_size(4 * TWO_MB)
+                .handshake::<_, Bytes>(sock)
+                .await
+                .unwrap();
+            let mut granted_tx = Some(granted_tx);
+            while let Some(req) = conn.accept().await {
+                let (_req, mut respond) = req.unwrap();
+                let granted_tx = granted_tx.take();
+                tokio::spawn(async move {
+                    let response = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send = respond.send_response(response, false).unwrap();
+
+                    // Capacity the client's windows allow without any release:
+                    // min(stream window, connection window, body_len). Wait for it
+                    // to stop growing (the connection WINDOW_UPDATE may trail the
+                    // request HEADERS); a stall at the default 65,535 ends the wait.
+                    send.reserve_capacity(body_len.min(TWO_MB));
+                    loop {
+                        if send.capacity() >= body_len.min(TWO_MB) {
+                            break;
+                        }
+                        let grew = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            poll_fn(|cx| send.poll_capacity(cx)),
+                        )
+                        .await;
+                        if !matches!(grew, Ok(Some(Ok(_)))) {
+                            break;
+                        }
+                    }
+                    if let Some(tx) = granted_tx {
+                        let _ = tx.send(send.capacity());
+                    }
+
+                    // Send the whole body, only as fast as the client's window
+                    // allows: completes only if the client releases capacity.
+                    let mut left = body_len;
+                    while left > 0 {
+                        send.reserve_capacity(left);
+                        let cap = match send.capacity() {
+                            0 => match poll_fn(|cx| send.poll_capacity(cx)).await {
+                                Some(Ok(n)) => n,
+                                _ => return,
+                            },
+                            n => n,
+                        };
+                        let n = cap.min(left);
+                        send.send_data(Bytes::from(vec![b'x'; n]), n == left).unwrap();
+                        left -= n;
+                    }
+                });
+            }
+        });
+        (port, granted_rx)
+    }
+
+    async fn fetch(port: u16) -> RawResponse {
+        let client = Client::new().unwrap();
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/big")).unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            client.send_request_h2(tcp, &Method::GET, &url, &HeaderMap::new(), &None),
+        )
+        .await
+        .expect("h2 fetch hung (capacity never released?)")
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_client_grants_a_2mb_body_in_one_window() {
+        // Default h2 windows are 65,535 bytes per stream and per connection:
+        // a 2 MB body then needs ~32 WINDOW_UPDATE round trips. The client
+        // must advertise enough window that the server can send all of it
+        // before the client hands any capacity back.
+        let (port, granted) = serve_h2_once(TWO_MB).await;
+        let raw = fetch(port).await;
+        assert_eq!(raw.body.len(), TWO_MB);
+        let granted = granted.await.unwrap();
+        assert!(
+            granted >= TWO_MB,
+            "client granted only {granted} bytes up front; a 2 MB body needs one window, not {} round trips",
+            TWO_MB.div_ceil(granted.max(1))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_body_far_larger_than_the_window_still_completes() {
+        // 40 MB is larger than both windows, so this only finishes if the
+        // client keeps releasing capacity as chunks arrive.
+        let len = 40 * 1024 * 1024;
+        let (port, _granted) = serve_h2_once(len).await;
+        let raw = fetch(port).await;
+        assert_eq!(raw.body.len(), len);
+        assert_eq!(raw.encoded_len, len as u64);
+        assert!(raw.body.iter().all(|&b| b == b'x'));
     }
 }

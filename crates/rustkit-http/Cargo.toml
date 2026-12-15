@@ -6,6 +6,10 @@ description = "HTTP client for RustKit browser engine"
 license = "AGPL-3.0-or-later"
 
 [dependencies]
+# The network identity profile (User-Agent, client hints): one source for
+# the header and navigator (docs/NETWORK_IDENTITY.md).
+rustkit-common = { path = "../rustkit-common" }
+
 # TLS: rustls with a browser-typical client profile (network lane,
 # 2026-09-28 diagnosis: every known-library ClientHello is default-denied by
 # Cloudflare/Akamai/DataDome at request one; native-tls sent no ALPN at all).

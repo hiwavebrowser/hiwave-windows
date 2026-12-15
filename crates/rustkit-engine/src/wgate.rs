@@ -182,6 +182,75 @@ pub struct HoldMs {
     script_turns: u32,
     script_longest_ms: f64,
     script_stopped: u32,
+    relayouts: u32,
+    slowest: Option<RelayoutCost>,
+    list_builds: [u16; LIST_SOURCES.len()],
+}
+
+/// One entry per actual display-list build. A scroll that just changes
+/// the offset, reuses paint or patches a background records nothing.
+#[derive(Clone, Copy)]
+pub(crate) enum ListBuild {
+    Layout, Script, RootClass, Interaction, ElementScroll, Scrollbar,
+    Canvas, ScrollCanvas, Selection, ChildFrame, Animation, CatchUp,
+}
+
+impl ListBuild {
+    pub(crate) fn for_scroll_or_canvas(scrolled: bool, painted: bool) -> Option<Self> {
+        match (scrolled, painted) {
+            (true, true) => Some(Self::ScrollCanvas),
+            (true, false) => Some(Self::ElementScroll),
+            (false, true) => Some(Self::Canvas),
+            (false, false) => None,
+        }
+    }
+}
+
+const LIST_SOURCES: &[(ListBuild, &str)] = &[
+    (ListBuild::Layout, "layout"),
+    (ListBuild::Script, "script"),
+    (ListBuild::RootClass, "root_class"),
+    (ListBuild::Interaction, "interaction"),
+    (ListBuild::ElementScroll, "element_scroll"),
+    (ListBuild::Scrollbar, "scrollbar"),
+    (ListBuild::Canvas, "canvas"),
+    (ListBuild::ScrollCanvas, "scroll_canvas"),
+    (ListBuild::Selection, "selection"),
+    (ListBuild::ChildFrame, "child_frame"),
+    (ListBuild::Animation, "animation"),
+    (ListBuild::CatchUp, "catch_up"),
+];
+
+pub(crate) fn note_list_build(source: ListBuild) {
+    HOLD_MS.with(|cell| {
+        let mut stages = cell.get();
+        let count = &mut stages.list_builds[source as usize];
+        *count = count.saturating_add(1);
+        cell.set(stages);
+    });
+}
+
+/// A hold may enclose several layouts. Keep the slowest one's provenance
+/// even when routine relayout messages are sampled on the desktop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RelayoutCost {
+    pub cause: &'static str,
+    pub ms: f64,
+    pub dirty_nodes: usize,
+    pub full_reason: Option<&'static str>,
+    pub skipped: bool,
+    pub reuse: &'static str,
+}
+
+pub(crate) fn note_relayout(cost: RelayoutCost) {
+    HOLD_MS.with(|cell| {
+        let mut stages = cell.get();
+        stages.relayouts = stages.relayouts.saturating_add(1);
+        if stages.slowest.is_none_or(|prev| prev.ms < cost.ms) {
+            stages.slowest = Some(cost);
+        }
+        cell.set(stages);
+    });
 }
 
 impl Default for HoldMs {
@@ -191,7 +260,10 @@ impl Default for HoldMs {
 }
 
 const HOLD_MS_ZERO: HoldMs =
-    HoldMs { ms: [0.0; STAGES], buckets: [0.0; BUCKETS], script_turns: 0, script_longest_ms: 0.0, script_stopped: 0 };
+    HoldMs {
+        ms: [0.0; STAGES], buckets: [0.0; BUCKETS], script_turns: 0, script_longest_ms: 0.0,
+        script_stopped: 0, relayouts: 0, slowest: None, list_builds: [0; LIST_SOURCES.len()],
+    };
 
 /// Charges the time since the last charge to the bucket in progress.
 fn charge() {
@@ -350,6 +422,9 @@ thread_local! {
     /// Every outermost content-thread entry since the last hold summary
     /// line: its name and milliseconds (LAT1).
     static HOLD_SUMMARY: RefCell<Vec<(&'static str, f64)>> = const { RefCell::new(Vec::new()) };
+    /// Why the content thread's loop woke for each live turn since the last summary line
+    /// (IDLE-TURNS), counted by reason.
+    static WAKE_REASONS: RefCell<Vec<(&'static str, u32)>> = const { RefCell::new(Vec::new()) };
     /// The visit those entries belong to: its view id and hostname (LAT1b).
     static VISIT: RefCell<Option<(u64, String)>> = const { RefCell::new(None) };
     /// Whether this is the content thread, read once per thread.
@@ -598,6 +673,35 @@ impl Drop for WindowHold {
     }
 }
 
+/// IDLE-TURNS: the content thread's loop says why it woke for the live turn it is about to run
+/// (`timer`, `due`, `idle_cap`, `cap`, `notified`, `after_cmd`, `start`). The hold summary line
+/// counts them as `by_reason=`.
+pub(crate) fn note_wake(reason: &'static str) {
+    if !ON_CONTENT.with(|on| *on) {
+        return;
+    }
+    WAKE_REASONS.with(|reasons| {
+        let mut reasons = reasons.borrow_mut();
+        match reasons.iter_mut().find(|(name, _)| *name == reason) {
+            Some((_, n)) => *n += 1,
+            None => reasons.push((reason, 1)),
+        }
+    });
+}
+
+/// The `by_reason=` field for `reasons` (most first, ties by name), or `None` when there are none.
+pub(crate) fn wake_reasons_field(reasons: &[(&'static str, u32)]) -> Option<String> {
+    if reasons.is_empty() {
+        return None;
+    }
+    let mut sorted = reasons.to_vec();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    Some(format!(
+        "by_reason={}",
+        sorted.iter().map(|(name, n)| format!("{name}:{n}")).collect::<Vec<_>>().join(",")
+    ))
+}
+
 /// A navigation of `view` to `host` on this thread (LAT1b): logs the
 /// visit before it, and the entries from here on are the new visit's.
 /// `host` is the URL's hostname, `None` for an HTML load.
@@ -625,6 +729,15 @@ pub(crate) fn flush_hold_summary(at: &str) {
         });
         summary.clear();
         line
+    });
+    let reasons = WAKE_REASONS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let line = line.map(|line| match wake_reasons_field(&reasons) {
+        // Before ` at=`, which stays last.
+        Some(field) => match line.rfind(" at=") {
+            Some(at) => format!("{} {field}{}", &line[..at], &line[at..]),
+            None => format!("{line} {field}"),
+        },
+        None => line,
     });
     if let Some(line) = line {
         #[cfg(test)]
@@ -715,11 +828,28 @@ pub(crate) fn hold_line(thread: &str, entry: &str, total_ms: f64, stages: &HoldM
     if total_ms < HOLD_THRESHOLD_MS {
         return None;
     }
-    Some(format!(
+    let mut line = format!(
         "{thread} thread hold entry={entry} ms={:.0} {stages} other_ms={:.1}",
         total_ms,
         stages.other_ms(total_ms)
-    ))
+    );
+    if let Some(worst) = stages.slowest {
+        line.push_str(&format!(
+            " relayouts={} slowest_cause={} slowest_ms={:.1} dirty_nodes={} full_reason={} layout_skipped={} forced_reuse={}",
+            stages.relayouts, worst.cause, worst.ms, worst.dirty_nodes,
+            worst.full_reason.unwrap_or("-"), worst.skipped, worst.reuse,
+        ));
+    }
+    let mut prefix = " list_builds=";
+    for &(source, label) in LIST_SOURCES {
+        let count = stages.list_builds[source as usize];
+        if count != 0 {
+            use std::fmt::Write;
+            let _ = write!(line, "{prefix}{label}:{count}");
+            prefix = ",";
+        }
+    }
+    Some(line)
 }
 
 /// What kind of input a mark stands for (LAT1c): the summary line's
@@ -758,6 +888,8 @@ impl InputClass {
             InputKind::Key(_) | InputKind::KeyEquivalent { .. } | InputKind::Ime(_) => InputClass::Key,
             InputKind::Wheel(_) => InputClass::Wheel,
             InputKind::Edit(_) => InputClass::Edit,
+            // An assistive client's press is a click's release (CH3.A8).
+            InputKind::Accessibility(_) => InputClass::Up,
         }
     }
 
@@ -968,6 +1100,40 @@ mod tests {
         let line = hold_line("Window", "scroll", 50.0, &HoldMs::default()).expect("reported");
         assert!(line.starts_with("Window thread hold entry=scroll ms=50 "), "{line}");
         assert!(line.ends_with(" other_ms=50.0"), "{line}");
+    }
+
+    #[test]
+    fn a_slow_hold_reports_the_sources_of_nested_full_list_builds_once() {
+        {
+            let _outer = hold("scroll");
+            note_list_build(ListBuild::ElementScroll);
+            {
+                let _nested = hold("script");
+                note_list_build(ListBuild::Script);
+                note_list_build(ListBuild::ElementScroll);
+            }
+            let stages = HOLD_MS.with(Cell::get);
+            assert!(hold_line("Content", "scroll", 20.0, &stages).is_none());
+            let line = hold_line("Content", "scroll", 60.0, &stages).unwrap();
+            assert!(line.ends_with(" list_builds=script:1,element_scroll:2"), "{line}");
+        }
+        let _next = hold("scroll");
+        let line = hold_line("Content", "scroll", 60.0, &HOLD_MS.with(Cell::get)).unwrap();
+        assert!(!line.contains("list_builds"), "{line}");
+    }
+
+    #[test]
+    fn a_slow_hold_keeps_the_most_expensive_layout() {
+        let _hold = hold("scroll");
+        let cost = RelayoutCost {
+            cause: "scroll", ms: 71.5, dirty_nodes: 5, full_reason: None,
+            skipped: false, reuse: "miss:dom",
+        };
+        note_relayout(cost);
+        note_relayout(RelayoutCost { cause: "timer", ms: 3.0, ..cost });
+        let line = hold_line("Content", "scroll", 78.0, &HOLD_MS.with(Cell::get)).unwrap();
+        assert!(line.contains("relayouts=2 slowest_cause=scroll slowest_ms=71.5 dirty_nodes=5"), "{line}");
+        assert!(line.contains("forced_reuse=miss:dom"), "{line}");
     }
 
     #[test]
@@ -1207,6 +1373,35 @@ mod tests {
         assert!(line.contains(" by_entry=key:1:2.0,scroll:1:1.0 "), "{line}");
         // Entries before any navigation are no site's.
         assert!(line.starts_with("Content thread holds view=- host=- n=2 "), "{line}");
+    }
+
+    /// IDLE-TURNS: the summary line says why the content thread's loop woke for its live turns,
+    /// so an idle page that keeps turning shows whether a timer, the loop's 50 ms cap or a wake
+    /// is the reason (Pete's Aftermath log 12-05: about 100 turns a second on idle pages).
+    #[test]
+    fn the_hold_summary_counts_live_turns_by_wake_reason() {
+        on_page_thread(|| {
+            end_visits();
+            let _ = take_last_summary();
+            begin_visit(3, Some("a.example"));
+            for reason in ["idle_cap", "timer", "idle_cap", "idle_cap", "notified"] {
+                note_wake(reason);
+                let _h = hold("live_turn");
+            }
+            begin_visit(3, Some("b.example"));
+            let line = take_last_summary().expect("a navigation ends the visit");
+            assert!(
+                line.ends_with(" by_reason=idle_cap:3,notified:1,timer:1 at=navigation"),
+                "{line}"
+            );
+            // Reasons belong to the visit they were counted in.
+            {
+                let _h = hold("move");
+            }
+            begin_visit(3, None);
+            let line = take_last_summary().expect("a line");
+            assert!(!line.contains("by_reason="), "no live turn, no field: {line}");
+        });
     }
 
     /// Runs `f` on a thread named as the content thread is (`page`).

@@ -41,7 +41,24 @@ impl<T: Debug + Trace + Finalize> TransitionMap<T> {
 #[derive(Default, Debug, Trace, Finalize)]
 struct Inner {
     properties: Option<Box<TransitionMap<TransitionKey>>>,
-    prototypes: Option<Box<TransitionMap<JsPrototype>>>,
+    /// HIWAVE PATCH (proto-transition-weak): keyed by the prototype's
+    /// address (`prototype_key`), not the prototype. Upstream's
+    /// `TransitionMap<JsPrototype>` held the prototype strongly; the root
+    /// shape lives as long as the `Context` and every realm's intrinsics make
+    /// a prototype transition off it, so no realm was ever collected. An
+    /// address alone holds nothing. The weak shape is what makes it safe: a
+    /// live shape holds its prototype, so its address cannot have been
+    /// reused, and a lookup checks the shape's prototype is the one asked for
+    /// (`SharedShape::change_prototype_transition`).
+    prototypes: Option<Box<TransitionMap<usize>>>,
+}
+
+/// HIWAVE PATCH (proto-transition-weak): the key of a prototype transition:
+/// the prototype object's address, 0 for `null`.
+fn prototype_key(prototype: &JsPrototype) -> usize {
+    prototype
+        .as_ref()
+        .map_or(0, |object| std::ptr::from_ref(&**object.inner()) as usize)
 }
 
 /// Holds a forward reference to a previously created transition.
@@ -66,7 +83,8 @@ impl ForwardTransition {
     }
 
     /// Insert a prototype transition.
-    pub(super) fn insert_prototype(&self, key: JsPrototype, value: &Gc<SharedShapeInner>) {
+    pub(super) fn insert_prototype(&self, key: &JsPrototype, value: &Gc<SharedShapeInner>) {
+        let key = prototype_key(key);
         let mut this = self.inner.borrow_mut();
         let prototypes = this.prototypes.get_or_insert_with(Box::default);
 
@@ -88,7 +106,7 @@ impl ForwardTransition {
     pub(super) fn get_prototype(&self, key: &JsPrototype) -> Option<WeakGc<SharedShapeInner>> {
         let this = self.inner.borrow();
         let transitions = this.prototypes.as_ref()?;
-        transitions.map.get(key).cloned()
+        transitions.map.get(&prototype_key(key)).cloned()
     }
 
     /// Prunes the [`WeakGc`]s that have been garbage collected.

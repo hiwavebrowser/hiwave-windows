@@ -19,12 +19,12 @@
 
     var OldHTMLElement = g.HTMLElement;
     var names = [];                 // defined names, in definition order
-    var byName = {};                // name -> definition
+    // No prototype on either table: a name is page text (`constructor`, `__proto__`).
+    var byName = Object.create(null);  // name -> definition
     var byCtor = typeof Map === 'function' ? new Map() : null;
-    var pending = {};               // name -> [resolve] for whenDefined
+    var pending = Object.create(null); // name -> [resolve] for whenDefined
     var state = typeof WeakMap === 'function' ? new WeakMap() : new Map();
     var stack = [];                 // upgrade/construct in progress
-    var rawCreateElement = null;    // the DOM's own createElement, below
     var selector = '';              // joined defined names, for subtree scans
     // The natives already wrapped: kept here, not as a property of the function.
     var WRAPPED = new WeakSet();
@@ -149,7 +149,7 @@
             return top.element;
         }
         // `new MyElement()`: a fresh element with the defined name.
-        var el = rawCreateElement.call(document, def.name);
+        var el = HOOKS.createPlain(document, def.name);
         Object.setPrototypeOf(el, target.prototype);
         state.set(el, { def: def, connected: false, failed: false });
         return el;
@@ -161,12 +161,7 @@
     Object.defineProperty(g, 'HTMLElement', { value: HTMLElement, writable: true, configurable: true, enumerable: false });
 
     // document.createElement builds a defined element synchronously.
-    var DocumentProto = Object.getPrototypeOf(document);
-    var originalCreate = DocumentProto.createElement;
-    rawCreateElement = originalCreate;
-    DocumentProto.createElement = function (tag) {
-        var el = originalCreate.apply(this, arguments);
-        if (!names.length) return el;
+    function createdElement(el) {
         var def = definitionOf(el);
         if (def) {
             try {
@@ -184,20 +179,10 @@
     // (HTML §4.13.4 define, step "upgrade candidates"): a host's shadow
     // tree, closed ones too, comes before the host's children.
     function upgradeCandidates(name) {
-        var light = Array.prototype.slice.call(document.getElementsByTagName(name));
-        if (!shadowHost || !shadowHost.call('any', document)) return light;
-        var out = [];
-        (function walk(node) {
-            var kids = node.children;
-            for (var i = 0; i < kids.length; i++) {
-                var el = kids[i];
-                if (String(el.localName).toLowerCase() === name) out.push(el);
-                var root = shadowHost.node('root', el);
-                if (root) walk(root);
-                walk(el);
-            }
-        })(document);
-        return out;
+        // One host call walks the document and every shadow tree (DEFINE-UPGRADE-SCAN): the walk this
+        // replaced made three host calls per element for every define on a page with a shadow root.
+        if (shadowHost) return shadowHost.nodes('named', document, name);
+        return Array.prototype.slice.call(document.getElementsByTagName(name));
     }
 
     // ---- the registry
@@ -239,7 +224,12 @@
         byName[name] = def;
         if (byCtor) byCtor.set(ctor, def);
         names.push(name);
-        if (HOOKS && !HOOKS.attrs) { HOOKS.watched = watched; HOOKS.attrs = attrHook; }
+        if (HOOKS && !HOOKS.attrs) {
+            HOOKS.watched = watched;
+            HOOKS.attrs = attrHook;
+            HOOKS.createdElement = createdElement;
+            HOOKS.appending = appending;
+        }
         selector = names.join(',');
         if (shadowHost) shadowHost.call('define', document, name);
         // Every connected element of that name that already exists upgrades,
@@ -290,6 +280,22 @@
         });
         return out;
     }
+    // Keep appendChild and createElement on the original methods. Calls
+    // saved before the first define also pick up these hooks afterwards.
+    function appending(node) {
+        var inserted = nodesIn([node]), moving = [];
+        inserted.forEach(function (n) { moving = moving.concat(connectedCustom(n)); });
+        return function () { finishInsertion(moving, inserted); };
+    }
+    function finishInsertion(moving, inserted) {
+        moving.forEach(function (el) {
+            var st = stateOf(el);
+            if (!st || !st.connected) return;
+            st.connected = false;
+            if (st.def.disconnected) call(st.def.disconnected, el, []);
+        });
+        inserted.forEach(reconcile);
+    }
     // Insertions: reconcile what was inserted. `which` names the argument
     // positions that are nodes (all, or the first).
     function wrapInsert(name, firstOnly) {
@@ -310,20 +316,14 @@
                 if (name === 'replaceChildren') { var self = this; leaving = connectedCustom(this).filter(function (el) { return el !== self; }); }
                 var result = native.apply(this, arguments);
                 afterRemoval(leaving);
-                moving.forEach(function (el) {
-                    var st = stateOf(el);
-                    if (!st || !st.connected) return;
-                    st.connected = false;
-                    if (st.def.disconnected) call(st.def.disconnected, el, []);
-                });
-                inserted.forEach(reconcile);
+                finishInsertion(moving, inserted);
                 return result;
             };
             WRAPPED.add(wrapped);
             Object.defineProperty(proto, name, { value: wrapped, writable: true, configurable: true, enumerable: Object.prototype.propertyIsEnumerable.call(proto, name) });
         });
     }
-    ['appendChild', 'insertBefore', 'replaceChild'].forEach(function (n) { wrapInsert(n, true); });
+    ['insertBefore', 'replaceChild'].forEach(function (n) { wrapInsert(n, true); });
     ['append', 'prepend', 'before', 'after', 'replaceWith', 'replaceChildren'].forEach(function (n) { wrapInsert(n, false); });
 
     function wrapRemove(name, victim) {

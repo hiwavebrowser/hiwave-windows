@@ -121,6 +121,88 @@ pub fn calculate_caret_position(
     }
 }
 
+/// The text-spacing properties a text control's value is drawn with
+/// (TEXTINPUT-SPACING): `letter-spacing` and `word-spacing` in px, and
+/// `text-transform`, which changes the characters drawn, never the value.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TextInputSpacing {
+    pub letter_spacing: f32,
+    pub word_spacing: f32,
+    pub text_transform: rustkit_css::TextTransform,
+}
+
+impl TextInputSpacing {
+    /// The characters drawn for `value`, and for each character boundary
+    /// of `value` (`0..=n`) the index of the drawn character at it: the
+    /// transform can change the count (uppercase `ß` draws `SS`), and the
+    /// caret and selection are indices into `value`. Character by
+    /// character; `capitalize` uppercases the first letter of each word,
+    /// a word starting at any grapheme cluster that does not follow a word
+    /// character (a letter, a digit, `_`, or an apostrophe after one): as
+    /// Chrome 148 does, "(hello" -> "(Hello", "x.y" -> "X.Y", "don't" ->
+    /// "Don't", "1imi" stays.
+    pub fn display(&self, value: &str) -> (String, Vec<usize>) {
+        use rustkit_css::TextTransform as T;
+        use unicode_segmentation::UnicodeSegmentation;
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        // The first character of each grapheme cluster, by char index.
+        let mut heads = vec![false; value.chars().count()];
+        let mut at = 0usize;
+        for g in value.graphemes(true) {
+            heads[at] = true;
+            at += g.chars().count();
+        }
+        let mut shown = String::with_capacity(value.len());
+        let mut starts = Vec::with_capacity(value.len() + 1);
+        let mut drawn = 0usize;
+        // The heads of the two clusters before this one.
+        let (mut prev, mut prev2): (Option<char>, Option<char>) = (None, None);
+        for (i, c) in value.chars().enumerate() {
+            starts.push(drawn);
+            let before = shown.len();
+            let in_word = match prev {
+                Some('\'' | '\u{2019}') => prev2.is_some_and(word),
+                Some(p) => word(p),
+                None => false,
+            };
+            match self.text_transform {
+                T::Uppercase => shown.extend(c.to_uppercase()),
+                T::Lowercase => shown.extend(c.to_lowercase()),
+                T::Capitalize if heads[i] && !in_word && c.is_alphabetic() => shown.extend(c.to_uppercase()),
+                _ => shown.push(c),
+            }
+            if heads[i] {
+                (prev2, prev) = (prev, Some(c));
+            }
+            drawn += shown[before..].chars().count();
+        }
+        starts.push(drawn);
+        (shown, starts)
+    }
+
+    /// Add the spacing to the advances `shown` (as `display` gives it) is
+    /// drawn at, one per character: letter-spacing once per grapheme
+    /// cluster, on its last character (a combining mark or the parts of an
+    /// emoji sequence are not spaced apart, as Chrome does), the last
+    /// cluster included (n x ls, not n - 1), none on a line break; and
+    /// word-spacing on each space and no-break space.
+    pub fn space(&self, shown: &str, advances: &mut [f32]) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut at = 0usize;
+        for g in shown.graphemes(true) {
+            at += g.chars().count();
+            let Some(advance) = advances.get_mut(at - 1) else { break };
+            if g == "\n" || g == "\r\n" {
+                continue;
+            }
+            if g == " " || g == "\u{a0}" {
+                *advance += self.word_spacing;
+            }
+            *advance += self.letter_spacing;
+        }
+    }
+}
+
 /// The rectangles that paint the selected characters `[start, end)` (in
 /// characters, not bytes) of a text control's value: one per line the
 /// selection touches, lines split at `\n` (a textarea). `origin_x` is where
@@ -137,30 +219,123 @@ pub fn calculate_selection_rects(
     line_height: f32,
     measure: &dyn Fn(&str) -> f32,
 ) -> Vec<Rect> {
-    let total = text.chars().count();
+    let chars: Vec<char> = text.chars().collect();
+    let width = |a: usize, b: usize| measure(&chars[a..b].iter().collect::<String>());
+    selection_rects_by(&chars, start, end, origin_x, top, line_height, &width)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many advances `value_index_at` has read on this thread: the
+    /// TEXTINPUT-HITTEST-LINEAR work counter.
+    static ADVANCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The caret index in `value` nearest to `dx` px from where line `line`
+/// (lines split at `\n`) starts, with `starts` and `advances` the drawn
+/// text's map and advances (`TextInputSpacing::display`, then the advance
+/// each drawn character is painted at): a click or drag point mapped back
+/// to the value (CARET-ONE-RUN, TEXTINPUT-SPACING). Only grapheme cluster
+/// boundaries are candidates, so a point inside a character the transform
+/// expanded (the two S of an uppercase `ß`) snaps to the nearer side of it,
+/// and a caret never lands inside a cluster. A point past the end of the
+/// line is its end.
+pub fn value_index_at(value: &str, starts: &[usize], advances: &[f32], line: usize, dx: f32) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let chars: Vec<char> = value.chars().collect();
+    let mut line_start = 0usize;
+    for _ in 0..line {
+        match chars[line_start..].iter().position(|&c| c == '\n') {
+            Some(p) => line_start += p + 1,
+            None => break,
+        }
+    }
+    let line_end = chars[line_start..].iter().position(|&c| c == '\n').map_or(chars.len(), |p| line_start + p);
+    let drawn = |i: usize| starts.get(i).copied().unwrap_or(advances.len()).min(advances.len());
+    // The line's drawn advances, summed once: `x[k]` is the x of drawn
+    // character `first + k` from the line's start.
+    let (first, last) = (drawn(line_start), drawn(line_end).max(drawn(line_start)));
+    #[cfg(test)]
+    ADVANCE_READS.with(|n| n.set(n.get() + (last - first)));
+    let mut x = Vec::with_capacity(last - first + 1);
+    x.push(0.0f32);
+    for advance in &advances[first..last] {
+        x.push(x[x.len() - 1] + advance);
+    }
+    // The line's grapheme boundaries and their x, in order.
+    let mut boundaries: Vec<(usize, f32)> = Vec::new();
+    let mut at = 0usize;
+    for g in std::iter::once("").chain(value.graphemes(true)) {
+        at += g.chars().count();
+        if at > line_end {
+            break;
+        }
+        if at >= line_start {
+            boundaries.push((at, x[drawn(at).max(first) - first]));
+        }
+    }
+    // The first boundary at or past `dx`, and the one before it: the
+    // nearer wins, the earlier on a tie.
+    let k = boundaries.partition_point(|&(_, bx)| bx < dx);
+    match (k.checked_sub(1).and_then(|k| boundaries.get(k)), boundaries.get(k)) {
+        (Some(&(before, bx)), Some(&(after, ax))) => if dx - bx <= ax - dx { before } else { after },
+        (Some(&(before, _)), None) => before,
+        (None, Some(&(after, _))) => after,
+        (None, None) => line_start,
+    }
+}
+
+/// `calculate_selection_rects` over the advance each character of `text`
+/// was painted at (CARET-ONE-RUN: a text control's selection is placed on
+/// the advances its value is drawn with, so the highlight ends where the
+/// glyphs do). A missing advance counts as zero.
+pub fn selection_rects_from_advances(
+    text: &str,
+    start: usize,
+    end: usize,
+    origin_x: f32,
+    top: f32,
+    line_height: f32,
+    advances: &[f32],
+) -> Vec<Rect> {
+    let chars: Vec<char> = text.chars().collect();
+    let width = |a: usize, b: usize| advances.iter().take(b).skip(a).sum::<f32>();
+    selection_rects_by(&chars, start, end, origin_x, top, line_height, &width)
+}
+
+/// The selection rects of characters `[start, end)`, one per line, with
+/// `width(a, b)` the width of characters `[a, b)` of one line.
+fn selection_rects_by(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    origin_x: f32,
+    top: f32,
+    line_height: f32,
+    width: &dyn Fn(usize, usize) -> f32,
+) -> Vec<Rect> {
+    let total = chars.len();
     let (start, end) = (start.min(total), end.min(total));
     if start >= end {
         return Vec::new();
     }
     let mut rects = Vec::new();
     let mut line_start = 0usize;
-    for (index, line) in text.split('\n').enumerate() {
-        let len = line.chars().count();
+    for (index, line) in chars.split(|&c| c == '\n').enumerate() {
+        let len = line.len();
         let line_end = line_start + len;
         // The selection covers part of this line, or runs through its
         // newline (an empty line inside a selection still shows a sliver).
         if start <= line_end && end > line_start {
             let from = start.saturating_sub(line_start).min(len);
             let to = end.saturating_sub(line_start).min(len);
-            let before: String = line.chars().take(from).collect();
-            let picked: String = line.chars().skip(from).take(to - from).collect();
-            let x = origin_x + measure(&before);
-            let mut width = measure(&picked);
-            if end > line_end && width == 0.0 {
-                width = (line_height / 4.0).max(1.0);
+            let x = origin_x + width(line_start, line_start + from);
+            let mut w = width(line_start + from, line_start + to);
+            if end > line_end && w == 0.0 {
+                w = (line_height / 4.0).max(1.0);
             }
-            if width > 0.0 {
-                rects.push(Rect::new(x, top + index as f32 * line_height, width, line_height));
+            if w > 0.0 {
+                rects.push(Rect::new(x, top + index as f32 * line_height, w, line_height));
             }
         }
         line_start = line_end + 1;
@@ -486,6 +661,79 @@ fn lighten_color(color: &Color, factor: f32) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TEXTINPUT-HITTEST-LINEAR: one hit test reads each advance of the
+    /// line a bounded number of times, whatever the line's length. It
+    /// re-summed the line from its start for every candidate boundary: on a
+    /// 20,000-character value one hit took ~0.97 s in a debug build, and a
+    /// drag runs one per mouse move. The answers stay the nearest boundary.
+    #[test]
+    fn a_hit_test_reads_each_advance_a_bounded_number_of_times() {
+        let n = 2000;
+        let value: String = "ab".repeat(n / 2);
+        let (_, starts) = TextInputSpacing::default().display(&value);
+        let advances = vec![7.0; n];
+        for (dx, want) in [(-5.0, 0), (3.4, 0), (3.6, 1), (7000.0, 1000), (7000.0 + 3.6, 1001), (1.0e9, n)] {
+            ADVANCE_READS.with(|r| r.set(0));
+            assert_eq!(value_index_at(&value, &starts, &advances, 0, dx), want, "dx {dx}");
+            let reads = ADVANCE_READS.with(|r| r.get());
+            assert!(reads <= 3 * n, "dx {dx}: {reads} advance reads for a {n}-character line");
+        }
+        // A second line is measured from its own start.
+        let two = format!("{value}\nxy");
+        let (_, starts) = TextInputSpacing::default().display(&two);
+        let advances = vec![7.0; n + 3];
+        assert_eq!(value_index_at(&two, &starts, &advances, 1, 7.4), n + 2);
+    }
+
+    /// Prometheus's nits on #1739, against Chrome 148.0.7778.216 span
+    /// widths: capitalize uppercases a word's first letter after leading
+    /// punctuation and after a hyphen or a period ("(Hello", "Hello-World",
+    /// "X.Y"), not after a letter's apostrophe, a digit or an underscore
+    /// ("Don't", "1imi", "_ab"); letter-spacing is added once per grapheme
+    /// cluster (e + combining acute + x: 2; the ZWJ family emoji: 1; a
+    /// thumbs-up with a skin tone: 1).
+    #[test]
+    fn capitalize_follows_word_starts_and_spacing_follows_clusters() {
+        use rustkit_css::TextTransform as T;
+        let cap = |v: &str| TextInputSpacing { text_transform: T::Capitalize, ..Default::default() }.display(v).0;
+        for (value, chrome) in [
+            ("(hello", "(Hello"),
+            ("hello-world", "Hello-World"),
+            ("x.y", "X.Y"),
+            ("«abc", "«Abc"),
+            ("don't", "Don't"),
+            ("1imi", "1imi"),
+            ("_ab", "_ab"),
+        ] {
+            assert_eq!(cap(value), chrome, "capitalize {value:?}");
+        }
+        let spaced = |text: &str| {
+            let mut advances = vec![0.0; text.chars().count()];
+            TextInputSpacing { letter_spacing: 10.0, ..Default::default() }.space(text, &mut advances);
+            advances.iter().sum::<f32>()
+        };
+        assert_eq!(spaced("e\u{301}x"), 20.0);
+        assert_eq!(spaced("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"), 10.0);
+        assert_eq!(spaced("a\u{1F44D}\u{1F3FD}b"), 30.0);
+        assert_eq!(spaced("a\u{2764}\u{FE0F}b"), 30.0);
+    }
+
+    /// TEXTINPUT-SPACING: the drawn text and where each value boundary
+    /// lands in it; a transform that changes the count moves every later
+    /// index.
+    #[test]
+    fn a_transform_maps_value_indices_to_drawn_ones() {
+        use rustkit_css::TextTransform as T;
+        let spacing = |t| TextInputSpacing { text_transform: t, ..Default::default() };
+        assert_eq!(spacing(T::Uppercase).display("straße x"), ("STRASSE X".into(), vec![0, 1, 2, 3, 4, 6, 7, 8, 9]));
+        assert_eq!(spacing(T::Capitalize).display("bROWN 1imi"), ("BROWN 1imi".into(), (0..=10).collect()));
+        assert_eq!(spacing(T::None).display(""), (String::new(), vec![0]));
+
+        let mut advances = [5.0, 3.0, 5.0, 3.0];
+        TextInputSpacing { letter_spacing: 1.0, word_spacing: 8.0, ..Default::default() }.space("a b\n", &mut advances);
+        assert_eq!(advances, [6.0, 12.0, 6.0, 3.0], "ls after each, the last too; ws on the space; none on the break");
+    }
 
     #[test]
     fn test_caret_position() {

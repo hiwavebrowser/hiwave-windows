@@ -28,6 +28,30 @@ impl Operation for Return {
     const COST: u8 = 4;
 }
 
+/// HIWAVE PATCH (call-path): `ReturnRegister` implements the Opcode Operation for
+/// `Opcode::ReturnRegister`.
+///
+/// Operation:
+///  - Set the return value from a register, check it as `CheckReturn` does, and return: the three
+///    opcodes a `return <expression>` ran, plus the push and pop that carried the value to them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReturnRegister;
+
+impl ReturnRegister {
+    #[inline(always)]
+    pub(crate) fn operation(src: RegisterOperand, context: &mut Context) -> ControlFlow<CompletionRecord> {
+        SetAccumulator::operation(src, context);
+        CheckReturn::operation((), context)?;
+        context.handle_return()
+    }
+}
+
+impl Operation for ReturnRegister {
+    const NAME: &'static str = "ReturnRegister";
+    const INSTRUCTION: &'static str = "INST - ReturnRegister";
+    const COST: u8 = 4;
+}
+
 /// `CheckReturn` implements the Opcode Operation for `Opcode::CheckReturn`
 ///
 /// Operation:

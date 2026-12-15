@@ -31,7 +31,7 @@
     var XHTML = 'http://www.w3.org/1999/xhtml';
     // Created and not yet started: inserts look for scripts only while
     // there is one.
-    var fresh = 0;
+    HOOKS.freshScripts = 0;
     var JS_TYPE = /^(?:(?:text|application)\/(?:x-)?(?:java|ecma)script|text\/javascript1\.[0-5]|text\/(?:jscript|livescript))$/;
 
     function isScript(n) {
@@ -58,7 +58,7 @@
         var k = kind(el);
         if (!k) return;
         el[STATE] = 'started';
-        fresh--;
+        HOOKS.freshScripts--;
         if (k === 'classic' && el.hasAttribute('nomodule')) return;
         if (src !== null) {
             var url;
@@ -103,14 +103,14 @@
             if (!isScript(el) || (el.namespaceURI != null && el.namespaceURI !== XHTML)) return;
             Object.defineProperty(el, STATE, { value: 'fresh', writable: true, configurable: true });
             Object.defineProperty(el, FORCE, { value: true, writable: true, configurable: true });
-            fresh++;
+            HOOKS.freshScripts++;
         },
         // HTML §4.12.1 cloning steps: a copy is started when its original
         // is, so a copy of a script not yet started (or of a subtree holding
         // one) is prepared when it goes in. The parser's scripts, and those
         // `innerHTML` made, are started: their copies never run.
         cloned: function (from, copy) {
-            if (fresh === 0 || from == null || copy == null) return;
+            if (HOOKS.freshScripts === 0 || from == null || copy == null) return;
             if (isScript(from)) {
                 if (from[STATE] === 'fresh') this.created(copy);
                 return;
@@ -126,7 +126,7 @@
         // Walked, not queried: a fragment's scripts are not in the document
         // the selector walks.
         inserting: function (node, parent) {
-            if (fresh === 0) return null;
+            if (HOOKS.freshScripts === 0) return null;
             var found = [];
             function walk(n) {
                 if (!n || n.localName === 'template') return;
@@ -151,7 +151,7 @@
                 return;
             }
             if (isScript(node) && op === 'setAttr' && String(name).toLowerCase() === 'async') node[FORCE] = false;
-            if (fresh === 0 || !isScript(node)) return;
+            if (HOOKS.freshScripts === 0 || !isScript(node)) return;
             if (op === 'setText' || (op === 'setAttr' && String(name).toLowerCase() === 'src')) prepare(node);
         }
     };

@@ -285,6 +285,20 @@ fn fetch_options_reach_the_bridge() {
     assert_eq!((reqs[1].method.as_str(), reqs[1].body_b64.as_deref()), ("PUT", Some("YmI=")));
 }
 
+/// A Blob body's type is the request's Content-Type, though the Blob is
+/// read later (Fetch §6.2; Chromium 143 sends `content-type:
+/// application/json` for `new Blob(['zz'], {type: 'application/json'})`).
+#[test]
+fn a_blob_body_sets_the_content_type() {
+    let b = bindings();
+    b.evaluate("fetch('/j', { method: 'POST', body: new Blob(['zz'], { type: 'application/json' }) }); fetch('/k', { method: 'POST', body: new Blob(['zz']) });").unwrap();
+    let reqs = b.take_net_requests();
+    assert_eq!(reqs.len(), 2);
+    let ct = |r: &NetRequest| r.headers.iter().find(|(n, _)| n == "content-type").map(|(_, v)| v.clone());
+    assert_eq!(ct(&reqs[0]), Some("application/json".to_string()));
+    assert_eq!(ct(&reqs[1]), None);
+}
+
 #[test]
 fn a_network_error_rejects_with_a_type_error() {
     let b = bindings();

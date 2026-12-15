@@ -16,6 +16,10 @@ pub struct FrameStats {
     pub commands: u64,
     /// Commands skipped as wholly outside the viewport (see `cull`).
     pub culled: u64,
+    /// Of the culled commands, those skipped in runs by the window scroll index.
+    pub indexed_skipped: u64,
+    /// The window scroll index was built for this list during this draw.
+    pub index_rebuilt: bool,
     /// Solid fills that reached the glyph-overlap check with glyphs batched.
     pub overlap_checks: u64,
     /// Batched glyph quads those checks compared a fill against.
@@ -43,6 +47,28 @@ pub struct FrameStats {
     pub clip_masks_rasterized: u64,
     /// Of those, quads with no pixel inside the viewport (measure mode only).
     pub quads_offscreen: u64,
+    /// Vertex and index bytes the frame's batched draws uploaded (the draw
+    /// arena). Glyph-atlas, image and clip-mask texture writes are not in it.
+    pub bytes_uploaded: u64,
+    /// Draw calls issued (each batch run, each layer composite): a gradient is its own image run.
+    pub draws: u64,
+    /// Gradients baked into textures this frame (SCROLL-LAG-2 A2b), and the texels and time it took.
+    pub gradient_bakes: u64,
+    pub gradient_bake_texels: u64,
+    pub gradient_bake_ns: u64,
+}
+
+/// What one kind of display command cost the last measured frame
+/// (`Renderer::set_measure`): SCROLL-LAG-2's count of which commands make a
+/// scrolled frame's quads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KindStats {
+    /// Commands of the kind that reached the renderer's batching.
+    pub drawn: u64,
+    /// Commands of the kind culled as wholly outside the viewport.
+    pub culled: u64,
+    /// Quads (4 vertices) those commands added to the batches.
+    pub quads: u64,
 }
 
 /// `queue.submit` count: submissions happen behind `&self`, so the counter
@@ -57,6 +83,10 @@ impl SubmitCounter {
 
     pub(crate) fn take(&self) -> u64 {
         self.0.swap(0, Ordering::Relaxed)
+    }
+
+    pub(crate) fn add(&self, n: u64) {
+        self.0.fetch_add(n, Ordering::Relaxed);
     }
 }
 

@@ -144,6 +144,24 @@ pub fn decode_any(bytes: &[u8]) -> Result<Decoded, CodecError> {
     }
 }
 
+/// Encode RGBA8 (`width` x `height`, row-major, not premultiplied) as a PNG:
+/// 8 bits per channel, colour type 6, as Chrome writes `toDataURL`.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, CodecError> {
+    let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4));
+    if width == 0 || height == 0 || expected != Some(rgba.len()) {
+        return Err(CodecError::Invalid(format!("{width}x{height} image with {} bytes", rgba.len())));
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| CodecError::Invalid(e.to_string()))?;
+        writer.write_image_data(rgba).map_err(|e| CodecError::Invalid(e.to_string()))?;
+    }
+    Ok(out)
+}
+
 pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage, CodecError> {
     let mut decoder = png::Decoder::new(bytes);
     // Expand palette/gray to RGB, add alpha, strip 16-bit.
@@ -315,6 +333,16 @@ mod tests {
         let bytes = b"GIF89a....";
         assert_eq!(detect_format(bytes), Some(ImageFormat::Gif));
     }
+
+    #[test]
+    fn encode_png_round_trips_unpremultiplied_rgba() {
+        let mut rgba = vec![255, 0, 0, 255, 10, 20, 30, 128, 0, 0, 0, 0, 1, 2, 3, 4];
+        rgba.extend_from_slice(&[5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+        let png = encode_png(4, 2, &rgba).unwrap();
+        let back = decode_png(&png).unwrap();
+        assert_eq!((back.width(), back.height()), (4, 2));
+        assert_eq!(back.data(), &rgba[..]);
+        assert!(encode_png(0, 2, &[]).is_err());
+        assert!(encode_png(2, 2, &[0; 15]).is_err());
+    }
 }
-
-

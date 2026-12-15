@@ -1,6 +1,7 @@
 use crate::{JsObject, JsSymbol, object::shape::slot::SlotAttributes, property::PropertyKey};
 
 use super::{SharedShape, TransitionKey};
+use boa_gc::{Gc, WeakGc};
 
 #[test]
 fn test_prune_property_on_counter_limit() {
@@ -106,4 +107,31 @@ fn test_prune_prototype_on_counter_limit() {
         shape.forward_transitions().prototype_transitions_count(),
         (2, 1)
     );
+}
+
+// HIWAVE PATCH (proto-transition-weak): a prototype transition is reused
+// while its prototype lives, and does not keep its prototype alive.
+
+#[test]
+fn test_prototype_transition_is_reused_while_its_prototype_lives() {
+    let shape = SharedShape::root();
+    let prototype = JsObject::with_null_proto();
+    let first = shape.change_prototype_transition(Some(prototype.clone()));
+    let second = shape.change_prototype_transition(Some(prototype));
+    assert!(Gc::ptr_eq(&first.inner, &second.inner));
+    let null_first = shape.change_prototype_transition(None);
+    let null_second = shape.change_prototype_transition(None);
+    assert!(Gc::ptr_eq(&null_first.inner, &null_second.inner));
+}
+
+#[test]
+fn test_prototype_transition_does_not_keep_its_prototype() {
+    let shape = SharedShape::root();
+    let prototype = JsObject::with_null_proto();
+    let probe = WeakGc::new(prototype.inner());
+    {
+        let _transitioned = shape.change_prototype_transition(Some(prototype));
+    }
+    boa_gc::force_collect();
+    assert!(!probe.is_upgradable(), "the root shape kept a prototype alive");
 }

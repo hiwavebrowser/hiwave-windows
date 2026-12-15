@@ -36,11 +36,18 @@ objc2 = "0.6"
 block2 = "0.6"
 dispatch2 = "0.3"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSObject", "NSURL", "NSArray", "NSData", "NSValue", "NSError", "NSDictionary"] }
-objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMTime", "CMTimeRange"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-core-audio-types", "CMTime", "CMTimeRange", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMSync"] }
 # Step 3: a frame's CVPixelBuffer, locked and read (§3.3). Already in the lock through
 # objc2-av-foundation.
-objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVReturn", "CVPixelBuffer"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVReturn", "CVPixelBuffer"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
+# Milestone 2 (MSE, §4.2): AudioStreamBasicDescription for AAC's format description, which
+# AVSampleBufferAudioRenderer decodes.
+# AudioConverter decodes AAC to PCM, where tests prove what the renderer is given decodes.
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioConverter", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+# Milestone 2 (MSE, §4.2): VideoToolbox decodes the coded frames MediaSource holds.
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2", "objc2-core-media", "objc2-core-video", "VTBase", "VTDecompressionProperties", "VTDecompressionSession", "VTErrors"] }
 objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
@@ -53,6 +60,9 @@ objc2-av-foundation = { version = "0.3.2", default-features = false, features = 
     "AVPlayer",
     "AVPlayerItem",
     "AVPlayerItemOutput",
+    "AVQueuedSampleBufferRendering",
+    "AVSampleBufferAudioRenderer",
+    "AVSampleBufferRenderSynchronizer",
     "AVTime",
     "objc2-core-foundation",
     "objc2-core-media",

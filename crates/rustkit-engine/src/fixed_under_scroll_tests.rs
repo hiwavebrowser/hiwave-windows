@@ -26,7 +26,7 @@ fn page_list(body: &str) -> (Engine, EngineViewId, Vec<DisplayCommand>) {
     let url = Url::parse(&format!("http://127.0.0.1:{}/", server.port)).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(engine.load_url(view, url)).expect("load_url");
-    let list = engine.views[&view].display_list.as_ref().expect("display list").commands.clone();
+    let list = engine.views[&view].display_list.as_ref().expect("display list").commands.to_vec();
     (engine, view, list)
 }
 

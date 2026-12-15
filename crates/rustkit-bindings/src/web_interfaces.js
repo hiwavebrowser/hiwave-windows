@@ -6,7 +6,7 @@
 // it.
 //
 // What is deliberately NOT defined here: WebAssembly, Notification,
-// AudioContext, OffscreenCanvas, BroadcastChannel,
+// AudioContext, OffscreenCanvas, BroadcastChannel (web_broadcast.js),
 // MessageChannel, Request/Response/Headers, ReadableStream and
 // friends, Image/Option/Audio (made with their elements: web_forms.js and
 // dom.rs's media block), CSS, CustomElementRegistry, Intl. Pages decide

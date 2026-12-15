@@ -77,7 +77,7 @@ fn key_of(key_code: u32, key: &str) -> (u32, Option<char>) {
 /// `position: fixed` box (here or above) holds it to the window, whose
 /// layout coordinates are already the window's. Transforms are not
 /// applied.
-fn viewport_rect_of(root: &LayoutBox, node: usize, window_scroll: (f32, f32)) -> Option<(&LayoutBox, Rect)> {
+pub(crate) fn viewport_rect_of(root: &LayoutBox, node: usize, window_scroll: (f32, f32)) -> Option<(&LayoutBox, Rect)> {
     fn walk(b: &LayoutBox, node: usize, scrolled: (f32, f32), fixed: bool) -> Option<(&LayoutBox, Rect, bool)> {
         // A fixed box is held to the window: no scroller above it moves it.
         let scrolled = if b.position == Position::Fixed { (0.0, 0.0) } else { scrolled };
@@ -276,6 +276,8 @@ impl Engine {
     /// take them out when it closed) and present the frame. The page is
     /// not laid out again.
     pub(crate) fn repaint_select_popup(&mut self, id: EngineViewId) {
+        // The list the popup goes on paints the boxes as they are now.
+        self.catch_up_animation_list(id);
         let Some(view) = self.views.get_mut(&id) else {
             return;
         };
@@ -284,7 +286,8 @@ impl Engine {
         };
         let mut list = DisplayList::clone(list);
         let painted = view.lay.select_popup_painted.get();
-        list.commands.truncate(list.commands.len().saturating_sub(painted));
+        let keep = list.commands.len().saturating_sub(painted);
+        list.commands.truncate(keep);
         let commands = view.lay.select_popup.borrow().as_ref().map(SelectPopup::commands).unwrap_or_default();
         view.lay.select_popup_painted.set(commands.len());
         list.commands.extend(commands);

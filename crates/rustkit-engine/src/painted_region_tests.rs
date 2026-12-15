@@ -114,7 +114,7 @@ fn fill(x: f32, y: f32, w: f32, h: f32) -> DisplayCommand {
 
 fn list(commands: Vec<DisplayCommand>) -> DisplayList {
     let mut list = DisplayList::new();
-    list.commands = commands;
+    list.commands = commands.into();
     list
 }
 

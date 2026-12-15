@@ -114,6 +114,58 @@ fn assert_same_in_every_mode(name: &str, html: &str) -> rustkit_layout::layout_m
     c
 }
 
+/// Every ancestor used to snapshot its whole subtree even in a flow
+/// that never ran a second time. Check the work, independent of timing.
+#[test]
+fn single_pass_blocks_record_no_subtree_snapshots() {
+    let html = nest(&[BLOCK], 32);
+    let c = assert_same_in_every_mode("ordinary blocks", &html);
+    assert_eq!((c.stored, c.misses, c.hits), (0, 0, 0), "{c:?}");
+}
+
+#[test]
+fn a_flex_subtree_still_reuses_layout_inside_single_pass_blocks() {
+    let inner = nest(&[FLEX, BLOCK], 8);
+    let html = inner.replace("<body>", "<body><main><section>")
+        .replace("</body>", "</section></main></body>");
+    let c = assert_same_in_every_mode("flex inside a plain wrapper", &html);
+    assert!(c.hits > 0, "{c:?}");
+}
+
+#[test]
+fn forced_mutations_on_plain_blocks_do_not_snapshot_the_whole_tree() {
+    fn changed(mode: MemoMode) -> (Vec<String>, u64) {
+        set_memo_mode(Some(mode));
+        let mut engine = Engine::new(EngineConfig::default()).unwrap();
+        let view = engine.create_headless_view(Bounds { x: 0, y: 0, width: 400, height: 300 }).unwrap();
+        engine.load_html(view, "<style>.alt p{color:red}main{width:120px}</style>            <main><section><div><p id=t>short</p></div></section></main>").unwrap();
+        take_memo_counters();
+        let mut results = Vec::new();
+        for write in [
+            "document.documentElement.className='alt'",
+            "document.querySelector('section').appendChild(document.createElement('p')).textContent='extra'",
+            "document.getElementById('t').firstChild.data='several words wrapping over several lines'",
+            "document.querySelector('section').lastChild.remove()",
+        ] {
+            let value = engine.execute_script(view, &format!(
+                "{write}; String(document.querySelector('main').offsetHeight)"
+            )).unwrap();
+            results.push(value);
+            results.push(format!("{:?}", engine.views[&view].display_list.as_ref().unwrap().commands));
+        }
+        let stored = take_memo_counters().stored;
+        set_memo_mode(None);
+        (results, stored)
+    }
+    let (expected, _) = changed(MemoMode::Off);
+    let (actual, stored) = changed(MemoMode::On);
+    assert_ne!(actual[0], actual[2]);
+    assert_ne!(actual[2], actual[4]);
+    assert_ne!(actual[4], actual[6]);
+    assert_eq!(actual, expected, "geometry reads and paint commands must match a full pass");
+    assert_eq!(stored, 0);
+}
+
 #[test]
 fn with_the_memo_off_nesting_doubles_the_work_per_container() {
     // What the memo removes: two more flex containers, ~4x the visits (93 -> 381).

@@ -724,9 +724,10 @@ pub struct WorkerNavigator {
 impl WorkerNavigator {
     pub fn new() -> Self {
         Self {
-            user_agent: "RustKit/1.0".to_string(),
-            app_name: "RustKit".to_string(),
-            app_version: "1.0".to_string(),
+            // The page's identity (docs/NETWORK_IDENTITY.md).
+            user_agent: rustkit_common::identity::user_agent().to_string(),
+            app_name: "Netscape".to_string(),
+            app_version: rustkit_common::identity::app_version_for(rustkit_common::identity::user_agent()).to_string(),
             platform: rustkit_common::NAVIGATOR_PLATFORM.to_string(),
             language: "en-US".to_string(),
             languages: vec!["en-US".to_string(), "en".to_string()],

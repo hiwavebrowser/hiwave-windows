@@ -25,7 +25,11 @@
             return o;
         };
     }
-    var rect = valueType('SVGRect', ['x', 'y', 'width', 'height']);
+    var makeRect = valueType('SVGRect', ['x', 'y', 'width', 'height']);
+    // An SVGRect's fields are `float` (Chrome for Testing 148 reads 5.4 back as 5.400000095367432).
+    function rect(values) {
+        return makeRect(values.map(function (v) { return typeof v === 'number' ? Math.fround(v) : v; }));
+    }
     var point = valueType('SVGPoint', ['x', 'y']);
 
     // An absent or unreadable attribute is written `x`: the default.
@@ -86,15 +90,37 @@
 
     // [x, y, width, height] in the element's own user space, or null when
     // it has nothing to measure.
+    // One call's boxes, by element: a target that nested uses reach by many paths (each group
+    // holding two uses of the next) is measured once per call, not once per path (#1835 R2).
+    var MEMO = null, OUTER = null;
     function boxOf(el) {
+        var top = MEMO === null;
+        if (top) { MEMO = new NewWeakMap(); DISPLAY_NONE = new NewWeakMap(); OUTER = el; }
+        try {
+            var hit = mapGet(MEMO, el);
+            if (hit) return hit.box;
+            var box = el.localName === 'use' ? useBox(el) : boxOfElement(el);
+            mapSet(MEMO, el, { box: box });
+            return box;
+        } finally {
+            if (top) { MEMO = null; DISPLAY_NONE = null; OUTER = null; }
+        }
+    }
+    function boxOfElement(el) {
         var own = measure(el);
         if (own) return (el.localName === 'path' || el.localName === 'polyline' || el.localName === 'polygon') &&
             own[2] === 0 && own[3] === 0 && own[4] === 0 ? null : own.slice(0, 4);
+        return boxOfChildren(el);
+    }
+    // The box around an element's graphics children, each under its own transform.
+    function boxOfChildren(el) {
         var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
         var kids = el.children;
         for (var i = 0; i < kids.length; i++) {
             var kid = kids[i];
             if (kid.namespaceURI !== SVG_NS || !(kid instanceof Graphics) || kid.localName === 'defs') continue;
+            // A `display: none` child draws nothing and adds nothing (#1835 R1, o_desc_none).
+            if (displayNone(kid)) continue;
             var b = boxOf(kid);
             if (!b) continue;
             var m = localMatrix(kid);
@@ -106,6 +132,137 @@
             });
         }
         return x0 === Infinity ? null : [x0, y0, x1 - x0, y1 - y0];
+    }
+    // `box` through matrix `m`: the box around its four corners.
+    function mapBox(m, b) {
+        var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        [[b[0], b[1]], [b[0] + b[2], b[1]], [b[0], b[1] + b[3]], [b[0] + b[2], b[1] + b[3]]].forEach(function (c) {
+            var x = m[0] * c[0] + m[2] * c[1] + m[4], y = m[1] * c[0] + m[3] * c[1] + m[5];
+            x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y);
+        });
+        return [x0, y0, x1 - x0, y1 - y0];
+    }
+    // C2X-SVG-USE-BOX: a `<use>`'s box is its target's as instantiated (SVG 2 §5.6.2): the target
+    // under its own `transform`; a `<symbol>` (or `<svg>`) target through its viewBox in a viewport
+    // of the use's width and height, else the target's own, else 100% of the nearest viewport's (a
+    // zero size leaves the viewBox unmapped); then moved by the use's x and y (a percentage of the
+    // nearest viewport's). The use's own `transform` is `localMatrix`'s, as for any element, so
+    // getBBox leaves it out and getBoundingClientRect counts it (Chrome for Testing 148,
+    // docs/diagnostics/2026-12-10/svg_use_box_cft148.txt). A missing target, or one that leads
+    // back to a use being measured, has no box.
+    var USING = [];
+    function useTarget(use) {
+        var ref = use.getAttribute('href') || use.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '';
+        if (ref.charAt(0) !== '#' || ref.length < 2) return null;
+        var root = use.getRootNode ? use.getRootNode() : use.ownerDocument;
+        var scope = root && typeof root.getElementById === 'function' ? root : use.ownerDocument;
+        var t = scope ? scope.getElementById(ref.slice(1)) : null;
+        return isSvg(t) ? t : null;
+    }
+    // The size percentages on a use resolve against: the nearest viewport's viewBox, else its size.
+    function useViewport(use) {
+        var owner = ownerSvg(use);
+        if (!owner) return [0, 0];
+        var vb = (owner.getAttribute('viewBox') || '').split(/[\s,]+/).filter(function (s) { return s !== ''; }).map(Number);
+        return vb.length === 4 && vb[2] > 0 && vb[3] > 0 ? [vb[2], vb[3]] : viewportSize(owner);
+    }
+    // CSS absolute units and font-relative ones in px (= user units); `NaN` for anything else.
+    var UNIT_PX = { '': 1, px: 1, pt: 4 / 3, pc: 16, 'in': 96, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6 };
+    // The element's font size; an SVG descendant without a computed one of its own here takes the
+    // nearest ancestor's (it inherits).
+    function fontSizeOf(el) {
+        for (var n = el; n && n.nodeType === 1; n = n.parentNode) {
+            var cs = typeof g.getComputedStyle === 'function' ? g.getComputedStyle(n) : null;
+            var px = cs ? parseFloat(cs.fontSize) : NaN;
+            if (isFinite(px)) return px;
+        }
+        return 16;
+    }
+    // A length attribute's value in user units (`whole` for 100%); `NaN` when it is not a length.
+    function parseLength(el, v, whole) {
+        var m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\s*([a-z]*|%)$/i.exec(v);
+        if (!m) return NaN;
+        var n = parseFloat(m[1]), unit = m[2].toLowerCase();
+        if (unit === '%') return whole * n / 100;
+        if (unit === 'em') return n * fontSizeOf(el);
+        if (unit === 'rem') return n * fontSizeOf(el.ownerDocument && el.ownerDocument.documentElement);
+        return UNIT_PX.hasOwnProperty(unit) ? n * UNIT_PX[unit] : NaN;
+    }
+    // A length attribute in user units, or `fallback` when it is absent or not a length.
+    function lengthOf(el, name, whole, fallback) {
+        var v = (el.getAttribute(name) || '').trim();
+        if (v === '') return fallback;
+        var n = parseLength(el, v, whole);
+        return isFinite(n) ? n : fallback;
+    }
+    // The size a `<use>`'s symbol or svg target is laid out in, one axis (Chrome for Testing 148):
+    // the use's own value; else the target's (`auto` is 100% of the use's viewport); a negative
+    // value, or an `auto` or invalid one on the use, is 0, which leaves the viewBox unmapped.
+    function instanceSize(use, target, name, whole) {
+        var u = (use.getAttribute(name) || '').trim();
+        if (u !== '') {
+            var n = parseLength(use, u, whole);
+            return isFinite(n) && n >= 0 ? n : 0;
+        }
+        var t = (target.getAttribute(name) || '').trim();
+        if (t === '' || t === 'auto') return whole;
+        var own = parseLength(target, t, whole);
+        return !isFinite(own) ? whole : own < 0 ? 0 : own;
+    }
+    // Kept per call with the boxes (`MEMO`): getComputedStyle is the dearest step of a
+    // measurement, and nested reuse asks of one element as a child, a use and a target.
+    var DISPLAY_NONE = null;
+    function displayNone(el) {
+        if (DISPLAY_NONE) {
+            var hit = mapGet(DISPLAY_NONE, el);
+            if (hit !== undefined) return hit;
+        }
+        var none = typeof g.getComputedStyle === 'function' && g.getComputedStyle(el).display === 'none';
+        if (DISPLAY_NONE) mapSet(DISPLAY_NONE, el, none);
+        return none;
+    }
+    // Not rendered: the element or an ancestor is `display: none`.
+    function unrendered(el) {
+        for (var n = el; n && n.nodeType === 1; n = n.parentNode) if (displayNone(n)) return true;
+        return false;
+    }
+    // What getBBox of the measured element itself asks (Chrome for Testing 148): it has no box when
+    // it is `display: none` or its outermost `<svg>` is not rendered (no SVG layout at all); a
+    // `display: none` group between them leaves the geometry (o_anc_none), unlike the client rect.
+    function outerUnrendered(el) {
+        if (displayNone(el)) return true;
+        var root = null;
+        for (var n = el.parentNode; isSvg(n); n = n.parentNode) if (n.localName === 'svg') root = n;
+        return !!root && unrendered(root);
+    }
+    function useBox(use) {
+        var target = useTarget(use);
+        if (!target || USING.indexOf(target) >= 0 || USING.indexOf(use) >= 0) return null;
+        // A use that is not rendered, or whose target is `display: none`, draws nothing (#1835 R1).
+        // Only the element being measured looks at its ancestors: a use reached inside a symbol is
+        // measured as the copy under the outer use, so the hidden sprite the symbol sits in does
+        // not matter, only the use's and its target's own display (#1835 R2).
+        if ((use === OUTER ? outerUnrendered(use) : displayNone(use)) || displayNone(target)) return null;
+        USING.push(use);
+        try {
+            var b, kind = target.localName, whole = useViewport(use);
+            if (kind === 'symbol' || kind === 'svg') {
+                var kids = null;
+                USING.push(target);
+                try {
+                    kids = boxOfChildren(target);
+                } finally { USING.pop(); }
+                if (!kids) return null;
+                var size = [instanceSize(use, target, 'width', whole[0]), instanceSize(use, target, 'height', whole[1])];
+                b = mapBox(viewBoxMatrix(target, size), kids);
+            } else {
+                var own = boxOf(target);
+                if (!own) return null;
+                var t = transformOf(target);
+                b = t ? mapBox(t, own) : own;
+            }
+            return [b[0] + lengthOf(use, 'x', whole[0], 0), b[1] + lengthOf(use, 'y', whole[1], 0), b[2], b[3]];
+        } finally { USING.pop(); }
     }
 
     function method(proto, name, fn) {
@@ -167,10 +324,12 @@
         return [number(svg, 'width', parent[0]), number(svg, 'height', parent[1])];
     }
     // viewBox and preserveAspectRatio as a matrix (SVG 2 §8.2).
-    function viewBoxMatrix(svg) {
+    // `size`: the viewport's, when it is not the element's own (a `<use>`'s symbol).
+    function viewBoxMatrix(svg, size) {
         var vb = (svg.getAttribute('viewBox') || '').split(/[\s,]+/).filter(function (s) { return s !== ''; }).map(Number);
         if (vb.length !== 4 || !(vb[2] > 0) || !(vb[3] > 0)) return IDENTITY;
-        var size = viewportSize(svg), w = size[0], h = size[1];
+        size = size || viewportSize(svg);
+        var w = size[0], h = size[1];
         if (!(w > 0) || !(h > 0)) return IDENTITY;
         var par = (svg.getAttribute('preserveAspectRatio') || 'xMidYMid meet').trim().split(/\s+/);
         var sx = w / vb[2], sy = h / vb[3], align = par[0];
@@ -610,6 +769,11 @@
     // through getScreenCTM. The outermost `<svg>` keeps its layout box.
     function clientBox(el) {
         if (!(el instanceof Graphics) || (el.localName === 'svg' && !ownerSvg(el))) return null;
+        // No box when it is not rendered (CSSOM View: 0,0 0x0; Chrome for Testing 148).
+        if (unrendered(el)) {
+            return typeof g.DOMRect === 'function' ? new g.DOMRect(0, 0, 0, 0)
+                : { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 };
+        }
         var m = screenCtm(el);
         if (!m) return null;
         var b = boxOf(el) || [0, 0, 0, 0];

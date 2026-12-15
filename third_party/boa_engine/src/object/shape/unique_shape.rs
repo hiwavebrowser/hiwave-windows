@@ -1,4 +1,7 @@
-use std::{cell::RefCell, fmt::Debug};
+use std::{
+    cell::{Cell, RefCell},
+    fmt::Debug,
+};
 
 use boa_gc::{Finalize, Gc, GcRefCell, Trace, WeakGc};
 
@@ -20,6 +23,14 @@ struct Inner {
 
     /// The prototype of the shape.
     prototype: GcRefCell<JsPrototype>,
+
+    /// HIWAVE PATCH (chain-guard): bumped by every change made to this shape IN PLACE (a new
+    /// property, `override_internal`). Every other change makes a new unique shape, so the shape's
+    /// address names its layout; an in-place add does not move the address, and a cache that
+    /// guards on a unique shape (ChainGuard) records this too. A u64 never wraps in practice: a
+    /// wrapped counter would be a silent false hit.
+    #[unsafe_ignore_trace]
+    version: Cell<u64>,
 }
 
 /// Represents a [`Shape`] that is not shared with any other object.
@@ -40,6 +51,7 @@ impl UniqueShape {
             inner: Gc::new(Inner {
                 property_table: RefCell::new(property_table),
                 prototype: GcRefCell::new(prototype),
+                version: Cell::new(0),
             }),
         }
     }
@@ -51,6 +63,18 @@ impl UniqueShape {
     ) {
         *self.inner.property_table.borrow_mut() = property_table;
         *self.inner.prototype.borrow_mut() = prototype;
+        // HIWAVE PATCH (chain-guard): an in-place change.
+        self.bump_version();
+    }
+
+    /// HIWAVE PATCH (chain-guard): the in-place change count (see `Inner::version`).
+    pub(crate) fn version(&self) -> u64 {
+        self.inner.version.get()
+    }
+
+    /// HIWAVE PATCH (chain-guard): record an in-place change.
+    fn bump_version(&self) {
+        self.inner.version.set(self.inner.version.get().wrapping_add(1));
     }
 
     /// Get the prototype of the [`UniqueShape`].
@@ -67,6 +91,8 @@ impl UniqueShape {
     pub(crate) fn insert_property_transition(&self, key: TransitionKey) -> Self {
         let mut property_table = self.property_table().borrow_mut();
         property_table.insert(key.property_key, key.attributes);
+        // HIWAVE PATCH (chain-guard): the one property change made in place (same address).
+        self.bump_version();
         self.clone()
     }
 
@@ -252,6 +278,15 @@ pub(crate) struct WeakUniqueShape {
 }
 
 impl WeakUniqueShape {
+    /// HIWAVE PATCH (ic-weak-mono): whether the shape is still alive, without upgrading (no
+    /// reference count taken). boa_gc clears a dead key's weak before it frees the key, in the same
+    /// collection, so a live answer means the address it had still belongs to it.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_alive(&self) -> bool {
+        self.inner.is_upgradable()
+    }
+
     /// Upgrade returns a [`UniqueShape`] pointer for the internal value if the pointer is still live,
     /// or [`None`] if the value was already garbage collected.
     #[inline]

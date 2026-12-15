@@ -26,27 +26,37 @@
     // `location.replace()`, a reload, the document's own URL again, and a
     // declarative refresh. Chrome's Back does not return to them.
     var replacing = false;
-    function requestNavigation(target, replace) {
+    // `kind` says what asked, for the engine's log (NAV-FORMS): `link`,
+    // `assign`, `replace`, `reload` or `refresh`.
+    // The document base URL (`<base href>`, else the document's URL): what a relative
+    // URL given to the location setters, `pushState` or an anchor's URL parts is parsed
+    // against, as Chrome 148 does (NAV-FORMS-2). They used the document's URL.
+    function docBase() {
+        var b = g.document && g.document.baseURI;
+        return typeof b === 'string' && b ? b : hrefValue;
+    }
+    function requestNavigation(target, replace, kind) {
         if (!nav.navigate || (target.protocol !== 'http:' && target.protocol !== 'https:')) return;
-        nav.navigate(target.href, !!(replace || replacing || target.href === hrefValue));
+        nav.navigate(target.href, !!(replace || replacing || target.href === hrefValue),
+            kind || (replacing ? 'replace' : 'assign'));
     }
     // `location.href = url`, and through it assign(), replace() and
     // `document.location = url`. `location` keeps the document's URL until
     // a navigation replaces the document; it used to read back the string
     // script assigned, relative or not. Another fragment of this document
     // is the fragment navigation; anything else is a request.
-    function go(target) {
+    function go(target, kind) {
         var current;
         try { current = new URL(hrefValue); } catch (e) { return; }
         // Only a URL with a fragment is a fragment navigation; the
         // document's own URL without one loads it again (HTML §7.4.2.2
         // step 12), as `location.href = location.href` does in Chrome.
-        if (!sameDocument(current, target) || target.href.indexOf('#') < 0) return requestNavigation(target);
+        if (!sameDocument(current, target) || target.href.indexOf('#') < 0) return requestNavigation(target, false, kind);
         if (target.href !== current.href) __rk.fragmentNavigation(target.href);
     }
     // `location.reload()`: the same URL again, as a request like the rest.
     loc.reload = function () {
-        try { requestNavigation(new URL(hrefValue), true); } catch (e) {}
+        try { requestNavigation(new URL(hrefValue), true, 'reload'); } catch (e) {}
     };
     loc.replace = function (url) {
         replacing = true;
@@ -90,7 +100,7 @@
             if (!refresh) continue;
             var target;
             try { target = new URL(refresh.url || hrefValue, g.document.baseURI || hrefValue); } catch (e) { return; }
-            setTimeout(function () { requestNavigation(target, true); }, Math.min(refresh.seconds, 2147483) * 1000);
+            setTimeout(function () { requestNavigation(target, true, 'refresh'); }, Math.min(refresh.seconds, 2147483) * 1000);
             return;
         }
     }
@@ -99,7 +109,7 @@
         set: function (v) {
             if (syncing) { hrefValue = String(v); return; }
             var target;
-            try { target = new URL(String(v), hrefValue); } catch (e) { return; }
+            try { target = new URL(String(v), docBase()); } catch (e) { return; }
             go(target);
         },
         enumerable: true, configurable: true
@@ -136,7 +146,7 @@
             ['href', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash', 'origin']
                 .forEach(function (k) { loc[k] = u[k]; });
         } finally { syncing = false; }
-        if (g.document) g.document.URL = u.href;
+        if (g.document && __rk.setDocState) __rk.setDocState(g.document, 'URL', u.href);
     }
     // `window.location = url` is the same request. Until this was an
     // accessor the assignment replaced the Location object with a string.
@@ -182,7 +192,7 @@
         var url = loc.href, raw = args[2];
         if (raw !== undefined && raw !== null) {
             var target;
-            try { target = new URL(String(raw), loc.href); } catch (e) { target = null; }
+            try { target = new URL(String(raw), docBase()); } catch (e) { target = null; }
             if (!target || !rewritable(new URL(loc.href), target)) {
                 throw domError("Failed to execute '" + method + "' on 'History': A history state object with URL '" +
                     String(raw) + "' cannot be created in a document with origin '" + loc.origin + "'.", 'SecurityError');
@@ -254,10 +264,118 @@
         }
         if (!a || a.hasAttribute('download')) return;
         var where = (a.getAttribute('target') || '').toLowerCase();
-        if (where !== '' && where !== '_self') return;
+        // Another target is a new tab, which needs a user activation (WINDOW-OPEN).
+        // A `_blank` link gives no opener unless `rel=opener`; a named target does,
+        // unless `rel` says noopener or noreferrer (Chrome 148).
+        if (where !== '' && !isSelfTarget(where)) {
+            var opened;
+            try { opened = new URL(a.getAttribute('href'), openBase()).href; } catch (e) { return; }
+            var rel = (a.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+            var opener = rel.indexOf('noopener') < 0 && rel.indexOf('noreferrer') < 0 &&
+                (where !== '_blank' || rel.indexOf('opener') >= 0);
+            openTab(opened, opener, 'link');
+            return;
+        }
+        // Against the document base URL: a `<base href>` counts (NAV-FORMS).
         var target;
-        try { target = new URL(a.getAttribute('href'), hrefValue); } catch (e) { return; }
-        go(target);
+        try { target = new URL(a.getAttribute('href'), (g.document && g.document.baseURI) || hrefValue); } catch (e) { return; }
+        go(target, 'link');
+    };
+
+    // ---- WINDOW-OPEN: window.open, and links and forms aimed at another tab.
+    // The app opens each request as a focused tab (`Engine::take_open_requests`).
+    // A popup needs transient user activation and spends it: one tab per click, and
+    // none from a page's own script with no click behind it (Chrome 148,
+    // tools/parity_oracle/window_open_cases.json).
+    var OPEN = {
+        activation: g.__rustkit_open_activation, request: g.__rustkit_open_request,
+        retarget: g.__rustkit_open_retarget, withdraw: g.__rustkit_open_withdraw,
+        blocked: g.__rustkit_open_blocked
+    };
+    ['__rustkit_open_activation', '__rustkit_open_request', '__rustkit_open_retarget',
+     '__rustkit_open_withdraw', '__rustkit_open_blocked'].forEach(function (k) { delete g[k]; });
+    // The document base URL: `<base href>`, else the document's URL.
+    function openBase() {
+        var b = g.document && g.document.baseURI;
+        return typeof b === 'string' && b ? b : hrefValue;
+    }
+    // `_self`, `_top` and `_parent` are this page (a top-level document's parent and
+    // top are itself).
+    function isSelfTarget(t) {
+        t = String(t).toLowerCase();
+        return t === '_self' || t === '_top' || t === '_parent';
+    }
+    // Ask for a tab: its request id, or null when there is no activation to spend
+    // (the popup is blocked, and noted for the log).
+    function openTab(href, opener, kind) {
+        if (!OPEN.activation || !OPEN.activation()) {
+            if (OPEN.blocked) OPEN.blocked(href);
+            return null;
+        }
+        return OPEN.request(href, !!opener, kind);
+    }
+    // What `window.open` returns: the new tab's window as far as this page can reach
+    // it. The app shows one page at a time, so the new tab replaces this page once the
+    // app opens it; until then (this script turn) `location` changes where the tab
+    // goes and `close()` withdraws it.
+    // `name` is the target it was opened with: "" for `_blank` (Chrome 148).
+    function openedWindow(id, href, name) {
+        var closed = false, current = href;
+        function retarget(v) {
+            var u;
+            try { u = new URL(String(v), openBase()).href; } catch (e) { return; }
+            current = u;
+            OPEN.retarget(id, u);
+        }
+        var where = {
+            assign: function (v) { retarget(v); },
+            replace: function (v) { retarget(v); },
+            toString: function () { return current; }
+        };
+        Object.defineProperty(where, 'href', { get: function () { return current; }, set: retarget, enumerable: true });
+        var w = {
+            close: function () { if (!closed) { closed = true; OPEN.withdraw(id); } },
+            focus: function () {},
+            blur: function () {},
+            postMessage: function () {},
+            opener: g,
+            name: name
+        };
+        Object.defineProperty(w, 'closed', { get: function () { return closed; }, enumerable: true });
+        Object.defineProperty(w, 'location', { get: function () { return where; }, set: retarget, enumerable: true });
+        w.self = w.window = w;
+        return w;
+    }
+    g.open = function open(url, target, features) {
+        var href;
+        if (url === undefined || url === null || String(url) === '') href = 'about:blank';
+        else {
+            try { href = new URL(String(url), openBase()).href; } catch (e) {
+                throw domError("Failed to execute 'open' on 'Window': Unable to open a window with invalid URL '" +
+                    String(url) + "'.", 'SyntaxError');
+            }
+        }
+        var name = target === undefined || target === null || String(target) === '' ? '_blank' : String(target);
+        if (isSelfTarget(name)) {
+            if (href !== 'about:blank') go(new URL(href), 'open');
+            return g;
+        }
+        // HTML "parse a boolean feature": no value, "yes" or "true" is true; else the
+        // value read as an integer, true when not 0 ("noopener=foo" is false: Chrome 148
+        // keeps the opener and returns the handle).
+        function booleanFeature(v) {
+            if (v === undefined || v === '' || v === 'yes' || v === 'true') return true;
+            var n = parseInt(v, 10);
+            return !isNaN(n) && n !== 0;
+        }
+        // `noopener` and `noreferrer`: the tab has no opener and open() returns null.
+        var noopener = false;
+        String(features === undefined || features === null ? '' : features).toLowerCase().split(/[\s,]+/).forEach(function (f) {
+            var kv = f.split('=');
+            if ((kv[0] === 'noopener' || kv[0] === 'noreferrer') && booleanFeature(kv[1])) noopener = true;
+        });
+        var id = openTab(href, !noopener, 'open');
+        return id === null || noopener ? null : openedWindow(id, href, name.toLowerCase() === '_blank' ? '' : name);
     };
 
     function History() { throw new TypeError('Illegal constructor'); }
@@ -279,7 +397,7 @@
     function parsed(el) {
         var href = el.getAttribute('href');
         if (href === null) return null;
-        try { return new URL(href, loc.href); } catch (e) { return null; }
+        try { return new URL(href, docBase()); } catch (e) { return null; }
     }
     var PARTS = ['protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'];
     [g.HTMLAnchorElement, g.HTMLAreaElement].forEach(function (C) {

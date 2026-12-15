@@ -55,14 +55,11 @@ pub struct RecursionSample {
     pub max_frames: usize,
 }
 
+// RECURSION-SAMPLE: the sample is the thread's, but each `Vm` holds its own handle to it
+// (`recursion_sample`, taken when the `Vm` is made; a `Context` never leaves its thread), so the
+// check on every call writes a field. A thread-local access there is a function call on macOS.
 thread_local! {
-    static RECURSION_SAMPLE: Cell<RecursionSample> = const { Cell::new(RecursionSample {
-        frames: 0,
-        host: 0,
-        recursion_limit: 0,
-        host_limit: 0,
-        max_frames: 0,
-    }) };
+    static RECURSION_SAMPLE: std::rc::Rc<Cell<RecursionSample>> = std::rc::Rc::default();
 }
 
 /// The last recursion check on this thread.
@@ -73,6 +70,11 @@ pub fn recursion_sample() -> RecursionSample {
     RECURSION_SAMPLE.with(|sample| sample.get())
 }
 
+/// This thread's recursion sample, for a `Vm` to hold and write.
+fn recursion_sample_cell() -> std::rc::Rc<Cell<RecursionSample>> {
+    RECURSION_SAMPLE.with(std::rc::Rc::clone)
+}
+
 pub use {
     call_frame::{CallFrame, GeneratorResumeKind},
     code_block::CodeBlock,
@@ -80,6 +82,7 @@ pub use {
 };
 
 pub(crate) use code_block::GlobalFunctionBinding;
+pub(crate) use code_block::LiteralSite; // HIWAVE PATCH (obj-literal)
 
 mod call_frame;
 mod code_block;
@@ -157,6 +160,9 @@ pub struct Vm {
     // promise bookkeeping is then entered even in a stopped turn.
     pub(crate) settling_promises: bool,
     // END HIWAVE PATCH
+    // HIWAVE PATCH (work count): this thread's work counter (`stats::work_counter`), held so
+    // `check_interrupt` counts with a field increment, not a thread-local access.
+    pub(crate) work_units: std::rc::Rc<Cell<u64>>,
 
     // HIWAVE PATCH (stop finally): how long the `finally` blocks a stop
     // unwinds through may run (`None`: they do not run, as upstream), and
@@ -179,11 +185,11 @@ pub struct Vm {
     /// [`JsObject::construct`](crate::object::JsObject::construct).
     pub(crate) host_call_depth: usize,
 
-    // HIWAVE PATCH (host stack): names of the functions `call`/`construct`
-    // re-entered, parallel to `host_call_depth` while the console log is on.
-    // `host_stack_logged` remembers which of 256/512/1000 this climb already
-    // reported. See `host_stack`.
-    pub(crate) host_frames: Vec<String>,
+    // HIWAVE PATCH (host stack): the functions `call`/`construct` re-entered,
+    // parallel to `host_call_depth` while the console log is on; named only
+    // when a mark is crossed (HOST-STACK-LAZY). `host_stack_logged` remembers
+    // which of 256/512/1000 this climb already reported. See `host_stack`.
+    pub(crate) host_frames: Vec<JsObject>,
     pub(crate) host_stack_logged: u8,
 
     /// Deepest JavaScript frame count (excluding the dummy frame) since
@@ -191,6 +197,9 @@ pub struct Vm {
     ///
     /// HIWAVE PATCH (recursion)
     pub(crate) max_frame_depth: Cell<usize>,
+    // HIWAVE PATCH (recursion): this thread's sample (`recursion_sample_cell`), held so the check
+    // on every call writes a field, not a thread-local.
+    pub(crate) recursion_sample: std::rc::Rc<Cell<RecursionSample>>,
 
     pub(crate) shadow_stack: ShadowStack,
 
@@ -547,6 +556,7 @@ impl Vm {
             interrupt_turn: 0,            // HIWAVE PATCH (interrupt)
             interrupt_exempt_once: false, // HIWAVE PATCH (interrupt)
             settling_promises: false,     // HIWAVE PATCH (interrupt)
+            work_units: stats::work_counter(), // HIWAVE PATCH (work count)
             stop_finally_grace: None,     // HIWAVE PATCH (stop finally)
             stop_unwind: None,            // HIWAVE PATCH (stop finally)
             stop_finally_blocked: false,  // HIWAVE PATCH (stop finally)
@@ -555,6 +565,7 @@ impl Vm {
             host_frames: Vec::new(),      // HIWAVE PATCH (host stack)
             host_stack_logged: 0,         // HIWAVE PATCH (host stack)
             max_frame_depth: Cell::new(0), // HIWAVE PATCH (recursion)
+            recursion_sample: recursion_sample_cell(), // HIWAVE PATCH (recursion)
             shadow_stack: ShadowStack::default(),
             #[cfg(feature = "trace")]
             trace: false,
@@ -1205,8 +1216,9 @@ impl Context {
         // HIWAVE PATCH (native recursion): one native-stack entry for the whole run, taken here in
         // the shared entry so both loops below (counting and not) run under it.
         let _native_entry = crate::native_stack::Entry::new(self.vm.runtime_limits.native_stack_budget());
-        // HIWAVE PATCH (vm-stats): the counting loop only when `RUSTKIT_VM_STATS` asks for it.
-        if stats::enabled() {
+        // HIWAVE PATCH (vm-stats): the counting loop only when `RUSTKIT_VM_STATS` asks for it, or
+        // `RUSTKIT_WORK_COUNTERS` (work counters, P4).
+        if stats::counting() {
             self.run_impl::<true>()
         } else {
             self.run_impl::<false>()
@@ -1312,14 +1324,12 @@ impl Context {
         let host = self.vm.host_call_depth;
         let max = self.vm.max_frame_depth.get().max(frames);
         self.vm.max_frame_depth.set(max);
-        RECURSION_SAMPLE.with(|sample| {
-            sample.set(RecursionSample {
-                frames,
-                host,
-                recursion_limit: self.vm.runtime_limits.recursion_limit(),
-                host_limit: self.vm.runtime_limits.host_recursion_limit(),
-                max_frames: max,
-            });
+        self.vm.recursion_sample.set(RecursionSample {
+            frames,
+            host,
+            recursion_limit: self.vm.runtime_limits.recursion_limit(),
+            host_limit: self.vm.runtime_limits.host_recursion_limit(),
+            max_frames: max,
         });
     }
 
@@ -1327,6 +1337,8 @@ impl Context {
     // or is `u64::MAX` (every turn). 0 never stops anything.
     #[inline]
     pub(crate) fn check_interrupt(&self) -> JsResult<()> {
+        // HIWAVE PATCH (work count): a field increment (WORK-COUNT).
+        self.vm.work_units.set(self.vm.work_units.get().wrapping_add(1));
         // HIWAVE PATCH (stop finally): while a stop runs `finally` blocks,
         // the word naming the stopped turn is what they run despite; the
         // grace's end stops them, and `u64::MAX` (Stop) still does.

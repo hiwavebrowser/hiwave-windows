@@ -7,6 +7,8 @@ authors = ["HiWave Team"]
 license = "AGPL-3.0-or-later"
 
 [features]
+# FLIGHT-RECORDER: compile the event recorder in (rustkit-flight).
+flight-recorder = ["rustkit-bindings/flight-recorder", "rustkit-flight/enabled"]
 default = []
 # Headless mode: Enables offscreen rendering without window surfaces
 # Useful for testing, CI/CD, and server-side rendering
@@ -16,8 +18,11 @@ headless = []
 media-avf = ["rustkit-media/media-avf"]
 
 [dependencies]
+rustkit-flight = { path = "../rustkit-flight" }
 # RustKit crates
 rustkit-viewhost = { path = "../rustkit-viewhost" }
+# CH3.A8: the accessibility snapshot a view serves
+rustkit-a11y = { path = "../rustkit-a11y" }
 rustkit-compositor = { path = "../rustkit-compositor" }
 rustkit-core = { path = "../rustkit-core" }
 rustkit-dom = { path = "../rustkit-dom" }
@@ -74,6 +79,7 @@ cocoa = "0.25"
 objc = "0.2"
 
 [dev-dependencies]
+rustkit-flight = { path = "../rustkit-flight", features = ["enabled"] }
 # The engine's tests share one wgpu device (`Compositor::share_device`, T41b).
 rustkit-compositor = { path = "../rustkit-compositor", features = ["test-support"] }
 # Only to force a collection in navigation_release_tests (M2).

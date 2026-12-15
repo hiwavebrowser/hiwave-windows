@@ -163,7 +163,7 @@ fn spacing_and_justification_are_frozen_into_the_run() {
 #[cfg(target_os = "macos")]
 fn ligated_office() -> ShapedRun {
     let style = style_in("Helvetica", 16.0, 400);
-    let mut shaped = shape_line("office", &style, 16.0).expect("shape");
+    let mut shaped = shape_line_uncached("office", &style, 16.0).expect("shape");
     assert_eq!(shaped.glyphs.len(), 6);
     let merged: f32 = shaped.glyphs[1..4].iter().map(|g| g.advance).sum();
     shaped.glyphs[1].advance = merged;

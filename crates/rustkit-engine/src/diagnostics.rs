@@ -1209,6 +1209,10 @@ fn style_record(
                 rustkit_css::FlexBasis::Content => "content".into(),
                 rustkit_css::FlexBasis::Length(px) => css_px(px),
                 rustkit_css::FlexBasis::Percent(pc) => format!("{}%", num(pc)),
+                rustkit_css::FlexBasis::Calc(c) => {
+                    let l = Length::Calc(Box::new(c));
+                    crate::computed_read::length(&l, font_px).unwrap_or_else(|| len(&l, false))
+                }
             }),
             "align-items" => Some(kw(&s.align_items)),
             "align-self" => Some(kw(&s.align_self)),

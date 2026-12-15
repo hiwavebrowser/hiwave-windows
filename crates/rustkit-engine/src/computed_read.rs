@@ -93,6 +93,45 @@ pub(crate) fn length(l: &Length, font_px: f32) -> Option<String> {
     })
 }
 
+/// `[block-start, inline-end, block-end, inline-start]` of the physical sides `t r bt l`,
+/// as the element's writing mode and direction place them (css-logical-1 §4).
+pub(crate) fn flow_sides<'a>(
+    flow: css::LogicalFlow,
+    t: &'a str,
+    r: &'a str,
+    bt: &'a str,
+    l: &'a str,
+) -> [&'a str; 4] {
+    flow.sides().map(|side| match side {
+        css::PhysicalSide::Top => t,
+        css::PhysicalSide::Right => r,
+        css::PhysicalSide::Bottom => bt,
+        css::PhysicalSide::Left => l,
+    })
+}
+
+/// The rows a box edge (`margin`, `padding`) adds over its four physical sides: the
+/// shorthand and the flow-relative names, from the sides as written.
+pub(crate) fn edge_rows(
+    name: &str,
+    flow: css::LogicalFlow,
+    t: &str,
+    r: &str,
+    bt: &str,
+    l: &str,
+) -> [(String, String); 7] {
+    let [bs, ie, be, is] = flow_sides(flow, t, r, bt, l);
+    [
+        (name.to_string(), sides(t, r, bt, l)),
+        (format!("{name}-inline"), pair(is, ie)),
+        (format!("{name}-block"), pair(bs, be)),
+        (format!("{name}-inline-start"), is.to_string()),
+        (format!("{name}-inline-end"), ie.to_string()),
+        (format!("{name}-block-start"), bs.to_string()),
+        (format!("{name}-block-end"), be.to_string()),
+    ]
+}
+
 fn pair(a: &str, b: &str) -> String {
     if a == b {
         a.to_string()
@@ -102,7 +141,7 @@ fn pair(a: &str, b: &str) -> String {
 }
 
 /// The 1 to 4 value form: a side drops when the expansion would refill it.
-fn sides(top: &str, right: &str, bottom: &str, left: &str) -> String {
+pub(crate) fn sides(top: &str, right: &str, bottom: &str, left: &str) -> String {
     if top == right && right == bottom && bottom == left {
         top.to_string()
     } else if top == bottom && right == left {
@@ -1094,13 +1133,9 @@ pub(crate) fn rows(b: &LayoutBox, font_px: f32, line_height: &str) -> String {
             continue;
         }
         let (t, r, bt, l) = edge4(e);
-        row(name, &sides(&t, &r, &bt, &l));
-        row(&format!("{name}-inline"), &pair(&l, &r));
-        row(&format!("{name}-block"), &pair(&t, &bt));
-        row(&format!("{name}-inline-start"), &l);
-        row(&format!("{name}-inline-end"), &r);
-        row(&format!("{name}-block-start"), &t);
-        row(&format!("{name}-block-end"), &bt);
+        for (n, v) in edge_rows(name, s.logical_flow, &t, &r, &bt, &l) {
+            row(&n, &v);
+        }
     }
     let offset = |l: &Option<Length>, size: f32| match l {
         None | Some(Length::Auto) => "auto".to_string(),
@@ -1114,12 +1149,13 @@ pub(crate) fn rows(b: &LayoutBox, font_px: f32, line_height: &str) -> String {
             offset(&s.left, d.content.width),
         );
         row("inset", &sides(&t, &r, &bt, &l));
-        row("inset-inline", &pair(&l, &r));
-        row("inset-block", &pair(&t, &bt));
-        row("inset-inline-start", &l);
-        row("inset-inline-end", &r);
-        row("inset-block-start", &t);
-        row("inset-block-end", &bt);
+        let [bs, ie, be, is] = flow_sides(s.logical_flow, &t, &r, &bt, &l);
+        row("inset-inline", &pair(is, ie));
+        row("inset-block", &pair(bs, be));
+        row("inset-inline-start", is);
+        row("inset-inline-end", ie);
+        row("inset-block-start", bs);
+        row("inset-block-end", be);
     }
     if s.overflow_x != css::Overflow::Visible || s.overflow_y != css::Overflow::Visible {
         row(
@@ -1170,13 +1206,14 @@ pub(crate) fn rows(b: &LayoutBox, font_px: f32, line_height: &str) -> String {
     border_named("border-right", &right);
     border_named("border-bottom", &bottom);
     border_named("border-left", &left);
-    border_named("border-block-start", &top);
-    border_named("border-block-end", &bottom);
-    border_named("border-inline-start", &left);
-    border_named("border-inline-end", &right);
+    let [bs, ie, be, is] = flow_sides(s.logical_flow, &top, &right, &bottom, &left);
+    border_named("border-block-start", bs);
+    border_named("border-block-end", be);
+    border_named("border-inline-start", is);
+    border_named("border-inline-end", ie);
     let same = |a: &str, b: &str| if a == b { a.to_string() } else { String::new() };
-    border_named("border-block", &same(&top, &bottom));
-    border_named("border-inline", &same(&left, &right));
+    border_named("border-block", &same(bs, be));
+    border_named("border-inline", &same(is, ie));
     border_named(
         "border",
         &if top == right && right == bottom && bottom == left {
@@ -1233,6 +1270,9 @@ pub(crate) fn rows(b: &LayoutBox, font_px: f32, line_height: &str) -> String {
         css::FlexBasis::Content => "content".to_string(),
         css::FlexBasis::Length(p) => css_px(p),
         css::FlexBasis::Percent(p) => format!("{}%", numf(p)),
+        css::FlexBasis::Calc(c) => {
+            length(&Length::Calc(Box::new(c)), font_px).unwrap_or_else(|| "auto".to_string())
+        }
     };
     if s.flex_grow != 0.0 {
         row("flex-grow", &numf(s.flex_grow));
@@ -1258,7 +1298,7 @@ pub(crate) fn rows(b: &LayoutBox, font_px: f32, line_height: &str) -> String {
             &format!("{} {}", keyword(s.flex_direction), keyword(s.flex_wrap)),
         );
     }
-    let justify_content = if s.justify_content == css::JustifyContent::FlexStart {
+    let justify_content = if matches!(s.justify_content, css::JustifyContent::Normal | css::JustifyContent::FlexStart) {
         "normal".into()
     } else {
         keyword(s.justify_content)

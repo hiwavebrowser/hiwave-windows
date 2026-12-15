@@ -1412,6 +1412,11 @@ pub(crate) struct ObjectTemplates {
     regexp: ObjectTemplate,
     regexp_without_proto: ObjectTemplate,
 
+    // HIWAVE PATCH (regex-exec-result): the shapes of `RegExpBuiltinExec`'s results.
+    regexp_exec_array: ObjectTemplate,
+    regexp_exec_array_with_indices: ObjectTemplate,
+    regexp_indices_array: ObjectTemplate,
+
     unmapped_arguments: ObjectTemplate,
     mapped_arguments: ObjectTemplate,
 
@@ -1447,6 +1452,20 @@ impl ObjectTemplates {
             Attribute::WRITABLE | Attribute::PERMANENT | Attribute::NON_ENUMERABLE,
         );
         array.set_prototype(constructors.array().prototype());
+
+        // HIWAVE PATCH (regex-exec-result): an exec result is an array with `index`, `input` and
+        // `groups` (and `indices` with the `d` flag) defined in that order by
+        // CreateDataPropertyOrThrow (writable, enumerable, configurable); its `indices` list is an
+        // array with `groups`. Built from these shapes in one step.
+        let mut regexp_exec_array = array.clone();
+        regexp_exec_array
+            .property(js_string!("index").into(), Attribute::all())
+            .property(js_string!("input").into(), Attribute::all())
+            .property(js_string!("groups").into(), Attribute::all());
+        let mut regexp_exec_array_with_indices = regexp_exec_array.clone();
+        regexp_exec_array_with_indices.property(js_string!("indices").into(), Attribute::all());
+        let mut regexp_indices_array = array.clone();
+        regexp_indices_array.property(js_string!("groups").into(), Attribute::all());
 
         let number = ObjectTemplate::with_prototype(root_shape, constructors.number().prototype());
         let symbol = ObjectTemplate::with_prototype(root_shape, constructors.symbol().prototype());
@@ -1585,6 +1604,9 @@ impl ObjectTemplates {
             boolean,
             regexp,
             regexp_without_proto,
+            regexp_exec_array,
+            regexp_exec_array_with_indices,
+            regexp_indices_array,
             unmapped_arguments,
             mapped_arguments,
             function_with_prototype,
@@ -1629,6 +1651,24 @@ impl ObjectTemplates {
     /// 2. `__proto__`: `Array.prototype`
     pub(crate) const fn array(&self) -> &ObjectTemplate {
         &self.array
+    }
+
+    /// HIWAVE PATCH (regex-exec-result): an exec result. The array template, then `"index"`,
+    /// `"input"`, `"groups"` (all `WRITABLE`, `ENUMERABLE`, `CONFIGURABLE`).
+    pub(crate) const fn regexp_exec_array(&self) -> &ObjectTemplate {
+        &self.regexp_exec_array
+    }
+
+    /// HIWAVE PATCH (regex-exec-result): an exec result with the `d` flag: `regexp_exec_array`
+    /// then `"indices"`.
+    pub(crate) const fn regexp_exec_array_with_indices(&self) -> &ObjectTemplate {
+        &self.regexp_exec_array_with_indices
+    }
+
+    /// HIWAVE PATCH (regex-exec-result): an exec result's `indices` list: the array template, then
+    /// `"groups"`.
+    pub(crate) const fn regexp_indices_array(&self) -> &ObjectTemplate {
+        &self.regexp_indices_array
     }
 
     /// Cached number object template.

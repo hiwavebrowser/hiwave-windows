@@ -320,7 +320,15 @@ const HOST_NATIVES: &[&str] = &[
     "compileDocumentFunction", "runDocumentScript",
     "reportError", "unsupported", "base64Decode", "base64Encode", "binaryDecode", "binaryEncode", "blobGet",
     "blobRevoke", "blobUrl", "takeBytes", "utf8Decode", "utf8Encode", "pixelsIn", "pixelsOut",
+    // SYNC-XHR: a synchronous request (`__rk.net.requestSync`).
+    "netSync",
+    // DIALOGS: an alert, confirm or prompt (`web_dialogs.js`).
+    "modal",
 ];
+
+/// Natives the runtime installs only sometimes: `fr`, while the FLIGHT-RECORDER is compiled in and
+/// switched on. Elsewhere the name reads `undefined` (the host object inherits nothing).
+const HOST_NATIVES_SOMETIMES: &[&str] = &["fr"];
 
 /// Every name this crate's sources read or write on the host object is a
 /// reserved slot or a native: a new one is added to `HOST_SLOTS` with it.
@@ -343,7 +351,10 @@ fn every_host_name_is_reserved() {
             let source = std::fs::read_to_string(&path).unwrap();
             for part in source.split("__rk.").skip(1) {
                 let member: String = part.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$').collect();
-                if !member.is_empty() && !HOST_SLOTS.contains(&member.as_str()) && !HOST_NATIVES.contains(&member.as_str()) {
+                if !member.is_empty() && !HOST_SLOTS.contains(&member.as_str())
+                    && !HOST_NATIVES.contains(&member.as_str())
+                    && !HOST_NATIVES_SOMETIMES.contains(&member.as_str())
+                {
                     missing.insert(format!("{member} ({name})"));
                 }
             }
@@ -559,7 +570,7 @@ fn a_frames_timer_joins_the_queue_through_nothing_a_page_replaced() {
 fn the_frame_install_leaves_no_function_on_the_window() {
     let page = DomBindings::new(JsRuntime::new().unwrap()).unwrap();
     page.set_document(Rc::new(Document::parse_html(PAGE).unwrap())).unwrap();
-    let left = "['__rustkit_frame_request'].filter(function (n) { return n in globalThis; }).join()";
+    let left = "['__rustkit_frame_request', '__rustkit_frame_prebuild'].filter(function (n) { return n in globalThis; }).join()";
     page.enable_frames().unwrap();
     assert_eq!(text(page.evaluate(left).unwrap()), "");
     page.enable_frames().unwrap();

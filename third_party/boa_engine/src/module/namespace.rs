@@ -3,7 +3,7 @@ use std::hash::BuildHasherDefault;
 use indexmap::IndexSet;
 use rustc_hash::{FxHashMap, FxHasher};
 
-use boa_gc::{Finalize, Trace};
+use boa_gc::{Finalize, Trace, custom_trace};
 
 use crate::object::internal_methods::immutable_prototype::immutable_prototype_exotic_set_prototype_of;
 use crate::object::internal_methods::{
@@ -29,15 +29,28 @@ pub struct ModuleNamespace {
     /// Cached binding resolutions for each export name.
     /// Populated once during namespace creation; bindings are immutable after linking.
     ///
-    /// SAFETY: Every `Module` inside a `ResolvedBinding` is a transitive dependency
-    /// of the parent `module` field (which IS traced). Those modules are reachable
-    /// through `SourceTextModule::loaded_modules` / `SyntheticModule`, so tracing
-    /// them again here would be redundant. Skipping the trace avoids walking the
-    /// entire hashmap on every GC cycle. This is a performance optimization:
-    /// our GC already ignores pointers that were already traced, but this avoids
-    /// a lookup to check if the pointer is alive. The logic is correct either way.
-    #[unsafe_ignore_trace]
-    resolved_bindings: FxHashMap<JsString, ResolvedBinding>,
+    /// HIWAVE PATCH (namespace-trace): traced. Upstream marked this map
+    /// `#[unsafe_ignore_trace]`, reasoning that its modules are reachable through `module` anyway.
+    /// boa_gc finds roots by subtracting the handles it traces inside the heap from each box's
+    /// count, so an untraced `Module` handle inside the heap counts as a ROOT, and every binding of
+    /// a module's own exports holds that module: the module rooted itself through its own
+    /// namespace, and its realm with it, forever (REALM-RETAINED: every frame that resolved an
+    /// `import()` stayed alive). `ResolvedBindings` traces each binding's module.
+    resolved_bindings: ResolvedBindings,
+}
+
+/// HIWAVE PATCH (namespace-trace): [`ModuleNamespace`]'s binding cache, traced through each
+/// binding's module (the keys and binding names hold no GC handles).
+#[derive(Debug, Default, Finalize)]
+struct ResolvedBindings(FxHashMap<JsString, ResolvedBinding>);
+
+// SAFETY: marks every `Module` the map holds (one per binding), which is every GC handle in it.
+unsafe impl Trace for ResolvedBindings {
+    custom_trace!(this, mark, {
+        for binding in this.0.values() {
+            mark(binding.module());
+        }
+    });
 }
 
 impl JsData for ModuleNamespace {
@@ -77,14 +90,14 @@ impl ModuleNamespace {
         // Pre-resolve all export bindings and cache them.
         // After linking, ResolveExport results are stable (per spec),
         // so we can safely cache them to avoid repeated graph traversals.
-        let mut resolved_bindings = FxHashMap::default();
+        let mut resolved_bindings = ResolvedBindings::default();
         for name in &exports {
             if let Ok(binding) = module.resolve_export(
                 name,
                 &mut rustc_hash::FxHashSet::default(),
                 context.interner(),
             ) {
-                resolved_bindings.insert(name.clone(), binding);
+                resolved_bindings.0.insert(name.clone(), binding);
             }
         }
 
@@ -121,7 +134,7 @@ impl ModuleNamespace {
 
     /// Gets a cached resolved binding for the given export name.
     pub(crate) fn get_resolved_binding(&self, name: &JsString) -> Option<&ResolvedBinding> {
-        self.resolved_bindings.get(name)
+        self.resolved_bindings.0.get(name)
     }
 }
 

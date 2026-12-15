@@ -18,6 +18,7 @@
 
 mod traits;
 
+pub mod accessibility;
 pub mod chord_wait;
 pub mod input_queue;
 pub mod region;
@@ -25,6 +26,8 @@ pub mod cursor;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_accessibility;
 
 pub use traits::{ViewHostTrait, WindowHandle};
 
@@ -49,12 +52,19 @@ pub fn begin_key_equivalent(_token: u64) -> bool {
     true
 }
 #[cfg(target_os = "macos")]
-pub use macos::{raise_raw_view_above, raise_raw_view_to_front, set_raw_view_region, set_raw_view_transparent};
+pub use macos::{raise_raw_view_above, raise_raw_view_to_front, set_raw_view_hidden, set_raw_view_region, set_raw_view_transparent};
 pub use input_queue::{
     drain_input, drain_input_view, instant_of_native_event, retire_view_input, set_text_input_state,
     text_input_state, EditAction,
     ImeInput, InputEvent, InputKind, PendingClick, PendingKey, PendingScroll, PointerInput, TextInputMirror,
 };
+pub use accessibility::{
+    accessibility_enabled, accessibility_tree, accessibility_wanted, enable_accessibility, push_accessibility_action,
+    accessibility_tree_now, retire_accessibility, set_accessibility_source, set_accessibility_tree,
+    set_accessibility_window, AccessibilitySource, ANSWER_WAIT,
+};
+/// The snapshot types the view answers from (CH3.A8), for the app.
+pub use rustkit_a11y::{AxAction, AxChecked, AxNode, AxRect, AxSnapshot, Role as AxRole};
 pub use chord_wait::CHORD_ANSWER_TIMEOUT;
 pub use region::{compose_region, region_contains, FrameRegion, RegionRect};
 

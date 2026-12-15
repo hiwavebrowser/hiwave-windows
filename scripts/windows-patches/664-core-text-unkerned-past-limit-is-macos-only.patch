@@ -1,0 +1,21 @@
+Windows: rustkit-layout word_shape_cache_tests::a_run_longer_than_core_text_kerns_is_shaped_whole
+asserts that a run past 10,240 units is NOT kerned ("Core Text does not kern it"). That is a Core Text
+property; on Windows the whole run is kerned at any length (left 6.265 kerned against right 7.230
+unkerned, found by the refresh #25 gate). The composed-at-the-limit and shaped-whole-past-it
+assertions above still run; only the last advance comparison is macOS-only here.
+
+Remove this patch if upstream gates the assertion on the platform.
+
+diff --git a/crates/rustkit-layout/src/word_shape_cache_tests.rs b/crates/rustkit-layout/src/word_shape_cache_tests.rs
+index 5b761b12..8740c0bf 100644
+--- a/crates/rustkit-layout/src/word_shape_cache_tests.rs
++++ b/crates/rustkit-layout/src/word_shape_cache_tests.rs
+@@ -549,6 +549,8 @@ fn a_run_longer_than_core_text_kerns_is_shaped_whole() {
+             .is_none(),
+         "a run of 10,241 units is shaped whole"
+     );
++    // Windows: DirectWrite-side shaping kerns the whole run at any length; only Core Text stops.
++    #[cfg(not(windows))]
+     assert_eq!(
+         whole(&past).glyphs[0].advance,
+         whole("1").glyphs[0].advance,

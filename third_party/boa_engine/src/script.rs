@@ -116,6 +116,57 @@ impl Script {
         })
     }
 
+    /// HIWAVE PATCH (bindings-parse-once): [`Script::parse`] for an embedder's own source that
+    /// many realms of this context install (a browser's bindings). The first call parses `text`
+    /// and keeps the tree from before the scope analysis; every call analyses a fresh clone of it
+    /// against the current realm's scope, so the script belongs to that realm alone, exactly as
+    /// `parse` would have made it. Returns the script and whether `text` was parsed (`false` when
+    /// the kept tree was used).
+    ///
+    /// Only for embedder sources: the context keeps every distinct `text` for its life, so only
+    /// texts fixed at build time may come here (rustkit-js's `install_with_host` and
+    /// `install_script` take `&'static str`), never one that carries a call's arguments.
+    ///
+    /// The kept tree is keyed by `text` alone: a later call with the same text under another
+    /// strictness or `path` reuses the first parse (its strictness, its path in the tree, its
+    /// parser identifier). The bindings install each text once per realm, the same way every time.
+    ///
+    /// # Errors
+    ///
+    /// As [`Script::parse`].
+    pub fn parse_shared(text: &str, path: &Path, context: &mut Context) -> JsResult<(Self, bool)> {
+        let _native_entry = crate::native_stack::Entry::new(context.vm.runtime_limits.native_stack_budget()); // HIWAVE PATCH (native recursion)
+        let parsed = !context.shared_scripts.contains_key(text);
+        if parsed {
+            let mut parser = Parser::new(Source::from_bytes(text).with_path(path));
+            parser.set_identifier(context.next_parser_identifier());
+            if context.is_strict() {
+                parser.set_strict();
+            }
+            let raw = parser.parse_script_unanalyzed(context.interner_mut())?;
+            context.shared_scripts.insert(text.into(), raw);
+        }
+        let (mut code, source) = context.shared_scripts.get(text).cloned().expect("kept above");
+        let scope = context.realm().scope().clone();
+        boa_parser::parser::analyze_script_scope(&mut code, &scope, context.interner())?;
+        if !context.optimizer_options().is_empty() {
+            context.optimize_statement_list(code.statements_mut());
+        }
+        Ok((
+            Self {
+                inner: Gc::new(Inner {
+                    realm: context.realm().clone(),
+                    phase: GcRefCell::new(ScriptPhase::Ast(code)),
+                    source_text: SourceText::new(source),
+                    loaded_modules: GcRefCell::default(),
+                    host_defined: HostDefined::default(),
+                    path: Some(path.to_path_buf()),
+                }),
+            },
+            parsed,
+        ))
+    }
+
     /// Compiles the codeblock of this script.
     ///
     /// This is a no-op if this has been called previously.

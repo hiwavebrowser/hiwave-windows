@@ -17,7 +17,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 pub struct GlyphKey {
     pub codepoint: char,
     pub font_family: String,
-    pub font_size: u32, // Fixed-point (size * 10)
+    pub font_size: SizeKey, // `size_key(px)`; `size_px` reads it back
     pub font_weight: u16,
     pub font_style: u8, // 0 = normal, 1 = italic
     /// Horizontal subpixel phase, `0..SUBPIXEL_QUANTIZE`.
@@ -168,7 +168,7 @@ mod windows_paint_tests {
             cluster: None,
             codepoint: '\u{2699}',
             font_family: WINDOWS_TEXT_SYMBOL_FAMILY.to_string(),
-            font_size: 140,
+            font_size: size_key(14.0),
             font_weight: 400,
             font_style: 0,
             subpixel_phase: 0,
@@ -205,7 +205,7 @@ pub struct RunGlyphKey {
     /// `rustkit_layout::FaceIdentity::id`.
     pub face: u64,
     pub glyph_id: u16,
-    pub font_size: u32, // Fixed-point (size * 10), as `GlyphKey`
+    pub font_size: SizeKey, // `size_key(px)`, as `GlyphKey`
     /// As `GlyphKey::subpixel_phase`.
     pub subpixel_phase: u8,
     /// As [`GlyphKey::coverage`].
@@ -328,10 +328,102 @@ pub fn apply_mask_preblend(bitmap: &mut [u8], coverage: u8) {
     }
 }
 
+/// A font size in px as a glyph key holds it (`GlyphKey::font_size`,
+/// `RunGlyphKey::font_size`): fixed point, thousandths of a px, rounded
+/// (GLYPHKEY-SIZE-TRUNCATION). Tenths truncated 13.333px, the default text
+/// control size, to 13.3, so every glyph drew 0.25% narrow. Thousandths are
+/// as exact as the f32 for any real size, and a size computed two ways
+/// (13.333333 and 13.333334) is still one key. A resting page makes the
+/// same keys as with tenths; a font-size animation makes a key per frame,
+/// as Skia makes a strike per size, and the atlas bounds the memory (it
+/// starts over when full).
+pub fn size_key(px: f32) -> SizeKey {
+    SizeKey((px * 1000.0).round() as u32)
+}
+
+/// A glyph key's font size, thousandths of a px (`size_key`). Its field is
+/// private: a size reaches a key only through `size_key` or `SizeHistory`,
+/// so a key site writing a raw `(px * 10.0) as u32` does not compile (two
+/// such sites drew text controls at a thousandth of their size, #1752).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SizeKey(u32);
+
+/// Which glyph-key size each text draw of a frame takes (GLYPHKEY-SIZE-
+/// TRUNCATION follow-up). `size_key` holds a size to a thousandth of a px,
+/// so a size that changes every frame (a font-size animation, transition
+/// or script) made new glyphs every frame: on a 2,000-word page whose
+/// size grew each frame, +3.8 ms a frame (median, paired against tenths),
+/// and the atlas filled and the frame was recorded again. While sizes are
+/// changing, a size new this frame is held in tenths, as before: the
+/// glyphs of the last frame's sizes keep hitting. A size drawn in the
+/// previous frame keeps the key it had there while sizes are still
+/// changing (a script animation can draw one size on two frames: it must
+/// not turn exact in the middle), and is exact once a frame passes with no
+/// change. So a page at rest, a first frame and a single capture draw
+/// exactly, and an animation's final size is exact on the second frame
+/// after it settles. Sizes, not elements: text whose size is not changing
+/// keeps its exact key beside an animating element.
+#[derive(Default)]
+pub struct SizeHistory {
+    /// Sizes (f32 bits) drawn in the previous frame and in this one, with
+    /// the glyph-key size each took.
+    prev: std::collections::HashMap<u32, SizeKey>,
+    cur: std::collections::HashMap<u32, SizeKey>,
+    /// Whether the previous frame drew a size the one before it had not.
+    prev_changed: bool,
+    cur_changed: bool,
+}
+
+impl SizeHistory {
+    /// CAPTURE-EXACT-GLYPHS: forget the frames drawn so far, so the next
+    /// one is a first frame and draws every size exact. A parity capture
+    /// is compared with Chrome, whatever the live frames before it did.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A frame starts: this frame's sizes become the previous frame's.
+    pub fn begin_frame(&mut self) {
+        self.prev_changed = std::mem::take(&mut self.cur_changed);
+        self.prev = std::mem::take(&mut self.cur);
+    }
+
+    /// The glyph-key size (`size_key` units) for text drawn at `px` in this
+    /// frame: exact, or tenths for a size new to a frame while sizes change.
+    pub fn key(&mut self, px: f32) -> SizeKey {
+        let bits = px.to_bits();
+        if let Some(&key) = self.cur.get(&bits) {
+            return key;
+        }
+        let key = match self.prev.get(&bits) {
+            // Drawn last frame: its key holds while sizes change.
+            Some(&last) if self.prev_changed => last,
+            Some(_) => size_key(px),
+            None => {
+                if !self.prev.is_empty() {
+                    self.cur_changed = true;
+                }
+                if self.prev_changed {
+                    size_key((px * 10.0).trunc() / 10.0)
+                } else {
+                    size_key(px)
+                }
+            }
+        };
+        self.cur.insert(bits, key);
+        key
+    }
+}
+
+/// The px size a glyph key's `font_size` (`size_key`) rasterizes at.
+pub fn size_px(key: SizeKey) -> f32 {
+    key.0 as f32 / 1000.0
+}
+
 impl RunGlyphKey {
     /// The size this key's bitmap is rasterized at.
     pub fn raster_size(&self) -> f32 {
-        self.font_size as f32 / 10.0
+        size_px(self.font_size)
     }
 }
 
@@ -802,6 +894,35 @@ impl GlyphCache {
         rasterizer.rasterize_with_face(key.codepoint, face)
     }
 
+    /// The advance the atlas files for `key` (CARET-ONE-RUN): the face
+    /// resolved as `resolve_face` resolves it and the advance of the raster
+    /// `raster_for` makes, with no atlas and no GPU, memoised per thread.
+    /// `None` where the atlas has no glyph either (the caller owes the same
+    /// fallback advance paint does).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn raster_advance(key: &GlyphKey) -> Option<f32> {
+        thread_local! {
+            static MEMO: std::cell::RefCell<HashMap<GlyphKey, Option<f32>>> = std::cell::RefCell::new(HashMap::new());
+        }
+        if let Some(hit) = MEMO.with(|m| m.borrow().get(key).copied()) {
+            return hit;
+        }
+        let face = match key.face {
+            FaceKey::Recorded(face) => face,
+            FaceKey::Auto(variation) => Self::rasterizer_for(key).select_face(key.codepoint, variation),
+        };
+        let filed = GlyphKey { face: FaceKey::Recorded(face), ..key.clone() };
+        let advance = Self::raster_for(&filed, face).map(|raster| raster.advance());
+        MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() > 8192 {
+                m.clear();
+            }
+            m.insert(key.clone(), advance);
+        });
+        advance
+    }
+
     /// The rasterizer for the key's own font (the primary face).
     #[cfg(target_os = "macos")]
     fn rasterizer_for(key: &GlyphKey) -> rustkit_text::macos::GlyphRasterizer {
@@ -812,7 +933,7 @@ impl GlyphCache {
         };
         rustkit_text::macos::GlyphRasterizer::with_style(
             family,
-            key.font_size as f32 / 10.0,
+            size_px(key.font_size),
             key.font_weight,
             key.font_style == 1,
         )
@@ -837,7 +958,7 @@ impl GlyphCache {
         }
 
         #[cfg(windows)]
-        let raster = rasterize_glyph_directwrite_color(key, key.font_size as f32 / 10.0);
+        let raster = rasterize_glyph_directwrite_color(key, size_px(key.font_size));
         #[cfg(not(any(target_os = "macos", windows)))]
         let raster: Option<(Vec<u8>, u32, u32, f32, f32, f32)> = None;
 
@@ -959,7 +1080,7 @@ impl GlyphCache {
         queue: &wgpu::Queue,
         key: &GlyphKey,
     ) -> Option<GlyphEntry> {
-        let font_size = key.font_size as f32 / 10.0;
+        let font_size = size_px(key.font_size);
 
         #[cfg(windows)]
         let raster_result = {
@@ -1068,7 +1189,7 @@ impl GlyphCache {
             }
             eprintln!(
                 "PAINT0 atlas cp={:?} fs={} w={} h={} bearing_x={} bearing_y={} advance={} hash={:016x}",
-                key.codepoint, key.font_size, glyph_width, glyph_height, bearing_x, bearing_y, advance, hash
+                key.codepoint, size_px(key.font_size), glyph_width, glyph_height, bearing_x, bearing_y, advance, hash
             );
         }
 
@@ -1303,6 +1424,9 @@ unsafe fn directwrite_face_for(factory: &IDWriteFactory, key: &GlyphKey) -> Opti
         let style = if key.font_style == 1 { rustkit_css::FontStyle::Italic } else { rustkit_css::FontStyle::Normal };
         // A recorded text fallback is the SYSTEM face layout measured (Segoe UI Symbol from the
         // system collection): never a document's web face of that name.
+        // The face is chosen for the glyph's own character, as layout chose it for the run's first one
+        // (R1 HOLD 6292996167, #1738).
+        let _probe = rustkit_text::webfonts::ProbeScope::for_text(key.codepoint.encode_utf8(&mut [0u8; 4]));
         let resolved = if system_face_only(key) {
             None
         } else {
@@ -1444,7 +1568,7 @@ pub(crate) fn rasterize_char_for_test(
         cluster: None,
         codepoint: c,
         font_family: family.to_string(),
-        font_size: (size * 10.0) as u32,
+        font_size: size_key(size),
         font_weight: weight,
         font_style: 0,
         subpixel_phase: 0,
@@ -1747,7 +1871,7 @@ mod tests {
             cluster: None,
             codepoint: 'a',
             font_family: "Helvetica".to_string(),
-            font_size: 160,
+            font_size: size_key(16.0),
             font_weight: 400,
             font_style: 0,
             subpixel_phase: phase,
@@ -1755,6 +1879,68 @@ mod tests {
             coverage: 0,
             face: FaceKey::default(),
         }
+    }
+
+    /// A size at rest is exact from the first frame; sizes that change
+    /// frame after frame are held in tenths from the second changing frame,
+    /// and a size that settles is exact again on the frame after.
+    #[test]
+    fn a_changing_size_is_held_in_tenths_and_a_resting_one_is_exact() {
+        let mut h = SizeHistory::default();
+        h.begin_frame();
+        assert_eq!(h.key(13.333), size_key(13.333), "a first frame draws exactly");
+        h.begin_frame();
+        assert_eq!(h.key(13.333), size_key(13.333), "at rest");
+        // An animation: a new size each frame, beside the resting text.
+        h.begin_frame();
+        assert_eq!(h.key(16.05), size_key(16.05), "one change is not yet churn");
+        assert_eq!(h.key(13.333), size_key(13.333));
+        h.begin_frame();
+        assert_eq!(h.key(16.17), size_key(16.1), "changing: tenths");
+        assert_eq!(h.key(13.333), size_key(13.333), "the resting text stays exact");
+        h.begin_frame();
+        assert_eq!(h.key(24.0), size_key(24.0), "24 is exact in tenths too");
+        // A size drawn on two frames in a row while sizes still change
+        // keeps its tenths key: no exact glyphs in mid-animation.
+        h.begin_frame();
+        assert_eq!(h.key(23.777), size_key(23.7), "the last changing frame");
+        h.begin_frame();
+        assert_eq!(h.key(23.777), size_key(23.7), "repeated while changing");
+        // Settled: exact once a frame passes with no new size.
+        h.begin_frame();
+        assert_eq!(h.key(23.777), size_key(23.777), "settled: exact");
+        assert_eq!(h.key(13.333), size_key(13.333));
+    }
+
+    /// GLYPHKEY-SIZE-TRUNCATION: a key holds its font size closely enough
+    /// to rasterize at it. Tenths truncated 13.333px (the default text
+    /// control size) to 13.3: every glyph 0.25% narrow, and a 60-character
+    /// line of raster advances 0.95px short of Chrome's. Chrome for Testing
+    /// 148.0.7778.216, `font-kerning: none` (the raster advances are
+    /// unkerned): 382.3438 in Arial and in Helvetica at 13.333px.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_glyph_key_rasterizes_at_its_exact_font_size() {
+        const LINE: &str = "quick brown fox jumps over the lazy dog 0123456789 WiWi abcd";
+        let mut wrong = Vec::new();
+        for (family, size, chrome) in [("Arial", 13.333f32, 382.3438f32), ("Helvetica", 13.333, 382.3438)] {
+            let width: f32 = LINE
+                .chars()
+                .map(|ch| {
+                    let key = GlyphKey {
+                        codepoint: ch,
+                        font_family: family.to_string(),
+                        font_size: size_key(size),
+                        ..key_at(0)
+                    };
+                    GlyphCache::raster_for(&key, rustkit_text::GlyphFace::Primary).map_or(0.0, |r| r.advance())
+                })
+                .sum();
+            if (width - chrome).abs() > 0.1 {
+                wrong.push(format!("{family} {size}px: {width:.4}, Chrome {chrome:.4}"));
+            }
+        }
+        assert!(wrong.is_empty(), "raster advances off Chrome's:\n{}", wrong.join("\n"));
     }
 
     #[test]
@@ -1767,6 +1953,7 @@ mod tests {
             weight: 400,
             italic: false,
             data: Arc::new(bytes.to_vec()),
+            unicode_range: Vec::new(),
         };
         let key = || GlyphKey {
             cluster: None,
@@ -1899,7 +2086,7 @@ mod tests {
             subpixel_phase: 0,
             codepoint: 'A',
             font_family: "Arial".to_string(),
-            font_size: 160,
+            font_size: size_key(16.0),
             font_weight: 400,
             font_style: 0,
             web_face: 0,
@@ -1912,7 +2099,7 @@ mod tests {
             subpixel_phase: 0,
             codepoint: 'A',
             font_family: "Arial".to_string(),
-            font_size: 160,
+            font_size: size_key(16.0),
             font_weight: 400,
             font_style: 0,
             web_face: 0,
@@ -1930,7 +2117,7 @@ mod tests {
             subpixel_phase: 0,
             codepoint: 'A',
             font_family: "Arial".to_string(),
-            font_size: 160,
+            font_size: size_key(16.0),
             font_weight: 400,
             font_style: 0,
             web_face: 0,
@@ -1943,7 +2130,7 @@ mod tests {
             subpixel_phase: 0,
             codepoint: 'B',
             font_family: "Arial".to_string(),
-            font_size: 160,
+            font_size: size_key(16.0),
             font_weight: 400,
             font_style: 0,
             web_face: 0,

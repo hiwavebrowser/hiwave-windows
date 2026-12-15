@@ -221,9 +221,11 @@ fn the_root_scrollbar_paints_at_the_viewport_edge() {
     let thumb_in = |engine: &Engine| -> Vec<Rect> {
         let commit = engine.latest_commit(view).expect("commit");
         let list = commit.list.as_ref().expect("list");
+        assert!(std::sync::Arc::ptr_eq(list, engine.views[&view].display_list.as_ref().unwrap()),
+            "the root thumb must not copy the page's list");
         let mut fixed = false;
         let mut found = Vec::new();
-        for command in &list.commands {
+        for command in commit.root_scrollbar.as_deref().expect("root scrollbar") {
             match command {
                 DisplayCommand::PushViewportFixed => fixed = true,
                 DisplayCommand::PopViewportFixed => fixed = false,
@@ -240,6 +242,13 @@ fn the_root_scrollbar_paints_at_the_viewport_edge() {
     let got = thumb_in(&engine);
     assert_eq!(got.len(), 1, "{got:?}");
     assert_rect(got[0], (794.0, 150.0, 6.0, 150.0));
+    let (width, _, rgba) = engine.frame_rgba(view).unwrap();
+    let pixel = |y: usize| {
+        let at = (y * width as usize + 797) * 4;
+        &rgba[at..at + 3]
+    };
+    assert_eq!(pixel(200), &[136, 136, 136], "the renderer drew the overlay");
+    assert_ne!(pixel(50), pixel(200), "the old thumb was cleared");
 }
 
 #[test]

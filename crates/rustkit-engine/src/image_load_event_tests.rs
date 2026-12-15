@@ -288,6 +288,18 @@ fn an_image_given_its_src_after_the_load_hears_load() {
     }
 }
 
+#[test]
+fn a_scroll_and_an_image_write_in_one_animation_frame_still_fetch_the_image() {
+    let mut page = load("<img id=a><div style='height:2000px'></div>", vec![a("/a.png")], Mode::App, 5_000);
+    page.run("requestAnimationFrame(function() { scrollTo(0,100); });0");
+    page.settle();
+    assert_eq!(page.engine.views[&page.view].scroll_offset.1, 100.0);
+    page.run("requestAnimationFrame(function() { scrollTo(0,200); watch($('a'),'a'); $('a').src='/a.png'; });0");
+    page.settle();
+    assert_eq!(page.engine.views[&page.view].scroll_offset.1, 200.0);
+    assert_eq!(page.log(), "DCL | winload | a.load{true,40,30,/a.png}");
+}
+
 /// An image a script adds after the load.
 #[test]
 fn an_image_added_after_the_load_hears_load() {
@@ -576,6 +588,57 @@ fn the_detached_list_is_pruned_after_a_give_up() {
 /// same E54b rule as one in the document, so `new Image()` with a `srcset` at DPR 2 fetches the 2x
 /// candidate and never the 1x (detached_img_elements goes through pick_image_source with the
 /// view's Env, not the old first-candidate pick).
+/// HTML 4.8.4.3.5 (update the image data): a `src` that is empty or only spaces names no image,
+/// so the element hears `error`, whether the parser set it or script did, in the document or out,
+/// and also after an earlier image loaded. An `<img>` with no `src` hears nothing.
+/// Chrome for Testing 148.0.7778.216 (probe `_bin/mm/shadowimg/empty.html`):
+/// `after.error|after.load|attached.error|new.error:false:true:true:0|parsed.error|spaces.error`,
+/// `parsed.complete=true`.
+#[test]
+fn an_empty_src_hears_error() {
+    let mut page = load(
+        "<img id=parsed src=''><img id=spaces src='  '><img id=nosrc>\
+         <script>watch($('parsed'),'parsed');watch($('spaces'),'spaces');watch($('nosrc'),'nosrc');</script>",
+        vec![a("/a.png")],
+        Mode::App,
+        5_000,
+    );
+    page.run(
+        "(function(){var p=watch(new Image(),'new');p.src='';})();\
+         (function(){var p=watch(document.createElement('img'),'attached');document.body.appendChild(p);p.src='';})();\
+         (function(){var p=watch(new Image(),'bad');p.src='http://[';})();\
+         (function(){var p=new Image();p.addEventListener('error',function(){ev('after.error',p)});\
+         p.addEventListener('load',function(){ev('after.load');p.src=''});p.src='/a.png';})();0",
+    );
+    page.settle();
+    let log = page.log();
+    for heard in ["parsed.error{true,0,0,}", "spaces.error{true,0,0,}", "new.error{true,0,0,}", "attached.error{true,0,0,}", "after.load", "after.error{true,0,0,}", "bad.error{true,0,0,http://[}"] {
+        assert!(log.contains(heard), "no {heard}: {log}");
+    }
+    assert!(!log.contains("nosrc"), "{log}");
+    assert!(!log.contains(".load{"), "{log}");
+    assert_eq!(page.run("String([$('parsed').complete, $('nosrc').complete])"), "true,true");
+}
+
+/// IMG-EMPTY-SRC (R1, Pollux): an empty `src`'s `error` that the turn budget leaves for the next
+/// turn is still heard there, once per element, as a failed image's is
+/// (`image_handlers_past_the_turn_budget_wait_for_the_next_turn`).
+#[test]
+fn an_empty_src_error_past_the_turn_budget_waits_for_the_next_turn() {
+    let config = EngineConfig { post_load_requests_live: true, live_turn_budget_ms: 60, ..EngineConfig::default() };
+    let mut page = load_with("<div id=box></div>", vec![a("/a.png")], config);
+    page.run(
+        "for(var k=0;k<6;k++){var i=document.createElement('img');i.onerror=function(){\
+         var t=Date.now(),n=0;while(Date.now()-t<40&&n<200000)n++;ev('slow');};i.src='';$('box').appendChild(i);}0",
+    );
+    let turn = runtime().block_on(page.engine.pump_live(page.view, 16));
+    let first = page.log().matches("slow").count();
+    assert!((1..6).contains(&first), "the first turn fired some and left some: {first}");
+    assert_eq!(turn.next_timer_ms, Some(0), "the rest are due at once");
+    page.settle();
+    assert_eq!(page.log().matches("slow").count(), 6, "{}", page.log());
+}
+
 #[test]
 fn a_detached_image_picks_its_srcset_candidate_for_the_dpr() {
     let config = EngineConfig { device_pixel_ratio: 2.0, subresource_budget_ms: 5_000, ..EngineConfig::default() };
@@ -584,4 +647,102 @@ fn a_detached_image_picks_its_srcset_candidate_for_the_dpr() {
     page.settle();
     assert_eq!(page.server.served("/two.png").len(), 1, "the 2x candidate is fetched at DPR 2");
     assert!(page.server.served("/one.png").is_empty(), "and the 1x one is not");
+}
+
+/// DOM-NODE-TABLE: an image script no longer holds, whose load is still out, hears `load`: a
+/// pending load keeps its element (Chrome 148: `unheld.load{true,40,30,/a.png?delay=200}`,
+/// with `gc()` between turns; tools/parity_oracle/node_table_release_log.mjs). The preloader
+/// and the tracking pixel are written this way. A collection is forced between the turns.
+#[test]
+fn an_image_nothing_holds_hears_load_while_its_load_is_out() {
+    let mut page = load("<p>x</p>", vec![a("/a.png?delay=200")], Mode::App, 5_000);
+    page.run("(function(){var p=new Image();p.onload=function(){ev('unheld.load',p)};p.src='/a.png?delay=200';})();0");
+    let rt = runtime();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let turn = rt.block_on(page.engine.pump_live(page.view, 16));
+        boa_gc::force_collect();
+        if turn.in_flight == 0 && !turn.yielded_for_frame && page.log().contains("unheld") {
+            break;
+        }
+    }
+    assert!(page.log().contains("unheld.load{true,40,30,/a.png?delay=200}"), "{}", page.log());
+}
+
+/// DOM-NODE-TABLE (R1 delta, Pollux): an unheld image whose `src` names nothing loadable (cleared,
+/// empty, or no URL) has no load out, so nothing keeps it: the sweeps and collections free it.
+/// Before the fix its id stayed in the engine's detached list (only a load, an error or a give-up
+/// took it out), the list kept it busy, and its handle kept it alive: a cycle that never ended.
+#[test]
+fn an_unheld_image_with_nothing_to_load_is_freed() {
+    let mut page = load("<p>x</p>", vec![a("/a.png?delay=200")], Mode::App, 5_000);
+    let rt = runtime();
+    let live = |page: &Page| page.engine.views[&page.view].document.as_ref().expect("document").live_node_count();
+    let turns = |page: &mut Page, n: usize| {
+        for _ in 0..n {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = rt.block_on(page.engine.pump_live(page.view, 16));
+            boa_gc::force_collect();
+        }
+    };
+    turns(&mut page, 3);
+    let before = live(&page);
+    page.run(
+        "(function(){var p=new Image();p.src='/a.png?delay=200';p.removeAttribute('src');})();\
+         (function(){var p=new Image();p.src='';})();\
+         (function(){var p=new Image();p.src='http://[';})();0",
+    );
+    turns(&mut page, 8);
+    assert!(live(&page) <= before, "{} nodes live, {before} before the images", live(&page));
+}
+
+/// DOM-NODE-TABLE (R1 delta, Pollux): an image in the shadow tree of a detached host nothing
+/// holds, with its load out, hears `load`. The sweep takes the host as the tree's root, so the
+/// pending-load check must climb from the image through the shadow root to its host.
+/// Chrome for Testing 148.0.7778.216: `shadow.load` (probe `_bin/mm/shadowimg/p.html`).
+#[test]
+fn an_image_in_an_unheld_shadow_tree_hears_load_while_its_load_is_out() {
+    let mut page = load("<p>x</p>", vec![a("/a.png?delay=200")], Mode::App, 5_000);
+    let rt = runtime();
+    page.run(
+        "(function(){var h=document.createElement('div');var s=h.attachShadow({mode:'open'});\
+         var i=document.createElement('img');i.onload=function(){ev('shadow.load',i)};s.appendChild(i);\
+         i.src='/a.png?delay=200';})();0",
+    );
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < end && !page.log().contains("shadow") {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = rt.block_on(page.engine.pump_live(page.view, 16));
+        boa_gc::force_collect();
+    }
+    assert!(page.log().contains("shadow.load{true,40,30,/a.png?delay=200}"), "{}", page.log());
+}
+
+/// DOM-NODE-TABLE: the pending activity that keeps an unheld image ends with its load: once it has
+/// heard `load`, nothing holds it, and the next sweeps and collections free it. (The image above
+/// is kept by the engine's list of detached images with a load out; an entry leaves that list when
+/// its image hears, so the keep must not outlive it.)
+#[test]
+fn an_unheld_image_is_freed_once_its_load_is_done() {
+    let mut page = load("<p>x</p>", vec![a("/a.png?delay=200")], Mode::App, 5_000);
+    let rt = runtime();
+    let live = |page: &Page| page.engine.views[&page.view].document.as_ref().expect("document").live_node_count();
+    let turns = |page: &mut Page, n: usize| {
+        for _ in 0..n {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = rt.block_on(page.engine.pump_live(page.view, 16));
+            boa_gc::force_collect();
+        }
+    };
+    turns(&mut page, 3);
+    let before = live(&page);
+    page.run("(function(){var p=new Image();p.onload=function(){ev('unheld.load',p)};p.src='/a.png?delay=200';})();0");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < end && !page.log().contains("unheld") {
+        turns(&mut page, 1);
+    }
+    assert!(page.log().contains("unheld.load"), "{}", page.log());
+    turns(&mut page, 5);
+    assert!(live(&page) <= before, "{} nodes live after the load, {before} before the image", live(&page));
 }

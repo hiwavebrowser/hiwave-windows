@@ -972,6 +972,10 @@ fn interpolate_tracks(
 /// list it expands to, different lengths) is not interpolable, so no
 /// transition starts (Chrome 148).
 fn interpolate_grid_template(a: &GridTemplate, b: &GridTemplate, t: f32) -> Option<GridTemplate> {
+    // `subgrid` has no tracks to interpolate.
+    if a.subgrid.is_some() || b.subgrid.is_some() {
+        return None;
+    }
     let tracks = interpolate_tracks(&a.tracks, &b.tracks, t)?;
     if a.repeats.len() != b.repeats.len() {
         return None;
@@ -1010,6 +1014,7 @@ fn interpolate_grid_template(a: &GridTemplate, b: &GridTemplate, t: f32) -> Opti
         tracks,
         repeats,
         final_line_names: flip(&a.final_line_names, &b.final_line_names, t),
+        subgrid: None,
     })
 }
 
@@ -1427,6 +1432,12 @@ impl Animations {
     /// Whether a transition or an animation is moving: a build must then
     /// walk the DOM, since a kept box tree would carry the overlaid value
     /// of one frame. (A paused or filled animation holds its value.)
+    /// Whether any CSS animation is on record, moving or not (one waiting out its delay is not
+    /// moving, and starts on the clock alone).
+    pub(crate) fn has_css_animations(&self) -> bool {
+        !self.css.is_empty()
+    }
+
     pub(crate) fn running(&self) -> bool {
         !self.transitions.is_empty() || self.css.iter().any(CssAnimation::moving)
     }
@@ -2033,6 +2044,8 @@ pub(crate) fn is_paint_prop(index: usize) -> bool {
             | "border-bottom-color"
             | "border-left-color"
             | "outline-color"
+            // Tile size only: the layer is placed and drawn from the box, which does not move.
+            | "background-size"
             // Ink only: a shadow adds to no box and no overflow layout reads.
             | "box-shadow"
     )

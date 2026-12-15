@@ -33,6 +33,9 @@ impl Equivalent<MapKey> for JsValue {
     }
 }
 
+/// HIWAVE PATCH (map-delete): the fewest empty entries a map or set compacts.
+pub(crate) const COMPACT_MIN_EMPTY: usize = 16;
+
 /// A structure wrapping `indexmap::IndexMap`.
 #[derive(Clone, Finalize, JsData)]
 pub struct OrderedMap<V> {
@@ -126,22 +129,39 @@ impl<V> OrderedMap<V> {
     /// Remove the key-value pair equivalent to `key` and return
     /// its value.
     ///
-    /// Like `Vec::remove`, the pair is removed by shifting all of the
-    /// elements that follow it, preserving their relative order.
-    /// **This perturbs the index of all of those elements!**
+    /// HIWAVE PATCH (map-delete): the pair is replaced in place by an empty
+    /// entry (an empty entry is appended, then swapped into the key's slot),
+    /// so no later entry moves and the order is kept. Upstream did this only
+    /// while the map was locked and otherwise `shift_remove`d, which moves
+    /// every later entry: N deletes cost O(N^2). Empty entries are dropped
+    /// when they reach half the table and nothing iterates the map
+    /// (`compact_if_sparse`), so a delete is O(1) amortised.
     ///
     /// Return `None` if `key` is not in map.
     ///
-    /// Computes in **O(n)** time (average).
+    /// Computes in **O(1)** time (amortised average).
     pub fn remove(&mut self, key: &JsValue) -> Option<V> {
-        if self.lock == 0 {
-            self.map.shift_remove(key).flatten()
-        } else if self.map.contains_key(key) {
-            self.map.insert(MapKey::Empty(self.empty_count), None);
-            self.empty_count += 1;
-            self.map.swap_remove(key).flatten()
-        } else {
-            None
+        if !self.map.contains_key(key) {
+            return None;
+        }
+        self.map.insert(MapKey::Empty(self.empty_count), None);
+        self.empty_count += 1;
+        let removed = self.map.swap_remove(key).flatten();
+        self.compact_if_sparse();
+        removed
+    }
+
+    /// HIWAVE PATCH (map-delete): drops the empty entries once they are at
+    /// least half the table, only while nothing iterates the map by index
+    /// (lock 0). At least [`COMPACT_MIN_EMPTY`] of them, so a small map is
+    /// not compacted on every delete.
+    fn compact_if_sparse(&mut self) {
+        if self.lock == 0
+            && self.empty_count >= COMPACT_MIN_EMPTY
+            && self.empty_count * 2 >= self.map.len()
+        {
+            self.map.retain(|k, _| matches!(k, MapKey::Key(_)));
+            self.empty_count = 0;
         }
     }
 
@@ -204,7 +224,8 @@ impl<V> OrderedMap<V> {
     /// Decreases the lock counter and, if 0, removes all empty entries.
     pub(crate) fn unlock(&mut self) {
         self.lock -= 1;
-        if self.lock == 0 {
+        // HIWAVE PATCH (map-delete): skip the O(n) pass when there is nothing to drop.
+        if self.lock == 0 && self.empty_count > 0 {
             self.map.retain(|k, _| matches!(k, MapKey::Key(_)));
             self.empty_count = 0;
         }

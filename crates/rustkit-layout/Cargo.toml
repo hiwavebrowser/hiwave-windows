@@ -11,12 +11,19 @@ license = "AGPL-3.0-or-later"
 rustkit-dom = { path = "../rustkit-dom" }
 rustkit-css = { path = "../rustkit-css" }
 rustkit-text = { path = "../rustkit-text" }
+unicode-segmentation = "1.10"
 
 # Error handling
 thiserror = "1.0"
 
 # Tracing
 tracing = "0.1"
+
+# HASHER-SWAP: rustc-hash (FxHashMap) for maps keyed by engine-made values; foldhash's seeded
+# fast hasher for maps and fingerprints whose keys a page controls (text, font family, CSS
+# values). Both were already in Cargo.lock and THIRD_PARTY_NOTICES.
+rustc-hash = "2"
+foldhash = "0.2"
 
 # Text shaping on Windows via DirectWrite (through rustkit-text)
 

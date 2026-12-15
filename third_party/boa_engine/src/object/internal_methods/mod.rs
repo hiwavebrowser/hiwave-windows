@@ -28,6 +28,13 @@ pub(crate) mod string;
 pub(crate) struct InternalMethodPropertyContext<'ctx> {
     context: &'ctx mut Context,
     slot: Slot,
+    /// HIWAVE PATCH (ic-proto-chain): prototype links `ordinary_get` followed to find the slot.
+    /// Two or more is a slot `set_not_cacheable_if_already_prototype` refuses for the ordinary
+    /// caches; `GetPropertyByName` may still cache it under a `ChainGuard` (`deep_steps`).
+    proto_steps: u8,
+    /// HIWAVE PATCH (ic-proto-chain): something other than the depth made the lookup not cacheable
+    /// (a Proxy trap, an array's `length`): see `set_not_cacheable`.
+    blocked: bool,
 }
 
 impl<'ctx> InternalMethodPropertyContext<'ctx> {
@@ -36,6 +43,8 @@ impl<'ctx> InternalMethodPropertyContext<'ctx> {
         Self {
             context,
             slot: Slot::new(),
+            proto_steps: 0,
+            blocked: false,
         }
     }
 
@@ -43,6 +52,25 @@ impl<'ctx> InternalMethodPropertyContext<'ctx> {
     #[inline]
     pub(crate) fn slot(&mut self) -> &mut Slot {
         &mut self.slot
+    }
+
+    /// HIWAVE PATCH (ic-proto-chain): the slot may not be cached at all, whatever its depth. Every
+    /// writer of `NOT_CACHEABLE` on the [[Get]] path other than the depth rule goes through here.
+    #[inline]
+    pub(crate) fn set_not_cacheable(&mut self) {
+        self.slot.attributes |= SlotAttributes::NOT_CACHEABLE;
+        self.blocked = true;
+    }
+
+    /// HIWAVE PATCH (ic-proto-chain): the prototype links to the slot, when the only reason it is
+    /// not cacheable is that it is two or more of them up (found, and nothing else refused it).
+    #[inline]
+    pub(crate) fn deep_steps(&self) -> Option<u8> {
+        (self.proto_steps >= 2
+            && !self.blocked
+            && self.slot.attributes.contains(SlotAttributes::FOUND)
+            && self.slot.attributes.contains(SlotAttributes::PROTOTYPE))
+        .then_some(self.proto_steps)
     }
 }
 
@@ -723,6 +751,8 @@ pub(crate) fn ordinary_get(
             if let Some(parent) = obj.__get_prototype_of__(context)? {
                 context.slot().set_not_cacheable_if_already_prototype();
                 context.slot().attributes |= SlotAttributes::PROTOTYPE;
+                // HIWAVE PATCH (ic-proto-chain)
+                context.proto_steps = context.proto_steps.saturating_add(1);
 
                 // c. Return ? parent.[[Get]](P, Receiver).
                 parent.__get__(key, receiver, context)
@@ -776,6 +806,8 @@ pub(crate) fn ordinary_try_get(
             if let Some(parent) = obj.__get_prototype_of__(context)? {
                 context.slot().set_not_cacheable_if_already_prototype();
                 context.slot().attributes |= SlotAttributes::PROTOTYPE;
+                // HIWAVE PATCH (ic-proto-chain)
+                context.proto_steps = context.proto_steps.saturating_add(1);
 
                 // c. Return ? parent.[[Get]](P, Receiver).
                 parent.__try_get__(key, receiver, context)

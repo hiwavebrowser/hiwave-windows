@@ -15,7 +15,9 @@ use crate::{
     context::intrinsics::{Intrinsics, StandardConstructor, StandardConstructors},
     error::JsNativeError,
     js_string,
-    object::{CONSTRUCTOR, JsObject, internal_methods::get_prototype_from_constructor},
+    object::{
+        CONSTRUCTOR, IndexedProperties, JsObject, internal_methods::get_prototype_from_constructor,
+    },
     property::Attribute,
     realm::Realm,
     string::{CodePoint, CommonJsStringBuilder, JsStrVariant, StaticJsStrings},
@@ -25,13 +27,16 @@ use crate::{
 use boa_gc::{Finalize, Trace};
 use boa_macros::{js_str, utf16};
 use boa_parser::lexer::regex::RegExpFlags;
-use regress::{Flags, Range, Regex};
+use regress::{Flags, Regex};
 use std::{cell::RefCell, rc::Rc};
+use thin_vec::ThinVec;
 use std::str::FromStr;
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
 mod regexp_string_iterator;
+// HIWAVE PATCH (REGEXP-LEGACY-STATICS): RegExp.lastMatch, $1..$9 and friends.
+mod legacy_statics;
 pub(crate) use regexp_string_iterator::RegExpStringIterator;
 #[cfg(test)]
 mod tests;
@@ -69,32 +74,64 @@ pub fn release_kept_input() {
     drop(kept);
 }
 
+/// The UCS-2 code units of a Latin-1 regexp input: all of `units`, or the range of a kept copy that a
+/// substring of the kept string covers (see `latin1_as_ucs2`).
+struct Ucs2Input {
+    units: Rc<[u16]>,
+    start: usize,
+    len: usize,
+}
+
+impl std::ops::Deref for Ucs2Input {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] {
+        &self.units[self.start..self.start + self.len]
+    }
+}
+
+impl From<Rc<[u16]>> for Ucs2Input {
+    fn from(units: Rc<[u16]>) -> Self {
+        let len = units.len();
+        Self { units, start: 0, len }
+    }
+}
+
 /// The UCS-2 code units of `input`, a Latin-1 string (see `LATIN1_INPUT`).
-fn latin1_as_ucs2(input: &JsString) -> Rc<[u16]> {
+///
+/// HIWAVE PATCH (regex-input-slice): a substring shares its parent's storage, so when `input`'s
+/// Latin-1 bytes lie inside the kept string's, its units are that range of the kept copy (the kept
+/// string holds the storage alive, and Latin-1 to UCS-2 is one unit per byte). A tokenizer that
+/// matches `text.substring(i)` for each token copied the rest of the text per token (JetStream's
+/// WSL lexer, JETSTREAM-WSL-HANG).
+fn latin1_as_ucs2(input: &JsString) -> Ucs2Input {
     const KEEP_FROM: usize = 256;
     const KEEP_UP_TO: usize = 1 << 24;
-    let same_storage = |a: &JsString, b: &JsString| match (a.as_str().variant(), b.as_str().variant()) {
-        (JsStrVariant::Latin1(x), JsStrVariant::Latin1(y)) => x.as_ptr() == y.as_ptr() && x.len() == y.len(),
-        _ => false,
+    // Where `inner`'s Latin-1 bytes start inside `outer`'s, if they lie inside them.
+    let offset_in = |outer: &JsString, inner: &JsString| match (outer.as_str().variant(), inner.as_str().variant()) {
+        (JsStrVariant::Latin1(x), JsStrVariant::Latin1(y)) => {
+            let (xs, ys) = (x.as_ptr() as usize, y.as_ptr() as usize);
+            (ys >= xs && ys + y.len() <= xs + x.len()).then(|| ys - xs)
+        }
+        _ => None,
     };
     if input.len() < KEEP_FROM {
-        return input.to_vec().into();
+        return Rc::<[u16]>::from(input.to_vec()).into();
     }
     if input.len() > KEEP_UP_TO {
         // A different string: what was kept goes, as it would if this one were kept.
         release_kept_input();
-        return input.to_vec().into();
+        return Rc::<[u16]>::from(input.to_vec()).into();
     }
     LATIN1_INPUT.with(|cell| {
         let mut kept = cell.borrow_mut();
         if let Some((string, units)) = kept.as_ref()
-            && same_storage(string, input)
+            && let Some(start) = offset_in(string, input)
         {
-            return units.clone();
+            return Ucs2Input { units: units.clone(), start, len: input.len() };
         }
         let units: Rc<[u16]> = input.to_vec().into();
         *kept = Some((input.clone(), units.clone()));
-        units
+        units.into()
     })
 }
 
@@ -161,7 +198,50 @@ impl IntrinsicObject for RegExp {
         let get_source = BuiltInBuilder::callable(realm, Self::get_source)
             .name(js_string!("get source"))
             .build();
-        let regexp = BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        // HIWAVE PATCH (REGEXP-LEGACY-STATICS): each legacy static is a configurable,
+        // non-enumerable accessor with a getter and a setter on the constructor; only the
+        // `input`/`$_` setter changes anything (Chrome 148, measured).
+        type NativeFn = fn(&JsValue, &[JsValue], &mut Context) -> JsResult<JsValue>;
+        let legacy_getter = |name: &str, f: NativeFn| {
+            BuiltInBuilder::callable(realm, f).name(js_string!(format!("get {name}").as_str())).build()
+        };
+        let legacy_setter = |name: &str, f: NativeFn| {
+            BuiltInBuilder::callable(realm, f).name(js_string!(format!("set {name}").as_str())).length(1).build()
+        };
+        let legacy: Vec<(&str, NativeFn, bool)> = vec![
+            ("input", legacy_statics::get_input, true),
+            ("$_", legacy_statics::get_input, true),
+            ("lastMatch", legacy_statics::get_last_match, false),
+            ("$&", legacy_statics::get_last_match, false),
+            ("lastParen", legacy_statics::get_last_paren, false),
+            ("$+", legacy_statics::get_last_paren, false),
+            ("leftContext", legacy_statics::get_left_context, false),
+            ("$`", legacy_statics::get_left_context, false),
+            ("rightContext", legacy_statics::get_right_context, false),
+            ("$'", legacy_statics::get_right_context, false),
+            ("$1", legacy_statics::get_1, false),
+            ("$2", legacy_statics::get_2, false),
+            ("$3", legacy_statics::get_3, false),
+            ("$4", legacy_statics::get_4, false),
+            ("$5", legacy_statics::get_5, false),
+            ("$6", legacy_statics::get_6, false),
+            ("$7", legacy_statics::get_7, false),
+            ("$8", legacy_statics::get_8, false),
+            ("$9", legacy_statics::get_9, false),
+        ];
+        let mut builder = BuiltInBuilder::from_standard_constructor::<Self>(realm);
+        for (name, get, settable) in legacy {
+            let getter = legacy_getter(name, get);
+            let set: NativeFn = if settable { legacy_statics::set_input } else { legacy_statics::set_ignored };
+            let setter = Some(legacy_setter(name, set));
+            builder = builder.static_accessor(
+                js_string!(name),
+                Some(getter),
+                setter,
+                Attribute::CONFIGURABLE,
+            );
+        }
+        let regexp = builder
             .static_method(Self::escape, js_string!("escape"), 1)
             .static_accessor(
                 JsSymbol::species(),
@@ -252,7 +332,8 @@ impl BuiltInObject for RegExp {
 impl BuiltInConstructor for RegExp {
     const CONSTRUCTOR_ARGUMENTS: usize = 2;
     const PROTOTYPE_STORAGE_SLOTS: usize = 30;
-    const CONSTRUCTOR_STORAGE_SLOTS: usize = 3;
+    // HIWAVE PATCH (REGEXP-LEGACY-STATICS): 3 + 19 legacy statics x (getter, setter).
+    const CONSTRUCTOR_STORAGE_SLOTS: usize = 3 + 19 * 2;
 
     const STANDARD_CONSTRUCTOR: fn(&StandardConstructors) -> &StandardConstructor =
         StandardConstructors::regexp;
@@ -1257,6 +1338,11 @@ impl RegExp {
 
         // 13.b. Let inputIndex be the index into input of the character that was obtained from element lastIndex of S.
         // 13.c. Let r be matcher(input, inputIndex).
+        // HIWAVE PATCH (regex-sticky): a sticky regex makes one attempt at lastIndex
+        // (`find_at_*`, added to the vendored regress) instead of searching the rest of the string
+        // and rejecting a match found further on (the check below stays). A failed sticky match
+        // was linear in the remaining length, so a sticky tokenizer or `split` (whose splitter is
+        // sticky) was quadratic.
         let r: Option<regress::Match> = match (full_unicode, input.as_str().variant()) {
             (true | false, JsStrVariant::Latin1(_)) => {
                 // TODO: Currently regress does not support latin1 encoding.
@@ -1266,13 +1352,25 @@ impl RegExp {
                 let input = latin1_as_ucs2(&input);
 
                 // NOTE: We can use the faster ucs2 variant since there will never be two byte unicode.
-                matcher.find_from_ucs2(&input, last_index as usize).next()
+                if sticky {
+                    matcher.find_at_ucs2(&input, last_index as usize)
+                } else {
+                    matcher.find_from_ucs2(&input, last_index as usize).next()
+                }
             }
             (true, JsStrVariant::Utf16(input)) => {
-                matcher.find_from_utf16(input, last_index as usize).next()
+                if sticky {
+                    matcher.find_at_utf16(input, last_index as usize)
+                } else {
+                    matcher.find_from_utf16(input, last_index as usize).next()
+                }
             }
             (false, JsStrVariant::Utf16(input)) => {
-                matcher.find_from_ucs2(input, last_index as usize).next()
+                if sticky {
+                    matcher.find_at_ucs2(input, last_index as usize)
+                } else {
+                    matcher.find_from_ucs2(input, last_index as usize).next()
+                }
             }
         };
 
@@ -1324,151 +1422,105 @@ impl RegExp {
             this.set(js_string!("lastIndex"), e, true, context)?;
         }
 
+        // HIWAVE PATCH (REGEXP-LEGACY-STATICS): a successful match updates the legacy statics.
+        legacy_statics::record(input, (last_index as usize)..e, &match_value.captures, context);
+
         // 17. Let n be the number of elements in r's captures List.
         let n = match_value.captures.len() as u64;
         // 18. Assert: n = R.[[RegExpRecord]].[[CapturingGroupsCount]].
         // 19. Assert: n < 232 - 1.
         debug_assert!(n < (1u64 << 32) - 1);
 
-        // 20. Let A be ! ArrayCreate(n + 1).
-        // 21. Assert: The mathematical value of A's "length" property is n + 1.
-        let a = Array::array_create(n + 1, None, context)?;
+        // HIWAVE PATCH (regex-exec-result): steps 20-34 build A from a cached shape in one step:
+        // its elements (the match and each capture) as dense storage and `index`, `input`,
+        // `groups` (and `indices`) as the shape's slots, in the order CreateDataPropertyOrThrow
+        // would add them. Upstream made A with ArrayCreate and defined every property through
+        // [[DefineOwnProperty]], and built the indices list (and the match's index pair) on every
+        // call, with or without `d`. Observably the same: A is a fresh extensible array whose own
+        // properties are all writable, enumerable and configurable data properties, and no setter
+        // on Array.prototype runs (CreateDataProperty does not call them either). A sample of 1M
+        // execs had ~80% of the time in that construction.
 
-        // 22. Perform ! CreateDataPropertyOrThrow(A, "index", 𝔽(lastIndex)).
-        a.create_data_property_or_throw(js_string!("index"), last_index, context)?;
-
-        // 23. Perform ! CreateDataPropertyOrThrow(A, "input", S).
-        a.create_data_property_or_throw(js_string!("input"), input.clone(), context)?;
-
-        // 24. Let match be the Match Record { [[StartIndex]]: lastIndex, [[EndIndex]]: e }.
-        // Immediately convert it to an array according to 22.2.7.7 GetMatchIndexPair(S, match)
-        // 1. Assert: match.[[StartIndex]] ≤ match.[[EndIndex]] ≤ the length of S.
-        // 2. Return CreateArrayFromList(« 𝔽(match.[[StartIndex]]), 𝔽(match.[[EndIndex]]) »).
-        let match_record = Array::create_array_from_list(
-            [match_value.start().into(), match_value.end().into()],
-            context,
-        );
-
-        // 25. Let indices be a new empty List.
-        let indices = Array::array_create(n + 1, None, context)?;
-
-        // 27. Append match to indices.
-        indices.create_data_property_or_throw(0, match_record, context)?;
-
+        // 20, 22, 23, 28, 29, 33: the elements, then `index` and `input`.
+        let mut elements: ThinVec<JsValue> = ThinVec::with_capacity(n as usize + 1);
         // 28. Let matchedSubstr be GetMatchString(S, match).
-        let matched_substr = input.get_expect((last_index as usize)..(e));
+        elements.push(input.get_expect((last_index as usize)..e).into());
+        for i in 1..=n {
+            // 33.a-d. captureI, or undefined.
+            elements.push(match_value.group(i as usize).map_or_else(JsValue::undefined, |range| {
+                js_string!(input.get_expect(range)).into()
+            }));
+        }
 
-        // 29. Perform ! CreateDataPropertyOrThrow(A, "0", matchedSubstr).
-        a.create_data_property_or_throw(0, matched_substr, context)?;
-
-        let named_groups = match_value
-            .named_groups()
-            .collect::<Vec<(&str, Option<Range>)>>();
-
-        // Combines:
-        // 26. Let groupNames be a new empty List.
-        // 30. If R contains any GroupName, then
-        // 31. Else,
-        // 33. For each integer i such that 1 ≤ i ≤ n, in ascending order, do
-        #[allow(clippy::if_not_else)]
-        let (groups, group_names) = if !named_groups.clone().is_empty() {
-            // a. Let groups be OrdinaryObjectCreate(null).
+        // 30-32 and MakeMatchIndicesIndexPairArray: `groups`, and with `d` its index pairs.
+        let mut allocations = 1;
+        let named_groups = match_value.named_groups();
+        let (groups, group_names) = if named_groups.clone().next().is_some() {
+            // 30.a. Let groups be OrdinaryObjectCreate(null).
             let groups = JsObject::with_null_proto();
-            let group_names = JsObject::with_null_proto();
-
-            // e. If the ith capture of R was defined with a GroupName, then
-            // i. Let s be the CapturingGroupName of that GroupName.
-            // ii. Perform ! CreateDataPropertyOrThrow(groups, s, capturedValue).
-            // iii. Append s to groupNames.
+            let group_names = has_indices.then(JsObject::with_null_proto);
             for (name, range) in named_groups {
                 let name = js_string!(name);
-                if let Some(range) = range {
-                    let value = input.get_expect(range.clone());
-
-                    groups.create_data_property_or_throw(name.clone(), value, context)?;
-
-                    // 22.2.7.8 MakeMatchIndicesIndexPairArray ( S, indices, groupNames, hasGroups )
-                    // a. Let matchIndices be indices[i].
-                    // b. If matchIndices is not undefined, then
-                    // i. Let matchIndexPair be GetMatchIndexPair(S, matchIndices).
-                    // d. Perform ! CreateDataPropertyOrThrow(A, ! ToString(𝔽(i)), matchIndexPair).
-                    group_names.create_data_property_or_throw(
-                        name.clone(),
-                        Array::create_array_from_list(
-                            [range.start.into(), range.end.into()],
-                            context,
-                        ),
-                        context,
-                    )?;
-                } else {
-                    groups.create_data_property_or_throw(
-                        name.clone(),
-                        JsValue::undefined(),
-                        context,
-                    )?;
-
-                    // 22.2.7.8 MakeMatchIndicesIndexPairArray ( S, indices, groupNames, hasGroups )
-                    // c. Else,
-                    // i. Let matchIndexPair be undefined.
-                    // d. Perform ! CreateDataPropertyOrThrow(A, ! ToString(𝔽(i)), matchIndexPair).
-                    group_names.create_data_property_or_throw(
-                        name,
-                        JsValue::undefined(),
-                        context,
-                    )?;
+                let (value, pair) = match range {
+                    Some(range) => {
+                        let pair = has_indices.then(|| {
+                            allocations += 1;
+                            Array::create_array_from_list([range.start.into(), range.end.into()], context)
+                                .into()
+                        });
+                        (input.get_expect(range).into(), pair)
+                    }
+                    None => (JsValue::undefined(), has_indices.then(JsValue::undefined)),
+                };
+                // 33.e.ii. Perform ! CreateDataPropertyOrThrow(groups, s, capturedValue).
+                groups.create_data_property_or_throw(name.clone(), value, context)?;
+                if let (Some(group_names), Some(pair)) = (&group_names, pair) {
+                    group_names.create_data_property_or_throw(name, pair, context)?;
                 }
             }
-
-            (groups.into(), group_names.into())
+            (groups.into(), group_names.map_or_else(JsValue::undefined, Into::into))
         } else {
-            // a. Let groups be undefined.
+            // 31.a. Let groups be undefined.
             (JsValue::undefined(), JsValue::undefined())
         };
 
-        // 22.2.7.8 MakeMatchIndicesIndexPairArray ( S, indices, groupNames, hasGroups )
-        // 8. Perform ! CreateDataPropertyOrThrow(A, "groups", groups).
-        indices.create_data_property_or_throw(js_string!("groups"), group_names, context)?;
-
-        // 32. Perform ! CreateDataPropertyOrThrow(A, "groups", groups).
-        a.create_data_property_or_throw(js_string!("groups"), groups, context)?;
-
-        // 27. For each integer i such that i ≥ 1 and i ≤ n, in ascending order, do
-        for i in 1..=n {
-            // a. Let captureI be ith element of r's captures List.
-            let capture = match_value.group(i as usize);
-
-            // b. If captureI is undefined, let capturedValue be undefined.
-            // c. Else if fullUnicode is true, then
-            // d. Else,
-            let captured_value = capture.clone().map_or_else(JsValue::undefined, |range| {
-                js_string!(input.get_expect(range)).into()
-            });
-
-            // e. Perform ! CreateDataPropertyOrThrow(A, ! ToString(𝔽(i)), capturedValue).
-            a.create_data_property_or_throw(i, captured_value.clone(), context)?;
-
-            // 22.2.7.8 MakeMatchIndicesIndexPairArray ( S, indices, groupNames, hasGroups )
-            if has_indices {
-                // b. If matchIndices is not undefined, then
-                // i. Let matchIndexPair be GetMatchIndexPair(S, matchIndices).
-                // c. Else,
-                // i. Let matchIndexPair be undefined.
-                let indices_range = capture.map_or_else(JsValue::undefined, |range| {
-                    Array::create_array_from_list([range.start.into(), range.end.into()], context)
-                        .into()
-                });
-
-                // d. Perform ! CreateDataPropertyOrThrow(A, ! ToString(𝔽(i)), matchIndexPair).
-                indices.create_data_property_or_throw(i, indices_range, context)?;
+        let length = JsValue::new(n + 1);
+        let index = JsValue::from(last_index);
+        let a = if has_indices {
+            // 24-27 and 34: the indices list, its pairs from the match and each capture.
+            let mut pairs: ThinVec<JsValue> = ThinVec::with_capacity(n as usize + 1);
+            pairs.push(
+                Array::create_array_from_list([match_value.start().into(), match_value.end().into()], context)
+                    .into(),
+            );
+            for i in 1..=n {
+                pairs.push(match_value.group(i as usize).map_or_else(JsValue::undefined, |range| {
+                    allocations += 1;
+                    Array::create_array_from_list([range.start.into(), range.end.into()], context).into()
+                }));
             }
-        }
+            allocations += 2;
+            let templates = context.intrinsics().templates();
+            let indices = templates.regexp_indices_array().create_with_indexed_properties(
+                Array,
+                vec![length.clone(), group_names],
+                IndexedProperties::from_dense_js_value(pairs),
+            );
+            templates.regexp_exec_array_with_indices().create_with_indexed_properties(
+                Array,
+                vec![length, index, input.clone().into(), groups, indices.into()],
+                IndexedProperties::from_dense_js_value(elements),
+            )
+        } else {
+            context.intrinsics().templates().regexp_exec_array().create_with_indexed_properties(
+                Array,
+                vec![length, index, input.clone().into(), groups],
+                IndexedProperties::from_dense_js_value(elements),
+            )
+        };
 
-        // 34. If hasIndices is true, then
-        // a. Let indicesArray be MakeMatchIndicesIndexPairArray(S, indices, groupNames, hasGroups).
-        // b. Perform ! CreateDataPropertyOrThrow(A, "indices", indicesArray).
-        if has_indices {
-            a.create_data_property_or_throw(js_string!("indices"), indices, context)?;
-        }
+        // Counted, so a test can see what building the result costs (none one at a time now).
+        crate::vm::stats::count_regexp_exec_result(allocations, 0);
 
         // 35. Return A.
         Ok(Some(a))
@@ -1499,6 +1551,14 @@ impl RegExp {
 
         // 3. Let S be ? ToString(string).
         let arg_str = args.get_or_undefined(0).to_string(context)?;
+
+        // HIWAVE PATCH (regex-match-fast): a global match on an unmodified RegExp (see
+        // `unmodified_for_match`) runs the matcher in one loop; the steps below run otherwise.
+        if rx.downcast_ref::<RegExp>().is_some_and(|r| r.original_flags.contains(b'g'))
+            && Self::unmodified_for_match(&rx)
+        {
+            return Self::fast_global_match(&rx, &arg_str, context);
+        }
 
         // 4. Let flags be ? ToString(? Get(rx, "flags")).
         let flags = rx.get(js_string!("flags"), context)?.to_string(context)?;
@@ -1568,6 +1628,123 @@ impl RegExp {
                 return Ok(a.into());
             }
         }
+    }
+
+    /// HIWAVE PATCH (regex-match-fast): whether `@@match`'s global loop on `rx` can observe
+    /// nothing but its result: `rx` is a RegExp whose one own property is a writable `lastIndex`,
+    /// and its prototype owns the original `exec` and the original `flags` getter and flag getters
+    /// (`flags` reads those). Then `Get(rx, "flags")` and each step's `RegExpExec` run only
+    /// built-ins, every intermediate `lastIndex` is overwritten before anything can read it, and
+    /// the loop ends with `lastIndex` 0, as `fast_global_match` leaves it. Checked once per call.
+    fn unmodified_for_match(rx: &JsObject) -> bool {
+        use crate::native_function::{NativeFunctionObject, NativeFunctionPointer};
+        let is_builtin = |v: Option<&JsValue>, f: NativeFunctionPointer| {
+            v.and_then(JsValue::as_object)
+                .is_some_and(|o| o.downcast_ref::<NativeFunctionObject>().is_some_and(|n| n.f.is_fn_ptr(f)))
+        };
+        if !rx.is::<RegExp>() {
+            return false;
+        }
+        let object = rx.borrow();
+        let properties = object.properties();
+        if properties.shape.keys().len() != 1 {
+            return false;
+        }
+        if !properties
+            .get(&js_string!("lastIndex").into())
+            .is_some_and(|d| d.writable() == Some(true))
+        {
+            return false;
+        }
+        let Some(prototype) = object.prototype() else {
+            return false;
+        };
+        let prototype = prototype.borrow();
+        let own = |key: JsString| prototype.properties().get(&key.into());
+        let getters: [(JsString, NativeFunctionPointer); 9] = [
+            (js_string!("flags"), Self::get_flags),
+            (js_string!("hasIndices"), Self::get_has_indices),
+            (js_string!("global"), Self::get_global),
+            (js_string!("ignoreCase"), Self::get_ignore_case),
+            (js_string!("multiline"), Self::get_multiline),
+            (js_string!("dotAll"), Self::get_dot_all),
+            (js_string!("unicode"), Self::get_unicode),
+            (js_string!("unicodeSets"), Self::get_unicode_sets),
+            (js_string!("sticky"), Self::get_sticky),
+        ];
+        is_builtin(own(js_string!("exec")).as_ref().and_then(|d| d.value()), Self::exec)
+            && getters
+                .into_iter()
+                .all(|(key, f)| is_builtin(own(key).as_ref().and_then(|d| d.get()), f))
+    }
+
+    /// HIWAVE PATCH (regex-match-fast): `@@match` steps 6.a-e for an unmodified global RegExp
+    /// (`unmodified_for_match`), with `RegExpBuiltinExec`'s matching inlined: one UCS-2 copy of a
+    /// Latin-1 input for the whole loop, no result object per match. The matches, the final
+    /// `lastIndex` (0) and the legacy statics (the last match) are what the spec loop leaves. The
+    /// interrupt word is read each step, as each step's `exec` call would.
+    fn fast_global_match(rx: &JsObject, input: &JsString, context: &mut Context) -> JsResult<JsValue> {
+        let data = rx.downcast_ref::<RegExp>().expect("checked by unmodified_for_match").clone();
+        let flags = &data.original_flags;
+        let full_unicode = flags.contains(b'u') || flags.contains(b'v');
+        let sticky = flags.contains(b'y');
+        let matcher = &data.matcher;
+        let length = input.len();
+        let latin1 = matches!(input.as_str().variant(), JsStrVariant::Latin1(_)).then(|| latin1_as_ucs2(input));
+        let mut last_index = 0usize;
+        let mut found: Vec<JsValue> = Vec::new();
+        let mut last: Option<regress::Match> = None;
+        loop {
+            context.check_interrupt()?;
+            // RegExpBuiltinExec 13.a: past the end is a failure.
+            if last_index > length {
+                break;
+            }
+            let r = match (&latin1, input.as_str().variant()) {
+                (Some(units), _) => {
+                    if sticky {
+                        matcher.find_at_ucs2(units, last_index)
+                    } else {
+                        matcher.find_from_ucs2(units, last_index).next()
+                    }
+                }
+                (None, JsStrVariant::Utf16(units)) if full_unicode => {
+                    if sticky {
+                        matcher.find_at_utf16(units, last_index)
+                    } else {
+                        matcher.find_from_utf16(units, last_index).next()
+                    }
+                }
+                (None, JsStrVariant::Utf16(units)) => {
+                    if sticky {
+                        matcher.find_at_ucs2(units, last_index)
+                    } else {
+                        matcher.find_from_ucs2(units, last_index).next()
+                    }
+                }
+                (None, JsStrVariant::Latin1(_)) => unreachable!("a Latin-1 input has its UCS-2 copy"),
+            };
+            let Some(m) = r else { break };
+            if sticky && m.start() != last_index {
+                break;
+            }
+            let (start, end) = (m.start(), m.end());
+            found.push(input.get_expect(start..end).into());
+            // @@match 6.e.iii.3: an empty match advances lastIndex past it.
+            last_index = if start == end {
+                advance_string_index(input, end as u64, full_unicode) as usize
+            } else {
+                end
+            };
+            last = Some(m);
+        }
+        // The spec loop's last RegExpBuiltinExec failed and set lastIndex to 0.
+        rx.set(js_string!("lastIndex"), 0, true, context)?;
+        let Some(m) = last else {
+            return Ok(JsValue::null());
+        };
+        legacy_statics::record(input, m.start()..m.end(), &m.captures, context);
+        Ok(Array::create_array_from_list(found, context).into())
     }
 
     /// `RegExp.prototype.toString()`

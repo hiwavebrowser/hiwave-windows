@@ -169,6 +169,10 @@ mod bits {
     pub(super) const MASK_SYMBOL: u64 = MASK_NAN | TAG_SYMBOL;
     pub(super) const MASK_BIGINT: u64 = MASK_NAN | TAG_BIGINT;
 
+    // HIWAVE PATCH (value-drop-inline): the four kinds that own a heap pointer (object, string,
+    // symbol, bigint) are the tags 0xC..=0xF, so one AND and one compare tell them from the rest.
+    pub(super) const MASK_HEAP: u64 = MASK_NAN | 0xC_0000_0000_0000;
+
     // The masks for the different kinds of values.
     const MASK_INT32_VALUE: u64 = 0xFFFF_FFFF;
     const MASK_POINTER_VALUE: u64 = 0x0000_FFFF_FFFF_FFFF;
@@ -320,6 +324,24 @@ const_assert!(f64::from_bits(bits::MASK_OBJECT).is_nan());
 const_assert!(f64::from_bits(bits::MASK_STRING).is_nan());
 const_assert!(f64::from_bits(bits::MASK_SYMBOL).is_nan());
 const_assert!(f64::from_bits(bits::MASK_BIGINT).is_nan());
+
+// HIWAVE PATCH (value-drop-inline): `MASK_HEAP` picks out exactly the four kinds that own a heap
+// pointer, so the drop's one compare is only true for them (Prometheus's R1 on #1547).
+const_assert!(bits::MASK_OBJECT & bits::MASK_HEAP == bits::MASK_HEAP);
+const_assert!(bits::MASK_STRING & bits::MASK_HEAP == bits::MASK_HEAP);
+const_assert!(bits::MASK_SYMBOL & bits::MASK_HEAP == bits::MASK_HEAP);
+const_assert!(bits::MASK_BIGINT & bits::MASK_HEAP == bits::MASK_HEAP);
+const_assert!(bits::MASK_INT32 & bits::MASK_HEAP != bits::MASK_HEAP);
+const_assert!(bits::MASK_BOOLEAN & bits::MASK_HEAP != bits::MASK_HEAP);
+const_assert!(bits::MASK_OTHER & bits::MASK_HEAP != bits::MASK_HEAP);
+const_assert!(bits::VALUE_UNDEFINED & bits::MASK_HEAP != bits::MASK_HEAP);
+const_assert!(bits::VALUE_TRUE & bits::MASK_HEAP != bits::MASK_HEAP);
+const_assert!(bits::VALUE_NEGATIVE_ZERO & bits::MASK_HEAP != bits::MASK_HEAP);
+const_assert!(f64::NAN.to_bits() & bits::MASK_HEAP != bits::MASK_HEAP);
+const_assert!(f64::INFINITY.to_bits() & bits::MASK_HEAP != bits::MASK_HEAP);
+const_assert!(f64::NEG_INFINITY.to_bits() & bits::MASK_HEAP != bits::MASK_HEAP);
+const_assert!(f64::MAX.to_bits() & bits::MASK_HEAP != bits::MASK_HEAP);
+const_assert!(f64::MIN.to_bits() & bits::MASK_HEAP != bits::MASK_HEAP);
 
 /// A NaN-boxed [`JsValue`]'s inner.
 pub(crate) struct NanBoxedValue {
@@ -674,6 +696,19 @@ impl NanBoxedValue {
         }
     }
 
+    /// HIWAVE PATCH (ic-hit): the object, borrowed (see `JsValue::as_object_ref`).
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn as_object_ref(&self) -> Option<crate::value::ObjectRef<'_>> {
+        if self.is_object() {
+            // SAFETY: the tag says an object; the view borrows `self`, which keeps it alive and
+            // is never dropped through the view.
+            unsafe { Some(crate::value::ObjectRef::new(self.as_object_unchecked())) }
+        } else {
+            None
+        }
+    }
+
     /// Returns the value as a boxed [`JsObject`] without checking the inner tag.
     ///
     /// # Safety
@@ -820,9 +855,27 @@ impl NanBoxedValue {
 }
 
 impl Drop for NanBoxedValue {
+    // HIWAVE PATCH (value-drop-inline): the heap check and the object drop are inlined; an int, bool, undefined,
+    // null or float drop is one compare and no call. String, symbol and bigint drops are out of line.
     #[inline(always)]
     fn drop(&mut self) {
+        let value = self.value();
+        if value & bits::MASK_HEAP == bits::MASK_HEAP {
+            if value & bits::MASK_KIND == bits::MASK_OBJECT {
+                unsafe { ManuallyDrop::into_inner(self.as_object_unchecked()) };
+            } else {
+                self.drop_heap();
+            }
+        }
+    }
+}
+
+impl NanBoxedValue {
+    // HIWAVE PATCH (value-drop-inline): the drop of a value that owns a heap pointer.
+    #[inline(never)]
+    fn drop_heap(&mut self) {
         match self.value() & bits::MASK_KIND {
+            // `Drop` drops an object inline, so this arm is reached only by a direct call; kept as a defence.
             bits::MASK_OBJECT => {
                 unsafe { ManuallyDrop::into_inner(self.as_object_unchecked()) };
             }

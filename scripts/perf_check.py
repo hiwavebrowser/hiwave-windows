@@ -2,6 +2,13 @@
 """
 perf_check.py - Performance budget validation and regression detection
 
+HISTORY (marked 2026-12-03, perf-measurement track Step 3c): nothing runs this script. No gate stage, CI job or
+plan row calls it, and its baseline (perf_baseline.json, 2026-01-05) and budgets (config/perf_budgets.json) were
+taken on another machine from builtin-page captures of January's engine; they are not current numbers and a
+"regression" against them means nothing today. Speed is judged by the stress suites: tools/stress/run.py and
+report.py (Speedometer, MotionMark, JetStream; base and candidate on the same machine, judged against a
+base-vs-base control). Kept for its history; do not cite its output as evidence.
+
 Checks captured perf data against budgets and detects regressions.
 
 Usage:
@@ -245,11 +252,16 @@ def main():
     parser.add_argument("--baseline", default=str(DEFAULT_BASELINE_FILE),
                         help="Baseline file for regression detection")
     parser.add_argument("--update-baseline", action="store_true",
-                        help="Update baseline with current values")
+                        help="disabled: this script is history (see the docstring)")
     parser.add_argument("--json", action="store_true",
                         help="Output JSON instead of formatted text")
     
     args = parser.parse_args()
+    if args.update_baseline:
+        # History (see the docstring): a rewritten baseline would look current and is not a measure of anything.
+        print("perf_check.py is history: --update-baseline is disabled so perf_baseline.json cannot pass for a "
+              "current baseline. Speed is judged by tools/stress.", file=sys.stderr)
+        return 2
     
     results = run_checks(
         Path(args.perf_dir),

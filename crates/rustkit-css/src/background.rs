@@ -204,3 +204,137 @@ pub fn split_top_level_whitespace(value: &str) -> Vec<&str> {
     }
     parts
 }
+
+/// The `background-size`, `-position`, `-repeat` and `-origin` lists the cascade
+/// has applied to an element so far, parsed, in CSS order (the first value is the
+/// topmost layer's).
+///
+/// `background-image` sets the layer count and every other longhand's list is
+/// matched to it (css-backgrounds-3 §3.1), whichever comes first in the cascade.
+/// The longhands write into the layers that exist when they are read, so
+/// `background-image` replays these over the layers it makes: a class rule's
+/// `background-size: cover` then reaches an image the `style` attribute sets later
+/// (YT-POSTER-TILED). The `background` shorthand sets all four from its layers,
+/// those with no image too, so `background: #111 center / cover no-repeat` keeps
+/// `cover` for an image script sets later (the lazy-load pattern; #1813 R2).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BackgroundLonghands(Option<Box<LonghandLists>>);
+
+/// The recorded lists; `None` is a longhand the cascade has not set.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LonghandLists {
+    size: Option<Vec<crate::BackgroundSize>>,
+    position: Option<Vec<crate::BackgroundPosition>>,
+    repeat: Option<Vec<crate::BackgroundRepeat>>,
+    origin: Option<Vec<crate::BackgroundOrigin>>,
+}
+
+impl BackgroundLonghands {
+    fn lists(&mut self) -> &mut LonghandLists {
+        self.0.get_or_insert_with(Default::default)
+    }
+
+    /// Record a longhand's comma-separated value, if `property` is one of the four.
+    pub fn note(&mut self, property: &str, value: &str) {
+        let items = || value.split(',').map(str::trim);
+        match property {
+            "background-size" => self.lists().size = Some(items().map(parse_background_size).collect()),
+            "background-position" => {
+                self.lists().position = Some(items().map(parse_background_position).collect())
+            }
+            "background-repeat" => self.lists().repeat = Some(items().map(parse_background_repeat).collect()),
+            "background-origin" => self.lists().origin = Some(items().map(parse_background_origin).collect()),
+            _ => {}
+        }
+    }
+
+    /// Record the `background` shorthand's layers (bottom first, as
+    /// `ComputedStyle::background_layers` holds them): it sets all four longhands.
+    pub fn note_shorthand(&mut self, layers: &[crate::BackgroundLayer]) {
+        let css_order = || layers.iter().rev();
+        *self.lists() = LonghandLists {
+            size: Some(css_order().map(|l| l.size.clone()).collect()),
+            position: Some(css_order().map(|l| l.position.clone()).collect()),
+            repeat: Some(css_order().map(|l| l.repeat).collect()),
+            origin: Some(css_order().map(|l| l.origin).collect()),
+        };
+    }
+
+    /// `initial` or `unset` for one of the four (and `inherit` with no parent): its
+    /// initial value, so a later image does not replay an earlier `cover` (#1813 R1).
+    pub fn reset(&mut self, property: &str) {
+        let initial = crate::BackgroundLayer::default();
+        match property {
+            "background-size" => self.lists().size = Some(vec![initial.size]),
+            "background-position" => self.lists().position = Some(vec![initial.position]),
+            "background-repeat" => self.lists().repeat = Some(vec![initial.repeat]),
+            "background-origin" => self.lists().origin = Some(vec![initial.origin]),
+            _ => {}
+        }
+    }
+
+    /// `inherit` for one of the four: the parent's list (what it recorded, else what its
+    /// layers hold, else the initial value).
+    pub fn inherit(&mut self, property: &str, parent: &crate::ComputedStyle) {
+        let recorded = parent.background_longhands.0.as_deref();
+        let layers = || parent.background_layers.iter().rev();
+        let initial = crate::BackgroundLayer::default();
+        match property {
+            "background-size" => {
+                let v = recorded.and_then(|l| l.size.clone()).unwrap_or_else(|| layers().map(|l| l.size.clone()).collect());
+                self.lists().size = Some(if v.is_empty() { vec![initial.size] } else { v });
+            }
+            "background-position" => {
+                let v = recorded
+                    .and_then(|l| l.position.clone())
+                    .unwrap_or_else(|| layers().map(|l| l.position.clone()).collect());
+                self.lists().position = Some(if v.is_empty() { vec![initial.position] } else { v });
+            }
+            "background-repeat" => {
+                let v = recorded.and_then(|l| l.repeat.clone()).unwrap_or_else(|| layers().map(|l| l.repeat).collect());
+                self.lists().repeat = Some(if v.is_empty() { vec![initial.repeat] } else { v });
+            }
+            "background-origin" => {
+                let v = recorded.and_then(|l| l.origin.clone()).unwrap_or_else(|| layers().map(|l| l.origin).collect());
+                self.lists().origin = Some(if v.is_empty() { vec![initial.origin] } else { v });
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `property` is one of the four this records.
+    pub fn records(property: &str) -> bool {
+        matches!(
+            property,
+            "background-size" | "background-position" | "background-repeat" | "background-origin"
+        )
+    }
+
+    /// Forget them all (`background: initial`).
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// Write the recorded lists over `layers` (bottom first): CSS value `i` goes to
+    /// the `i`-th layer from the top, and a list shorter than the layers repeats.
+    pub fn apply(&self, layers: &mut [crate::BackgroundLayer]) {
+        let Some(lists) = &self.0 else {
+            return;
+        };
+        let n = layers.len();
+        for (i, layer) in layers.iter_mut().rev().enumerate().take(n) {
+            if let Some(v) = lists.size.as_ref().filter(|v| !v.is_empty()) {
+                layer.size = v[i % v.len()].clone();
+            }
+            if let Some(v) = lists.position.as_ref().filter(|v| !v.is_empty()) {
+                layer.position = v[i % v.len()].clone();
+            }
+            if let Some(v) = lists.repeat.as_ref().filter(|v| !v.is_empty()) {
+                layer.repeat = v[i % v.len()];
+            }
+            if let Some(v) = lists.origin.as_ref().filter(|v| !v.is_empty()) {
+                layer.origin = v[i % v.len()];
+            }
+        }
+    }
+}

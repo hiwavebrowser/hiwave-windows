@@ -40,6 +40,52 @@ fn check(script: &str, want: &str) {
 }
 
 #[test]
+fn scrolling_one_panel_keeps_prior_frames_and_skips_full_list_builds() {
+    let (mut engine, view) = loaded();
+    let mut frames = Vec::new();
+    for (x, y) in [(0, 35), (12, 70), (0, 0), (43, 170)] {
+        engine.execute_script(view, &format!(
+            "document.getElementById('s').scrollTo({x},{y})")).unwrap();
+        let line = wgate::hold_line("Content", "script", 60.0, &wgate::last_stages()).unwrap();
+        assert!(!line.contains("list_builds="), "{line}");
+        let doc = &engine.views[&view];
+        let expected = DisplayList::build(doc.layout.as_deref().unwrap()).commands;
+        let list = doc.display_list.clone().unwrap();
+        assert_eq!(list.commands, expected);
+        frames.push((list, expected));
+    }
+    assert_eq!(engine.relayout_stats(view).unwrap().panel_edits, 4);
+    // Interleave a paint mutation and a write to a second scroller.
+    for js in ["document.getElementById('a').style.backgroundColor='black'",
+               "document.getElementById('s').scrollTop=19",
+               "document.getElementById('h').scrollTop=45;document.getElementById('s').scrollTop=99"] {
+        engine.execute_script(view, js).unwrap();
+        let doc = &engine.views[&view];
+        assert_eq!(doc.display_list.as_ref().unwrap().commands,
+            DisplayList::build(doc.layout.as_deref().unwrap()).commands);
+    }
+    assert_eq!(engine.relayout_stats(view).unwrap().relists, 1);
+    for (frame, expected) in frames {
+        assert_eq!(frame.commands, expected);
+    }
+}
+
+#[test]
+fn panel_scroll_rebuilds_sticky_descendants_even_when_laid_out_static() {
+    let (mut engine, view) = loaded_page(
+        "<!doctype html><style>body{margin:0}#p{overflow:auto;height:100px}\
+         #r{position:sticky;top:0;height:40px;background:green}</style>\
+         <div id=p><div id=r></div><div style='height:540px;background:blue'></div></div>",
+    );
+    engine.execute_script(view, "document.getElementById('p').scrollTop=70").unwrap();
+    let doc = &engine.views[&view];
+    assert_eq!(doc.relayout_stats.panel_edits, 0);
+    assert_eq!(doc.relayout_stats.relists, 1);
+    assert_eq!(doc.display_list.as_ref().unwrap().commands,
+        DisplayList::build(doc.layout.as_deref().unwrap()).commands);
+}
+
+#[test]
 fn the_extents_before_any_scroll() {
     check(
         "var s = $('s'); [s.scrollTop, s.scrollLeft, s.scrollHeight, s.scrollWidth, \

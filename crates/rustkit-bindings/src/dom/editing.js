@@ -54,10 +54,12 @@
     // ---- document.execCommand (the Editing API's text-control subset) ----
     var COMMANDS = { copy: 'copy', cut: 'cut', paste: 'paste', selectall: 'selectAll',
                      undo: 'undo', redo: 'redo', inserttext: 'insertText' };
+    Object.setPrototypeOf(COMMANDS, null);
     function name(cmd) { return COMMANDS[String(cmd).toLowerCase()] || null; }
     // The focused text control execCommand acts on.
     function target() {
-        var el = document.activeElement;
+        // Inside a shadow tree too, where document.activeElement is the host.
+        var el = __rk.focusedElement() || document.activeElement;
         if (!el || !/^(input|textarea)$/.test(el.localName)) return null;
         var id = slot(el);
         return id === null ? null : { el: el, id: id };

@@ -118,7 +118,7 @@ impl BlobStore {
         self.origins.insert(realm, origin.to_string());
     }
 
-    fn origin_of(&self, realm: usize) -> &str {
+    pub(crate) fn origin_of(&self, realm: usize) -> &str {
         self.origins.get(&realm).map_or("null", String::as_str)
     }
 

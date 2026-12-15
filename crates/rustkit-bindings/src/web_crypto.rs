@@ -61,7 +61,7 @@ pub(crate) fn install(runtime: &mut JsRuntime) -> Result<(), JsError> {
         }),
     )?;
     runtime
-        .evaluate_script(include_str!("web_crypto.js"))
+        .install_script(include_str!("web_crypto.js"))
         .map(|_| ())
 }
 

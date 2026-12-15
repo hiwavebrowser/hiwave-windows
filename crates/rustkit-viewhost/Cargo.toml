@@ -9,6 +9,8 @@ license = "AGPL-3.0-or-later"
 [dependencies]
 # RustKit core (for input event types)
 rustkit-core = { path = "../rustkit-core" }
+# CH3.A8: the accessibility snapshot the view answers the platform from
+rustkit-a11y = { path = "../rustkit-a11y" }
 
 # Error handling
 thiserror = "1.0"

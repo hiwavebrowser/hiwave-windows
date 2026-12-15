@@ -122,6 +122,54 @@ fn from_js_str_radix(src: JsStr<'_>, radix: u8) -> Option<f64> {
         .iter()
         .map(|x| u8::try_from(x).expect("should be ascii string"));
 
+    // HIWAVE PATCH (parseint-precision): a value that does not fit the exact u64 path below is
+    // rounded once, correctly, for the radixes the spec requires exactly (2, 4, 8, 10, 16, 32):
+    // radix 10 through the standard library's correctly rounded decimal parse, the powers of two
+    // from their leading bits with a sticky bit. Upstream accumulated `result * radix + digit` in
+    // f64, rounding at every step: `parseInt("18446462598732840000")` was 18446462598732839000
+    // (Chrome 148: 18446462598732840000), which failed JetStream's OfflineAssembler in the page.
+    // The other radixes may be approximated (step 14); they follow V8's approximation (32-bit parts,
+    // `result * multiplier + part` in f64, StringToIntHelper::HandleGenericCase), so a long base-36
+    // string reads as Chrome reads it.
+    if !can_not_overflow(radix, src.len()) {
+        if radix == 10 {
+            let digits: String = src.clone().map(char::from).collect();
+            return digits.parse::<f64>().ok();
+        }
+        if radix.is_power_of_two() {
+            let bits = radix.trailing_zeros();
+            let (mut acc, mut scale, mut sticky) = (0u128, 0i32, false);
+            for c in src.clone() {
+                let d = u128::from(to_digit(c, radix)?);
+                if 128 - acc.leading_zeros() + bits <= 120 {
+                    acc = (acc << bits) | d;
+                } else {
+                    // Past 120 significant bits only "is anything left" matters for rounding.
+                    scale += bits as i32;
+                    sticky |= d != 0;
+                }
+            }
+            let value = (acc | u128::from(sticky)) as f64;
+            return Some(if scale == 0 { value } else { value * 2f64.powi(scale) });
+        }
+        const MAXIMUM_MULTIPLIER: u32 = u32::MAX / 36;
+        let (mut result, mut digits) = (0f64, src.clone().peekable());
+        while digits.peek().is_some() {
+            let (mut part, mut multiplier) = (0u32, 1u32);
+            while let Some(&c) = digits.peek() {
+                let m = multiplier * u32::from(radix);
+                if m > MAXIMUM_MULTIPLIER {
+                    break;
+                }
+                part = part * u32::from(radix) + u32::from(to_digit(c, radix)?);
+                multiplier = m;
+                digits.next();
+            }
+            result = result * f64::from(multiplier) + f64::from(part);
+        }
+        return Some(result);
+    }
+
     let result = if can_not_overflow(radix, src.len()) {
         let mut result = 0;
         for c in src {

@@ -370,3 +370,26 @@ fn script_writes_to_a_control_value_need_no_activation() {
         "set by script!"
     );
 }
+
+/// HTML §6.4.3's activation-triggering input events for a mouse: `mousedown` and
+/// `pointerdown` (and `keydown`, not Escape), never `mouseup`/`pointerup` (those count only
+/// for non-mouse pointers). R1 on #1850: a page that called `window.open` in both its
+/// mousedown and its click handler opened two tabs for one click, because the mouseup
+/// granted a second activation; Chrome 148 opens one.
+#[test]
+fn only_the_press_of_a_mouse_click_grants_user_activation() {
+    let p = web_page();
+    let node = p.id("plain");
+    let data = MouseEventBindingData::default();
+    for up in ["mouseup", "pointerup", "click"] {
+        p.b.fire_mouse_event(node, up, &data).unwrap();
+        assert!(!p.b.has_transient_activation(), "{up} must not grant activation");
+    }
+    p.b.fire_mouse_event(node, "mousedown", &data).unwrap();
+    assert!(p.b.has_transient_activation(), "mousedown grants activation");
+    assert!(p.b.consume_user_activation());
+    p.b.fire_mouse_event(node, "mouseup", &data).unwrap();
+    assert!(!p.b.has_transient_activation(), "a consumed activation is not re-granted by the mouseup");
+    p.b.fire_mouse_event(node, "pointerdown", &data).unwrap();
+    assert!(p.b.has_transient_activation(), "pointerdown grants activation");
+}

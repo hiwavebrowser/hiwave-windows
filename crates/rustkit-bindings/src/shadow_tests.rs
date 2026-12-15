@@ -252,3 +252,116 @@ fn attach_shadow_over_a_declarative_root_returns_it_emptied() {
     );
     assert_eq!(thrown(&b, "document.getElementById('h').attachShadow({ mode: 'open' });"), "NotSupportedError");
 }
+
+/// Two nested shadow trees (open, then closed) under the document: the listeners at every level log the
+/// target they see and the composed path, as RETARGET-ROOTNODE's expected values from pinned Chrome
+/// 148.0.7778.216 (headless, a file page running the same script).
+const RETARGET_PAGE: &str = "<html><body><div id=top><div id=h1></div></div></body></html>";
+
+const RETARGET_JS: &str = "\
+    function nm(n) { return n === null ? 'null' : n === window ? 'window' : n === document ? 'document' : n.nodeType === 11 ? '#' + (n.host ? n.host.id : '?') : (n.id || n.nodeName); } \
+    function path(e) { return e.composedPath().map(nm).join('>'); } \
+    var h1 = document.getElementById('h1'); \
+    var r1 = h1.attachShadow({ mode: 'open' }); r1.innerHTML = '<div id=m><div id=h2></div></div>'; \
+    var h2 = r1.getElementById('h2'); \
+    var r2 = h2.attachShadow({ mode: 'closed' }); r2.innerHTML = '<p id=in><button id=b></button></p>'; \
+    var b = r2.getElementById('b'); \
+    function run(init, from) { \
+        var log = []; \
+        var nodes = [['win', window], ['doc', document], ['top', document.getElementById('top')], ['h1', h1], ['r1', r1], ['m', r1.getElementById('m')], ['h2', h2], ['r2', r2], ['in', r2.getElementById('in')], ['b', b]]; \
+        var fns = nodes.map(function (p) { var f = function (e) { log.push(p[0] + ':t=' + nm(e.target) + ':p=' + path(e)); }; p[1].addEventListener('x', f); return [p[1], f]; }); \
+        from.dispatchEvent(new Event('x', init)); \
+        fns.forEach(function (q) { q[0].removeEventListener('x', q[1]); }); \
+        return log.join(' | '); \
+    }";
+
+/// What each listener saw, with the composed path kept only for the listeners inside the closed tree:
+/// outside it Chrome's `composedPath()` leaves the closed tree's nodes out and this engine's does not
+/// yet (a separate difference from retargeting, filed as its own row), so the path is not compared there.
+fn targets_and_inner_paths(log: &str) -> String {
+    log.split(" | ")
+        .map(|entry| {
+            let label = entry.split(':').next().unwrap_or("");
+            if ["b", "in", "r2"].contains(&label) { entry.to_string() } else { entry.split(":p=").next().unwrap().to_string() }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+#[test]
+fn a_composed_event_from_a_closed_shadow_tree_is_retargeted_at_every_listener() {
+    let b = bound_to(RETARGET_PAGE);
+    b.evaluate(RETARGET_JS).unwrap();
+    // Pinned Chrome 148.0.7778.216: every listener outside the closed root sees `h2`, then `h1`.
+    let got = targets_and_inner_paths(&ev(&b, "run({ bubbles: true, composed: true }, b)"));
+    assert_eq!(
+        got,
+        "b:t=b:p=b>in>#h2>h2>m>#h1>h1>top>BODY>HTML>document>window | in:t=b:p=b>in>#h2>h2>m>#h1>h1>top>BODY>HTML>document>window | r2:t=b:p=b>in>#h2>h2>m>#h1>h1>top>BODY>HTML>document>window | h2:t=h2 | m:t=h2 | r1:t=h2 | h1:t=h1 | top:t=h1 | doc:t=h1 | win:t=h1"
+    );
+}
+
+#[test]
+fn an_event_that_is_not_composed_stops_at_the_shadow_root_it_started_in() {
+    let b = bound_to(RETARGET_PAGE);
+    b.evaluate(RETARGET_JS).unwrap();
+    assert_eq!(
+        ev(&b, "run({ bubbles: true, composed: false }, b)"),
+        "b:t=b:p=b>in>#h2 | in:t=b:p=b>in>#h2 | r2:t=b:p=b>in>#h2"
+    );
+}
+
+#[test]
+fn events_from_a_host_and_from_the_open_tree_see_the_targets_chrome_gives_them() {
+    let b = bound_to(RETARGET_PAGE);
+    b.evaluate(RETARGET_JS).unwrap();
+    assert_eq!(
+        ev(&b, "run({ bubbles: true, composed: true }, h2)"),
+        "h2:t=h2:p=h2>m>#h1>h1>top>BODY>HTML>document>window | m:t=h2:p=h2>m>#h1>h1>top>BODY>HTML>document>window | \
+         r1:t=h2:p=h2>m>#h1>h1>top>BODY>HTML>document>window | h1:t=h1:p=h2>m>#h1>h1>top>BODY>HTML>document>window | \
+         top:t=h1:p=h2>m>#h1>h1>top>BODY>HTML>document>window | doc:t=h1:p=h2>m>#h1>h1>top>BODY>HTML>document>window | \
+         win:t=h1:p=h2>m>#h1>h1>top>BODY>HTML>document>window"
+    );
+    assert_eq!(
+        ev(&b, "run({ bubbles: true, composed: true }, r1.getElementById('m'))"),
+        "m:t=m:p=m>#h1>h1>top>BODY>HTML>document>window | r1:t=m:p=m>#h1>h1>top>BODY>HTML>document>window | \
+         h1:t=h1:p=m>#h1>h1>top>BODY>HTML>document>window | top:t=h1:p=m>#h1>h1>top>BODY>HTML>document>window | \
+         doc:t=h1:p=m>#h1>h1>top>BODY>HTML>document>window | win:t=h1:p=m>#h1>h1>top>BODY>HTML>document>window"
+    );
+    // After a composed dispatch the target is the outermost host, and there is no path.
+    assert_eq!(
+        ev(&b, "var e = new Event('x', { bubbles: true, composed: true }); b.dispatchEvent(e); [nm(e.target), e.composedPath().length, e.eventPhase, e.currentTarget === null].join()"),
+        "h1,0,0,true"
+    );
+}
+
+/// An event dispatched deep in a tree retargeted once per listener at a cost of two parent reads per
+/// level (RETARGET-ROOTNODE: 410,000 host calls on microsoft.com, 15% of its work units). The host
+/// calls of one dispatch grow with the path, not with the path times the depth.
+#[test]
+fn a_dispatch_costs_host_calls_in_proportion_to_its_path_not_its_path_times_depth() {
+    fn calls_for_one_dispatch(depth: usize) -> u64 {
+        rustkit_js::set_host_call_timing(true);
+        let mut html = String::from("<html><body><div id=host></div>");
+        for i in 0..depth {
+            html.push_str(&format!("<div class=n id=n{i}>"));
+        }
+        html.push_str("<b id=leaf></b>");
+        html.push_str(&"</div>".repeat(depth));
+        html.push_str("</body></html>");
+        let b = bound_to(&html);
+        // Any shadow root installs the retargeting hooks, as a page with a web component has.
+        b.evaluate("document.getElementById('host').attachShadow({ mode: 'open' });").unwrap();
+        b.evaluate("var n = 0; var bump = function () { n++; }; var el = document.getElementById('leaf'); while (el) { el.addEventListener('x', bump); el = el.parentNode; } document.addEventListener('x', bump);").unwrap();
+        let before = rustkit_js::host_call_totals();
+        b.evaluate("document.getElementById('leaf').dispatchEvent(new Event('x', { bubbles: true }));").unwrap();
+        let calls = rustkit_js::host_call_totals().since(&before).calls;
+        assert_eq!(ev(&b, "String(n)"), (depth + 4).to_string(), "every ancestor heard it (the leaf, the divs, body, html, document)");
+        rustkit_js::set_host_call_timing(false);
+        calls
+    }
+    let (shallow, deep, deeper) = (calls_for_one_dispatch(10), calls_for_one_dispatch(60), calls_for_one_dispatch(240));
+    assert!(deep <= 6 * 64, "a dispatch through a 60-deep tree made {deep} host calls ({shallow} through a 10-deep one)");
+    // Linear in the path, not quadratic: 180 more levels cost at most 6 more calls each (the walk cost
+    // two parent reads a level for every listener, so it grew with the square).
+    assert!(deeper <= deep + 6 * 180, "a 240-deep tree made {deeper} host calls, a 60-deep one {deep}");
+}

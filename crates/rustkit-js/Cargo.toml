@@ -7,15 +7,23 @@ authors = ["HiWave Team"]
 license = "AGPL-3.0-or-later"
 
 [features]
+# FLIGHT-RECORDER: compile the event recorder in (rustkit-flight).
+flight-recorder = ["rustkit-flight/enabled"]
 default = ["boa"]
 # Use Boa (pure Rust, lightweight, good for development)
-boa = ["boa_engine"]
+boa = ["boa_engine", "rustkit-wasm"]
+script-phase-tracing = ["boa"]
 # Use V8 (production-ready, requires native build)
 # v8 = ["v8"]
 
 [dependencies]
+rustkit-flight = { path = "../rustkit-flight" }
 # Pure Rust JS engine (default)
-boa_engine = { version = "0.22", optional = true }
+# `annex-b`: ES Annex B (HTML-like comments, the legacy RegExp grammar, web-compat function
+# declarations in blocks), which every browser ships and pages rely on (SCRIPT-ANNEX-B).
+boa_engine = { version = "0.22", optional = true, features = ["annex-b"] }
+# WebAssembly (WASM W1): the wasmi side, behind the same feature as Boa.
+rustkit-wasm = { path = "../rustkit-wasm", optional = true }
 
 # Module specifier resolution (module.rs)
 url = "2.5"
@@ -36,6 +44,7 @@ tracing = "0.1"
 tokio = { version = "1.42", features = ["sync", "time"] }
 
 [dev-dependencies]
+rustkit-flight = { path = "../rustkit-flight", features = ["enabled"] }
 # Only to force a collection in tests/gc_weak_cycle.rs.
 boa_gc = "0.22"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

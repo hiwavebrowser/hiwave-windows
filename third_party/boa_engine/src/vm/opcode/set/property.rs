@@ -42,6 +42,24 @@ fn has_ordinary_set(object: &JsObject) -> bool {
     std::ptr::fn_addr_eq(object.vtable().__set__, ordinary)
 }
 
+/// HIWAVE PATCH (ic-mono-write): a cached slot this site may write in place as [[Set]] would, given
+/// that the receiver is the object: the slot is the object's own (not `PROTOTYPE`: a data property
+/// found on the prototype is defined on the receiver, never written where it was found), and the
+/// object's [[DefineOwnProperty]] is the ordinary one, or it is an array and the name is not
+/// `length` (array-length-ic: an Array subclass instance can share the shape of an object with a
+/// writable own `length`). One place for both the mono fast path and the cached path below, so a
+/// later tightening reaches both (an R1 nit on #1618).
+#[inline(always)]
+fn own_slot_written_in_place(
+    object: &JsObject,
+    slot: crate::object::shape::slot::Slot,
+    name: &crate::JsString,
+) -> bool {
+    !slot.attributes.contains(SlotAttributes::PROTOTYPE)
+        && (has_ordinary_define_own_property(object)
+            || (object.is_array() && *name != StaticJsStrings::LENGTH))
+}
+
 fn set_by_name(
     value: RegisterOperand,
     value_object: &JsValue,
@@ -49,6 +67,36 @@ fn set_by_name(
     index: IndexOperand,
     context: &mut Context,
 ) -> JsResult<()> {
+    // HIWAVE PATCH (ic-mono-write): a write to an own data property on the site's first shape, by
+    // address (`InlineCache::mono_hit`), as a read site answers it: no `to_object` clone of the
+    // receiver, no entry-list walk (a weak upgrade per entry), one mutable borrow. The conditions
+    // are the cached path's below for an own data slot (the receiver is the object; ordinary
+    // [[DefineOwnProperty]], or an array and not its `length`). A site caches a slot only after a
+    // [[Set]] that succeeded, and a property made read-only or an object frozen has another shape,
+    // so a hit is a writable data property. Anything else takes the path below.
+    if std::ptr::eq(value_object, receiver)
+        && let Some(object) = value_object.as_object_ref()
+    {
+        let ic = &context.vm.frame().code_block().ic[usize::from(index)];
+        let shape_addr = object.borrow().shape().to_addr_usize();
+        if let Some(slot) = ic.mono_hit(shape_addr)
+            && !slot.attributes.is_accessor_descriptor()
+            && own_slot_written_in_place(&object, slot, &ic.name)
+        {
+            let value = context.vm.get_register(value.into()).clone();
+            let mut object_borrowed = object.borrow_mut();
+            if let Some(cell) = object_borrowed
+                .properties_mut()
+                .storage
+                .get_mut(slot.index as usize)
+            {
+                *cell = value;
+                return Ok(());
+            }
+        }
+    }
+    // END HIWAVE PATCH
+
     let value = context.vm.get_register(value.into()).clone();
 
     let object = value_object.to_object(context)?;
@@ -75,15 +123,9 @@ fn set_by_name(
         // is defined on the receiver, never written where it was found) and the receiver must be
         // the object.
         && ((slot.attributes.is_accessor_descriptor() && has_ordinary_set(&object))
-            || (!slot.attributes.contains(SlotAttributes::PROTOTYPE)
-                && receiver_is_object
-                // HIWAVE PATCH (array-length-ic): and only on an object whose [[DefineOwnProperty]]
-                // is the ordinary one, or on an array for any name but `length`. An Array subclass
-                // instance has the same shape as `Object.create(Q.prototype)` given a writable own
-                // `length`, so a site that cached that object's `length` would otherwise write a
-                // real array's `length` past ArraySetLength.
-                && (has_ordinary_define_own_property(&object)
-                    || (object.is_array() && ic.name != StaticJsStrings::LENGTH))))
+            || (receiver_is_object
+                // HIWAVE PATCH (array-length-ic, ic-mono-write): see `own_slot_written_in_place`.
+                && own_slot_written_in_place(&object, slot, &ic.name)))
     {
         let slot_index = slot.index as usize;
 
@@ -125,6 +167,38 @@ fn set_by_name(
     }
     drop(object_borrowed);
 
+    // HIWAVE PATCH (ic-add-transition): a cached ADD. When the object is the receiver, sets and
+    // defines the ordinary way, is extensible, has the shape a recorded add started from, and
+    // nothing up its chain has gained the name since (the entry's ChainGuard), the ordinary [[Set]]
+    // would walk the chain, find nothing, and CreateDataProperty on the object: the same shape
+    // transition and a new storage slot. Done here directly.
+    // A site with no cached add that may record no more (polymorphic for adds) skips this.
+    let (has_add, may_record) = ic.add_state();
+    let add_eligible = (has_add || may_record)
+        && receiver_is_object
+        && has_ordinary_set(&object)
+        && has_ordinary_define_own_property(&object);
+    let mut add_before = None;
+    if add_eligible {
+        let borrowed = object.borrow();
+        if borrowed.extensible {
+            let len = borrowed.properties().storage.len();
+            let shape = borrowed.shape();
+            let hit = if has_add { ic.add_target(shape, len, shape.prototype()) } else { None };
+            if let Some(new) = hit {
+                drop(borrowed);
+                let mut borrowed = object.borrow_mut();
+                let properties = borrowed.properties_mut();
+                properties.shape = new;
+                properties.storage.push(value);
+                return Ok(());
+            }
+            if may_record {
+                add_before = Some((shape.clone(), len));
+            }
+        }
+    }
+
     let name: PropertyKey = ic.name.clone().into();
 
     let context = &mut InternalMethodPropertyContext::new(context);
@@ -133,6 +207,15 @@ fn set_by_name(
         return Err(JsNativeError::typ()
             .with_message(format!("cannot set non-writable property: {name}"))
             .into());
+    }
+
+    // HIWAVE PATCH (ic-add-transition): record an add the ordinary [[Set]] just made.
+    if succeeded && let Some((old, len)) = add_before {
+        let borrowed = object.borrow();
+        if borrowed.properties().storage.len() == len + 1 {
+            let ic = &context.vm.frame().code_block.ic[usize::from(index)];
+            ic.record_add(&old, borrowed.shape(), len);
+        }
     }
 
     // Cache the property.
@@ -271,6 +354,29 @@ impl SetPropertyByValue {
                     &value,
                     &mut context.into(),
                 )?;
+                return Ok(());
+            }
+        }
+
+        // HIWAVE PATCH (computed-data): a computed string write to an
+        // existing writable own data property of a plain object. Look up
+        // the current shape each time, including after delete or freeze.
+        // An object key can run script during conversion, so leave it to
+        // the full operation, as well as additions and distinct receivers.
+        if let Some(name) = context.vm.get_register(key.into()).as_string()
+            && let Some(base) = context.vm.get_register(object.into()).as_object_ref()
+            && base.is_ordinary()
+            && context.vm.get_register(receiver.into()).as_object_ref()
+                .is_some_and(|r| JsObject::equals(&r, &base))
+            && let key @ PropertyKey::String(_) = PropertyKey::from(name)
+        {
+            let mut data = base.borrow_mut();
+            if let Some(slot) = data.shape().lookup(&key)
+                && slot.attributes.contains(SlotAttributes::WRITABLE)
+                && !slot.attributes.is_accessor_descriptor()
+                && let Some(cell) = data.properties_mut().storage.get_mut(slot.index as usize)
+            {
+                *cell = context.vm.get_register(value.into()).clone();
                 return Ok(());
             }
         }

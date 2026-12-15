@@ -67,7 +67,23 @@ else:
 PINNED_CHROME_VERSION = "148.0.7778.216"
 
 LOAD_TIMEOUT_MS = 30000
+# NAV-FOLLOW-HOME-SCRIPT-NAV: the RustKit capture follows the page's own script navigations (a JS
+# interstitial that submits a form on DOMContentLoaded, `location.replace`, a meta refresh) up to
+# this many times, as the app does, so the frame, the text and the archived HAR are the page the
+# user lands on, not the interstitial. Only a navigation asked for by the end of the load is
+# followed, with no extra wait (parity-capture's --follow-wait-ms stays 0): a page that asks for
+# none captures as before, and the load's work counters stay the first document's (each followed
+# hop carries its own). The Chrome side needs no flag: page.goto plus CHROME_SETTLE_MS follows any
+# number of script navigations natively, with no cap (its final_url records where it landed).
+FOLLOW_SCRIPT_NAV = realsite_har.FOLLOW_SCRIPT_NAV
+# The board's capture method, in every run's summary.json and site record, so trend and diff tools
+# can tell runs before NAV-FOLLOW-HOME-SCRIPT-NAV (no marker) from runs after it.
+CAPTURE_METHOD = {"follow_script_navigation": FOLLOW_SCRIPT_NAV, "follow_wait_ms": 0}
 BLANK_MIN_FRACTION = 0.02
+# A frame under the floor is blank only if it also has under this share of Chrome's own
+# non-background fraction for the site: a sparse white page (chatgpt: Chrome 3.29 %) sits near
+# the floor in Chrome too (coordinator, 2026-12-07).
+BLANK_CHROME_RATIO = 0.5
 READABLE_MIN = 0.80
 # Pete 2026-11-06: "raise the real site board to 20% looks right for now"
 # (was 15 % since T1). docs/GATES.md lists every gate.
@@ -132,8 +148,14 @@ def non_background_fraction(ppm_path):
     """Fraction of pixels that differ (any channel > 8) from the dominant colour.
 
     The dominant colour is the most frequent; on a tie, the smallest packed RGB (numpy's unique
-    + argmax). Without numpy (the Linux gate box has none) the same value is computed in Python."""
-    w, h, rgb = load_ppm(ppm_path)
+    + argmax). Without numpy (the Linux gate box has none) the same value is computed in Python.
+    A .png (Chrome's screenshot) is read with parity_image."""
+    if Path(ppm_path).suffix.lower() == ".png":
+        import parity_image
+        img = parity_image.read_image(Path(ppm_path))
+        w, h, rgb = img.width, img.height, img.rgb
+    else:
+        w, h, rgb = load_ppm(ppm_path)
     try:
         import numpy as np
     except ModuleNotFoundError:
@@ -181,12 +203,14 @@ def rustkit_viewport_text(display_list_path, width, height):
     return " ".join(runs)
 
 
-if sys.platform.startswith("linux"):
-    # The honest Linux HiWave UA: rustkit_http::default_user_agent() on Linux, never Chrome's.
-    PRODUCT_UA = "Mozilla/5.0 (X11; Linux x86_64) HiWave/1.0 RustKit/1.0"
-else:
-    PRODUCT_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
-                  "(KHTML, like Gecko) Version/17.4 Safari/605.1.15 HiWave/1.0")
+# HiWave's network identity profile (docs/NETWORK_IDENTITY.md), as
+# rustkit_common::identity::user_agent() builds it; scripts/tests/test_network_identity.py
+# keeps the two in step.
+_UA_PLATFORM = ("X11; Linux x86_64" if sys.platform.startswith("linux")
+                else "Windows NT 10.0; Win64; x64" if sys.platform == "win32"
+                else "Macintosh; Intel Mac OS X 10_15_7")
+PRODUCT_UA = ("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/148.0.0.0 Safari/537.36 HiWave/1.6.0" % _UA_PLATFORM)
 
 
 def probe_access(url):
@@ -484,11 +508,34 @@ def pixel_diff(a, b, diff_png, env):
     return res
 
 
-def capture_flags(archive):
-    """Every flag score_site passes parity-capture (--dump-har only while archiving)."""
+def capture_flags(archive, app_budget=False):
+    """Every flag score_site passes parity-capture (--dump-har only while archiving,
+    --script-budget-ms and --interrupt-scripts only with the app-budget arm)."""
     flags = ["--url", "--width", "--height", "--timeout-ms", "--dump-frame",
-             "--dump-display-list", "--dump-scripts"]
-    return flags + (["--dump-har"] if archive else [])
+             "--dump-display-list", "--dump-scripts", "--follow-script-navigation"]
+    return flags + (["--dump-har"] if archive else []) + (["--script-budget-ms", "--interrupt-scripts"] if app_budget else [])
+
+
+# RS-PAIR-APP-BUDGET-ARM. The board's primary bar is measured at the engine's 5 s script budget on purpose
+# (a page that needs more script than that is a slow page). The app gives content views more; a site
+# whose capture ran a script over budget is captured again at the app's budget, so a page the user sees
+# whole and the board sees cut off (microsoft.com, 2026-12-06) is told apart from one broken for both.
+APP_BUDGET_SOURCE = REPO / "crates" / "hiwave-app" / "src" / "webview_rustkit.rs"
+
+
+def app_budget_ms():
+    """The app's content-view script budget, `LIVE_SCRIPT_BUDGET_MS`, read from its source so the arm
+    cannot drift from what the app does. A source without it is an instrument failure."""
+    m = re.search(r"const LIVE_SCRIPT_BUDGET_MS: u64 = ([0-9_]+);", APP_BUDGET_SOURCE.read_text(encoding="utf-8"))
+    if not m:
+        raise RuntimeError("LIVE_SCRIPT_BUDGET_MS not found in %s" % APP_BUDGET_SOURCE)
+    return int(m.group(1).replace("_", ""))
+
+
+def ran_over_budget(rk):
+    """Whether a capture's result reports a script stopped by the script budget."""
+    stats = (rk or {}).get("script_stats") or {}
+    return (stats.get("over_budget") or 0) > 0
 
 
 def capture_flags_missing(capture_bin, flags):
@@ -502,7 +549,99 @@ def capture_flags_missing(capture_bin, flags):
     return [f for f in flags if not re.search(r"(^|[\s,\[])" + re.escape(f) + r"([\s=,\]]|$)", text, re.M)]
 
 
-def score_site(site, capture_bin, outdir, width, height, env):
+def oracle_is_blank(chrome_frac):
+    """Chrome's own frame is under the same floor: no reference to relax the floor against
+    (#1774 R1: a blank frame judged against a blank Chrome frame passed)."""
+    return chrome_frac is not None and chrome_frac < BLANK_MIN_FRACTION
+
+
+def frame_is_blank(frac, chrome_frac=None):
+    """Blank: under BLANK_MIN_FRACTION and, when Chrome's own fraction for the site is known and
+    clears that floor, under BLANK_CHROME_RATIO of it. docs/GATES.md "Real-site board LOADS"."""
+    if frac >= BLANK_MIN_FRACTION:
+        return False
+    if chrome_frac is None or oracle_is_blank(chrome_frac):
+        return True
+    return frac < BLANK_CHROME_RATIO * chrome_frac
+
+
+def oracle_fraction(oracle_png):
+    """Chrome's own non-background fraction for the site (None: no usable oracle frame)."""
+    if oracle_png is None or not Path(oracle_png).exists():
+        return None
+    try:
+        return non_background_fraction(oracle_png)
+    except Exception:  # an unreadable screenshot is no oracle: the plain floor holds
+        return None
+
+
+def rustkit_loads(rk, rk_err, rk_frame, chrome_frac=None):
+    """LOADS for one RustKit capture: (pass, why, non-background fraction or None)."""
+    if rk is None or rk.get("status") != "ok":
+        return False, (rk or {}).get("error") or rk_err, None
+    if not rk_frame.exists():
+        return False, "no frame written", None
+    frac = non_background_fraction(rk_frame)
+    if frame_is_blank(frac, chrome_frac):
+        why = "blank frame (%.2f%% non-background" % (frac * 100)
+        if oracle_is_blank(chrome_frac):
+            why = "oracle-blank: %s; Chrome %.2f%% is under the floor too" % (why, chrome_frac * 100)
+        elif chrome_frac is not None:
+            why += "; Chrome %.2f%%" % (chrome_frac * 100)
+        return False, why + ")", frac
+    return True, None, frac
+
+
+def rustkit_readable(loads, rk_dl, cw, chrome, width, height):
+    """READABLE for one RustKit capture against Chrome's first-viewport words `cw` (None: no oracle)."""
+    readable = {"pass": False}
+    if cw is None:
+        readable["why"] = "chrome capture failed: %s" % (
+            chrome[0].get("oracle_blocked") or chrome[0].get("error"))
+        readable["oracle_failed"] = True
+        return readable
+    rw = set()
+    if loads and rk_dl.exists():
+        rw = words(rustkit_viewport_text(rk_dl, width, height))
+    readable["chrome_words"] = len(cw)
+    readable["rustkit_words"] = len(rw)
+    if not cw:
+        readable["why"] = "chrome shows no text in first viewport (unscored, 0 points)"
+        readable["unscored"] = True
+    else:
+        hit = len(cw & rw) / len(cw)
+        readable["ratio"] = round(hit, 4)
+        readable["pass"] = hit >= READABLE_MIN
+        readable["missing_sample"] = sorted(cw - rw)[:25]
+    return readable
+
+
+def rustkit_looks(loads, rk_frame, diff_png, oracle_png, ok_tags, noise_pct, env):
+    """LOOKS RIGHT for one RustKit capture against the oracle's screenshot (None: no oracle);
+    `noise_pct` is Chrome's self-diff when both Chrome captures landed."""
+    looks = {"pass": False}
+    if oracle_png is None:
+        looks["why"] = "chrome capture failed"
+        looks["oracle_failed"] = True
+        return looks
+    if len(ok_tags) == 2:
+        looks["chrome_self_diff"] = noise_pct
+    if loads:
+        diff = pixel_diff(oracle_png, rk_frame, diff_png, env)
+        looks["diff"] = diff.get("diffPercent")
+        if diff.get("instrumentFailure") or diff.get("error"):
+            looks["why"] = diff.get("instrumentFailure") or diff.get("error")
+    else:
+        looks["why"] = "rustkit did not load"
+    if noise_pct is not None and noise_pct > LOOKS_RIGHT_MAX:
+        looks["unstable"] = True
+        looks["why"] = "chrome-vs-chrome %.1f%% > %.0f%% (unstable, 0 points)" % (noise_pct, LOOKS_RIGHT_MAX)
+    elif looks.get("diff") is not None and not looks.get("why"):
+        looks["pass"] = looks["diff"] <= LOOKS_RIGHT_MAX
+    return looks
+
+
+def score_site(site, capture_bin, outdir, width, height, env, app_budget=None):
     sid, url = site["id"], site["url"]
     d = outdir / sid
     d.mkdir(parents=True, exist_ok=True)
@@ -542,13 +681,16 @@ def score_site(site, capture_bin, outdir, width, height, env):
         # Every flag here is in capture_flags(), which the preflight checks against the binary.
         [str(capture_bin), "--url", url, "--width", str(width), "--height", str(height),
          "--timeout-ms", str(LOAD_TIMEOUT_MS), "--dump-frame", str(rk_frame),
-         "--dump-display-list", str(rk_dl), "--dump-scripts", str(rk_scripts)]
+         "--dump-display-list", str(rk_dl), "--dump-scripts", str(rk_scripts),
+         "--follow-script-navigation", str(FOLLOW_SCRIPT_NAV)]
         + (["--dump-har", str(rustkit_raw)] if archive else []),
         timeout=LOAD_TIMEOUT_MS // 1000 + 15,
     )
     rec["rustkit"] = rk if rk is not None else {"status": "crash", "error": rk_err,
                                                 "exit_code": rk_code}
     rec["rustkit"]["wall_ms"] = int((time.time() - started) * 1000)
+    mark_cut(rec)
+    rec["capture_method"] = dict(CAPTURE_METHOD)
     if archive:
         cap = realsite_har.cap_bytes()
         rec["inputs"] = {
@@ -557,18 +699,12 @@ def score_site(site, capture_bin, outdir, width, height, env):
         }
 
     # LOADS
-    loads, loads_why = False, None
-    if rk is None or rk.get("status") != "ok":
-        loads_why = (rk or {}).get("error") or rk_err
-    elif not rk_frame.exists():
-        loads_why = "no frame written"
-    else:
-        frac = non_background_fraction(rk_frame)
+    chrome_frac = oracle_fraction(d / f"chrome-{oracle}.png") if chrome_ok else None
+    if chrome_frac is not None:
+        rec["chrome_non_background_fraction"] = round(chrome_frac, 4)
+    loads, loads_why, frac = rustkit_loads(rk, rk_err, rk_frame, chrome_frac)
+    if frac is not None:
         rec["rustkit"]["non_background_fraction"] = round(frac, 4)
-        if frac < BLANK_MIN_FRACTION:
-            loads_why = "blank frame (%.2f%% non-background)" % (frac * 100)
-        else:
-            loads = True
     access = probe_access(url)
     rec["access"] = access
     if not loads and access["blocked"]:
@@ -576,52 +712,47 @@ def score_site(site, capture_bin, outdir, width, height, env):
     rec["loads"] = {"pass": loads, "why": loads_why}
 
     # READABLE
-    readable = {"pass": False}
-    if not chrome_ok:
-        readable["why"] = "chrome capture failed: %s" % (
-            chrome[0].get("oracle_blocked") or chrome[0].get("error"))
-        readable["oracle_failed"] = True
-    else:
+    cw = None
+    if chrome_ok:
         cw = words(json.loads((d / f"chrome-{oracle}-text.json").read_text(encoding="utf-8", errors="replace"))["text"])
-        rw = set()
-        if loads and rk_dl.exists():
-            rw = words(rustkit_viewport_text(rk_dl, width, height))
-        readable["chrome_words"] = len(cw)
-        readable["rustkit_words"] = len(rw)
-        if not cw:
-            readable["why"] = "chrome shows no text in first viewport (unscored, 0 points)"
-            readable["unscored"] = True
-        else:
-            hit = len(cw & rw) / len(cw)
-            readable["ratio"] = round(hit, 4)
-            readable["pass"] = hit >= READABLE_MIN
-            readable["missing_sample"] = sorted(cw - rw)[:25]
-    rec["readable"] = readable
+    rec["readable"] = readable = rustkit_readable(loads, rk_dl, cw, chrome, width, height)
 
     # LOOKS RIGHT
-    looks = {"pass": False}
-    if not chrome_ok:
-        looks["why"] = "chrome capture failed"
-        looks["oracle_failed"] = True
-    else:
-        if len(ok_tags) == 2:
-            noise = pixel_diff(d / "chrome-a.png", d / "chrome-b.png", None, env)
-            looks["chrome_self_diff"] = noise.get("diffPercent")
-        if loads:
-            diff = pixel_diff(d / f"chrome-{oracle}.png", rk_frame, d / "diff.png", env)
-            looks["diff"] = diff.get("diffPercent")
-            if diff.get("instrumentFailure") or diff.get("error"):
-                looks["why"] = diff.get("instrumentFailure") or diff.get("error")
-        else:
-            looks["why"] = "rustkit did not load"
-        noise_pct = looks.get("chrome_self_diff")
-        if noise_pct is not None and noise_pct > LOOKS_RIGHT_MAX:
-            looks["unstable"] = True
-            looks["why"] = "chrome-vs-chrome %.1f%% > %.0f%% (unstable, 0 points)" % (
-                noise_pct, LOOKS_RIGHT_MAX)
-        elif looks.get("diff") is not None and not looks.get("why"):
-            looks["pass"] = looks["diff"] <= LOOKS_RIGHT_MAX
-    rec["looks_right"] = looks
+    noise_pct = None
+    if chrome_ok and len(ok_tags) == 2:
+        noise_pct = pixel_diff(d / "chrome-a.png", d / "chrome-b.png", None, env).get("diffPercent")
+    oracle_png = d / f"chrome-{oracle}.png" if chrome_ok else None
+    rec["looks_right"] = looks = rustkit_looks(loads, rk_frame, d / "diff.png", oracle_png, ok_tags, noise_pct, env)
+
+    # The app-budget arm: the same site again at the app's script budget, scored against the same
+    # Chrome reference, beside the primary score (which stays the 5 s capture's).
+    if app_budget and ran_over_budget(rk):
+        ad = d / "app-budget"
+        ad.mkdir(parents=True, exist_ok=True)
+        a_frame, a_dl = ad / "rustkit.ppm", ad / "rustkit-display-list.json"
+        a_started = time.time()
+        a_rk, a_err, a_code = run_json(
+            [str(capture_bin), "--url", url, "--width", str(width), "--height", str(height),
+             "--timeout-ms", str(LOAD_TIMEOUT_MS), "--dump-frame", str(a_frame),
+             "--dump-display-list", str(a_dl), "--dump-scripts", str(ad / "rustkit-scripts.json"),
+             "--follow-script-navigation", str(FOLLOW_SCRIPT_NAV),
+             # The app's budget AND its stop: the app stops a script still running at the budget.
+             "--script-budget-ms", str(app_budget), "--interrupt-scripts"],
+            timeout=LOAD_TIMEOUT_MS // 1000 + 15,
+        )
+        arm = {"budget_ms": app_budget}
+        arm["rustkit"] = a_rk if a_rk is not None else {"status": "crash", "error": a_err, "exit_code": a_code}
+        arm["rustkit"]["wall_ms"] = int((time.time() - a_started) * 1000)
+        a_loads, a_why, a_frac = rustkit_loads(a_rk, a_err, a_frame, chrome_frac)
+        if a_frac is not None:
+            arm["rustkit"]["non_background_fraction"] = round(a_frac, 4)
+        arm["loads"] = {"pass": a_loads, "why": a_why}
+        arm["readable"] = rustkit_readable(a_loads, a_dl, cw, chrome, width, height)
+        arm["looks_right"] = rustkit_looks(a_loads, a_frame, ad / "diff.png", oracle_png, ok_tags, noise_pct, env)
+        arm["points"] = int(a_loads) + int(arm["readable"]["pass"]) + int(arm["looks_right"]["pass"])
+        # Its own cut: the arm runs at the app's budget, the likeliest capture to reach the memory cap.
+        mark_cut(arm)
+        rec["app_budget"] = arm
 
     rec["points"] = int(loads) + int(readable["pass"]) + int(looks["pass"])
     (outdir / f"{sid}.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
@@ -642,8 +773,30 @@ def fmt_row(r):
     diff = "%5.1f%%" % lk["diff"] if lk.get("diff") is not None else "   -  "
     noise = "%5.1f%%" % lk["chrome_self_diff"] if lk.get("chrome_self_diff") is not None else "   -  "
     why = r["loads"]["why"] or ""
-    return "%-10s %-4s %-4s %s %-4s %s (cc %s)  %d/3  %s" % (
-        r["id"], mark(r["loads"]), mark(rd), ratio, mark(lk), diff, noise, r["points"], why[:60])
+    arm = "  app-budget %d/3" % r["app_budget"]["points"] if "app_budget" in r else ""
+    return "%-10s %-4s %-4s %s %-4s %s (cc %s)  %d/3%s  %s" % (
+        r["id"], mark(r["loads"]), mark(rd), ratio, mark(lk), diff, noise, r["points"], arm, why[:60])
+
+
+def capture_cut(rk):
+    """Why parity-capture ended the capture early, or None: `"memory"` when it passed its memory cap
+    (`--max-rss-mb`, REPLAY-INTERRUPT-DEFAULT), with `"status": "cut"`."""
+    if isinstance(rk, dict) and rk.get("status") == "cut":
+        return rk.get("cut") or "unknown"
+    return None
+
+
+def mark_cut(rec):
+    """Set `rec["cut"]` (a site record or its app-budget arm) when its RustKit capture was cut."""
+    why = capture_cut(rec.get("rustkit"))
+    if why:
+        rec["cut"] = why
+
+
+def capture_cuts(rows):
+    """{site: why} for the sites whose RustKit capture was cut (`capture_cut`). Not comparable and not
+    scorable: named in the summary, left out of the scorable totals, never a loss in RS-PAIR."""
+    return {r["id"]: why for r in rows for why in [capture_cut(r.get("rustkit"))] if why}
 
 
 def settle_cut_short(rows):
@@ -661,6 +814,7 @@ def summarize(rows, ts, width, height, all_ids, oracle=None):
     summary = {
         "ts": ts,
         "chrome": PINNED_CHROME_VERSION,
+        "capture_method": dict(CAPTURE_METHOD),
         "oracle_headless": headless,
         "oracle_reason": oracle.reason if oracle else "headless (default)",
         "viewport": [width, height],
@@ -682,12 +836,16 @@ def summarize(rows, ts, width, height, all_ids, oracle=None):
                     for r in rows if r["access"]["blocked"]},
         "per_site": {r["id"]: r["points"] for r in rows},
         "settle_cut_short": settle_cut_short(rows),
+        "capture_cut": capture_cuts(rows),
+        # The app-budget arm's points per site captured again (RS-PAIR-APP-BUDGET-ARM); not in the totals.
+        "app_budget": {r["id"]: r["app_budget"]["points"] for r in rows if "app_budget" in r},
     }
     # n/scorable (A2): points on the sites the board can score at all, i.e.
     # neither RustKit's access probe nor Chrome's oracle was blocked.
     # Reported alongside /60, never instead of it.
     scorable = [r for r in rows if not r["access"]["blocked"]
-                and r["id"] not in summary["oracle_blocked"]]
+                and r["id"] not in summary["oracle_blocked"]
+                and r["id"] not in summary["capture_cut"]]
     summary["scorable_sites"] = len(scorable)
     summary["scorable_points"] = sum(r["points"] for r in scorable)
     summary["scorable_max"] = 3 * len(scorable)
@@ -721,6 +879,10 @@ def main():
     ap.add_argument("--oracle-lock-wait", type=int, default=REALWINDOW_LOCK_WAIT_S,
                     help="seconds to wait for a busy real-window lock before ORACLE BLOCKED "
                          "(default %(default)s)")
+    ap.add_argument("--app-budget-arm", action="store_true",
+                    help="capture a site whose scripts ran over the 5 s budget again at the app's script "
+                         "budget (LIVE_SCRIPT_BUDGET_MS) and stop (--interrupt-scripts), scored beside the "
+                         "primary score (RS-PAIR)")
     args = ap.parse_args()
     want_headed = ((args.oracle_headed or os.environ.get("REALSITE_ORACLE_HEADED") == "1")
                    and not (args.oracle_headless or os.environ.get("REALSITE_ORACLE_HEADLESS") == "1"))
@@ -737,12 +899,19 @@ def main():
     env = dict(os.environ)
     chrome_path = env.get("PARITY_CHROME_PATH") or str(DEFAULT_CHROME)
     problems = []
+    app_budget = None
+    if args.app_budget_arm:
+        try:
+            app_budget = app_budget_ms()
+        except (OSError, RuntimeError) as e:
+            problems.append("app-budget arm: %s" % e)
     if not Path(chrome_path).exists():
         problems.append("pinned Chrome not found: %s" % chrome_path)
     if not Path(args.capture_bin).exists():
         problems.append("parity-capture not built: %s" % args.capture_bin)
     else:
-        missing = capture_flags_missing(args.capture_bin, capture_flags(realsite_har.archive_enabled()))
+        missing = capture_flags_missing(args.capture_bin, capture_flags(realsite_har.archive_enabled(),
+                                                                          app_budget=args.app_budget_arm))
         if missing:
             problems.append("parity-capture at %s does not accept %s (older than this board? build it "
                             "from this tree)" % (args.capture_bin, ", ".join(missing)))
@@ -766,7 +935,8 @@ def main():
         with OracleSession(want_headed, lock_wait_s=args.oracle_lock_wait) as oracle:
             for s in sites:
                 oracle.recheck(s["id"])
-                r = score_site(s, Path(args.capture_bin), outdir, width, height, oracle.apply(env))
+                r = score_site(s, Path(args.capture_bin), outdir, width, height, oracle.apply(env),
+                               app_budget=app_budget)
                 print(fmt_row(r), flush=True)
                 rows.append(r)
     except OracleLockBusy as e:
@@ -785,8 +955,13 @@ def main():
         summary["looks_right"], ", ".join(summary["looks_right_unstable"]) or "none",
         ", ".join(summary["oracle_failed"]) or "none"))
     print("BLOCKED %s" % (", ".join("%s (%s)" % kv for kv in summary["blocked"].items()) or "none"))
+    if summary["app_budget"]:
+        print("APP BUDGET (%d ms) %s" % (app_budget, ", ".join(
+            "%s %d/3" % kv for kv in summary["app_budget"].items())))
     print("SETTLE CUT SHORT %s" % (", ".join(summary["settle_cut_short"]) or "none")
           + ("   (timing-bound: not comparable run to run)" if summary["settle_cut_short"] else ""))
+    print("CAPTURE CUT %s" % (", ".join("%s (%s)" % kv for kv in summary["capture_cut"].items()) or "none")
+          + ("   (not comparable, not scorable; 0/3 in the headline total)" if summary["capture_cut"] else ""))
     print("ORACLE BLOCKED %s" % (
         ", ".join("%s (%s)" % kv for kv in summary["oracle_blocked"].items()) or "none"))
     print("SCORABLE %d/%d on %d sites (%s)   oracle: %s" % (

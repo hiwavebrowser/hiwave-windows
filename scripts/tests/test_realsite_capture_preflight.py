@@ -26,8 +26,11 @@ Options:
       --dump-display-list <DUMP_DISPLAY_LIST>
       --dump-scripts <DUMP_SCRIPTS>
       --dump-har <DUMP_HAR>
+      --follow-script-navigation <FOLLOW_SCRIPT_NAVIGATION>
 """
 HELP_WITHOUT = HELP_WITH.replace("      --dump-har <DUMP_HAR>\n", "")
+# A parity-capture from before CAPTURE-FOLLOW-SCRIPT-NAV (#1823).
+HELP_WITHOUT_FOLLOW = HELP_WITH.replace("      --follow-script-navigation <FOLLOW_SCRIPT_NAVIGATION>\n", "")
 
 
 def fake_capture(directory, help_text):
@@ -55,6 +58,13 @@ class CapturePreflight(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             old = fake_capture(d, HELP_WITHOUT)
             self.assertEqual(realsite_board.capture_flags_missing(old, realsite_board.capture_flags(archive=False)), [])
+
+    def test_a_binary_that_cannot_follow_script_navigation_is_named(self):
+        # NAV-FOLLOW-HOME-SCRIPT-NAV: every board capture follows the page's script navigations.
+        with tempfile.TemporaryDirectory() as d:
+            old = fake_capture(d, HELP_WITHOUT_FOLLOW)
+            self.assertEqual(realsite_board.capture_flags_missing(old, realsite_board.capture_flags(archive=False)),
+                             ["--follow-script-navigation"])
 
 
 if __name__ == "__main__":

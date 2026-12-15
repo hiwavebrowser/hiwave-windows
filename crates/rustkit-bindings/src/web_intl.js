@@ -192,12 +192,23 @@
     var CURRENCY_NARROW = { CAD: '$', AUD: '$', NZD: '$', MXN: '$', HKD: '$', TWD: '$', CNY: '¥', BRL: 'R$' };
     var CURRENCY_NAME = { USD: ['US dollar', 'US dollars'], EUR: ['euro', 'euros'], GBP: ['British pound', 'British pounds'], JPY: ['Japanese yen', 'Japanese yen'] };
     var ZERO_DIGIT_CURRENCIES = ['JPY', 'KRW', 'VND', 'CLP', 'ISK', 'UGX', 'XAF', 'XOF', 'PYG', 'RWF', 'KMF', 'GNF', 'DJF', 'XPF', 'VUV'];
+    var SANCTIONED_UNITS = Object.create(null);
+    ('acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram hectare hour inch ' +
+     'kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile mile-scandinavian milliliter millimeter ' +
+     'millisecond minute month nanosecond ounce percent petabyte pound second stone terabit terabyte week yard year').split(' ')
+        .forEach(function (u) { SANCTIONED_UNITS[u] = true; });
+    function wellFormedUnit(u) {
+        if (SANCTIONED_UNITS[u] === true) return true;
+        var i = u.indexOf('-per-');
+        return i > 0 && SANCTIONED_UNITS[u.slice(0, i)] === true && SANCTIONED_UNITS[u.slice(i + 5)] === true;
+    }
     var UNIT_SHORT = {
         percent: '%', kilometer: 'km', meter: 'm', centimeter: 'cm', millimeter: 'mm', mile: 'mi', foot: 'ft', inch: 'in',
         kilogram: 'kg', gram: 'g', pound: 'lb', ounce: 'oz', liter: 'L', milliliter: 'mL', second: 'sec', minute: 'min',
         hour: 'hr', millisecond: 'ms', byte: 'byte', kilobyte: 'kB', megabyte: 'MB', gigabyte: 'GB', terabyte: 'TB',
         celsius: '°C', fahrenheit: '°F', 'kilometer-per-hour': 'km/h', 'mile-per-hour': 'mph', degree: 'deg'
     };
+    Object.setPrototypeOf(UNIT_SHORT, null);
     var COMPACT_SHORT = ['', 'K', 'M', 'B', 'T'], COMPACT_LONG = ['', 'thousand', 'million', 'billion', 'trillion'];
 
     function NumberFormat(locales, options) {
@@ -212,6 +223,8 @@
         var cd = getOpt(o, 'currencyDisplay', ['code', 'symbol', 'narrowSymbol', 'name'], 'symbol');
         var cs = getOpt(o, 'currencySign', ['standard', 'accounting'], 'standard');
         var unit = getOpt(o, 'unit', null, undefined);
+        // ECMA-402 IsWellFormedUnitIdentifier: a sanctioned simple unit, or one per another.
+        if (unit !== undefined && !wellFormedUnit(unit)) throw new RangeError("Value " + unit + " out of range for Intl.NumberFormat options property unit");
         var ud = getOpt(o, 'unitDisplay', ['short', 'narrow', 'long'], 'short');
         if (r.style === 'currency') {
             if (cur === undefined) throw new TypeError('Currency code is required with currency style.');

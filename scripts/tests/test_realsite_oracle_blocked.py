@@ -194,7 +194,11 @@ class OracleHeadedA1(unittest.TestCase):
         lock = Path(tempfile.mkdtemp(prefix="t19_lock_")) / "realwindow.lock"
         try:
             lock.mkdir()
-            (lock / "pid").write_text("4242", encoding="utf-8")
+            # Another pid, never ours: a fixed "4242" was pytest's own pid on a Linux runner (#1642 CI).
+            other = os.getpid() + 1
+            while other == os.getpid():
+                other += 1
+            (lock / "pid").write_text(str(other), encoding="utf-8")
             for owner in (str(os.getpid()), None):
                 env = {"REALSITE_ORACLE_HEADED": "1", "REALSITE_REALWINDOW_LOCK": str(lock)}
                 if owner:
@@ -203,7 +207,7 @@ class OracleHeadedA1(unittest.TestCase):
                 self.assertIs(o["headless"], True, owner)
                 self.assertFalse(any(a.startswith("--window-position") for a in o["args"]))
                 self.assertIn("headless", o["_stderr"])
-                self.assertIn("4242", o["_stderr"])  # the logged reason names the holder
+                self.assertIn(str(other), o["_stderr"])  # the logged reason names the holder
         finally:
             shutil.rmtree(lock.parent, ignore_errors=True)
 

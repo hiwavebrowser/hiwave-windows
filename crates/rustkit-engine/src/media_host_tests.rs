@@ -142,6 +142,20 @@ impl MediaBackend for FakeHost {
                 state.outbox.remove(&player);
                 None
             }
+            // Step 4's playback commands: answered as the real host answers them (this
+            // host does not play; media_play_tests.rs does).
+            Command::Play { .. }
+            | Command::Pause { .. }
+            | Command::Seek { .. }
+            | Command::Rate { .. }
+            | Command::Volume { .. } => Some(match self.on_load {
+                OnLoad::Ready => ready(player, (64.0, 48.0)),
+                _ => Snapshot {
+                    player,
+                    paused: true,
+                    ..Snapshot::default()
+                },
+            }),
         };
         if let Some(snapshot) = snapshot {
             let answered = state.answered.entry(player).or_default();
@@ -380,6 +394,53 @@ fn a_video_gets_a_player_on_the_host_and_loses_it_with_its_resource() {
         page.pump();
     }
     assert_eq!(host.commands().last(), Some(&("destroy", second)));
+}
+
+/// MEDIA-CLOSE-RSS: the document goes away (closing a tab navigates the content view to
+/// the next tab's page) while its video plays. Everything the engine holds for the
+/// element goes with it: the host is told to destroy the player, the engine keeps no
+/// reference to the player's frame slot, its last frame leaves the frame store, and no
+/// fetch for the resource stays in flight.
+#[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
+fn a_document_that_goes_away_releases_its_players() {
+    let host = FakeHost::new(OnLoad::Ready);
+    let mut page = Page::open(
+        Some(host.clone()),
+        "<video id=m preload=auto src='/color-steps.mp4'></video>",
+    );
+    page.metadata();
+    page.engine
+        .execute_script(page.view, "document.getElementById('m').play(); 0")
+        .unwrap();
+    let player = host.players()[0];
+    host.push_frame(player, [255, 0, 0]);
+    for _ in 0..4 {
+        page.pump();
+    }
+    let held = || {
+        crate::media::held_frame_keys()
+            .into_iter()
+            .filter(|k| k.ends_with(&format!("@{player}")))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(held().len(), 1, "a frame was posted");
+    let url = Url::parse(&format!("http://127.0.0.1:{}/again.mp4", page._server.port)).unwrap();
+    page.rt
+        .block_on(page.engine.load_url(page.view, url))
+        .expect("the next page");
+    for _ in 0..4 {
+        page.pump();
+    }
+    let commands = host.commands();
+    assert!(commands.contains(&("destroy", player)), "{commands:?}");
+    let frames = host.state.lock().unwrap().frames[&player].clone();
+    assert_eq!(
+        Arc::strong_count(&frames),
+        2,
+        "only the host (and this read) hold the frame slot"
+    );
+    assert_eq!(held(), Vec::<String>::new(), "the frame left the frame store");
 }
 
 /// An `<audio>` gets a player too (its sound is step 4), with no frames and no key.

@@ -39,6 +39,130 @@ pub fn layout_visits() -> u64 {
 /// Why the incremental path did not apply. The full layout is the answer.
 pub type Fallback = &'static str;
 
+/// The one block a synchronous size read needs to replace. The published
+/// layout can stay shared until the engine is ready to commit the change.
+#[derive(Debug, Clone)]
+pub struct BlockResize {
+    path: Vec<usize>,
+    replacement: Box<LayoutBox>,
+}
+
+impl BlockResize {
+    pub fn path(&self) -> &[usize] {
+        &self.path
+    }
+
+    pub fn replacement(&self) -> &LayoutBox {
+        &self.replacement
+    }
+
+    /// Apply to the same layout (or a copy) supplied to `prepare_resize`.
+    pub fn apply(self, laid: &mut LayoutBox) {
+        let mut target = &mut *laid;
+        for index in self.path {
+            target = &mut target.children[index];
+        }
+        debug_assert_eq!(target.node_id, self.replacement.node_id);
+        *target = *self.replacement;
+        laid.forget_hit_overflow();
+    }
+}
+
+/// The caller has spliced only a width/height edit of `node` into the
+/// pre-layout tree for `laid`, with the same environment and box numbering.
+/// Unlike the general diff, no following boxes can move here. Geometry
+/// outside the replacement must remain valid even during a synchronous read.
+pub fn prepare_resize(
+    laid: &LayoutBox,
+    fresh: &LayoutBox,
+    node: usize,
+) -> Result<BlockResize, Fallback> {
+    let path = fresh.path_to_node(node).ok_or("missing_box")?;
+    if path.len() < 2 {
+        // The engine extends the root and an empty body after layout.
+        return Err("body_box");
+    }
+    let (index, ancestors) = path.split_last().unwrap();
+    let mut parent = laid;
+    for depth in 0..path.len() {
+        if depth > 0 {
+            parent = parent.children.get(ancestors[depth - 1]).ok_or("shape")?;
+        }
+        // Even a fixed-height flex, grid or shrink-to-fit ancestor can
+        // read the new intrinsic width. An ordinary block fills its parent.
+        let s = &parent.style;
+        if let Ancestor::Hoist(why) = classify_ancestor(parent, None) {
+            return Err(why);
+        }
+        if s.position != rustkit_css::Position::Static
+            || matches!(s.width, Length::FitContent)
+            || s.width_max_content
+            || parent.identity.as_ref().is_some_and(|id| id.tag == "button")
+            || parent.is_element_scroller()
+        {
+            return Err("ancestor_geometry");
+        }
+    }
+    let old = parent.children.get(*index).ok_or("shape")?;
+    let new = at(fresh, &path).ok_or("shape")?;
+    if old.node_id != Some(node) || old.element_id != new.element_id {
+        return Err("shape");
+    }
+    // No child margins can join this block's outer margins. In particular
+    // there are no descendants with their own scrolling or sticky state.
+    for b in [old, new] {
+        if b.box_type != BoxType::Block
+            || b.style.display != Display::Block
+            || b.style.position != rustkit_css::Position::Static
+            || b.is_element_scroller()
+            || b.children.iter().any(|c| !matches!(c.box_type, BoxType::Text(_)) || !c.children.is_empty())
+        {
+            return Err("complex_block");
+        }
+    }
+    let mut expected = (*old.style).clone();
+    expected.width = new.style.width.clone();
+    expected.height = new.style.height.clone();
+    if expected != *new.style {
+        return Err("changed_style");
+    }
+    // Its only children, if any, are text, so neither margin chain
+    // descends into them. A preceding float could change the available band.
+    root_ok(old, new, new)?;
+    floats_before(laid, &path, f32::NEG_INFINITY)?;
+    let mut replacement = layout_at_old_position(old, new, parent, &mut 0)?;
+    crate::layout_memo::clear_memos(&mut replacement);
+    let (a, b) = (&old.dimensions, &replacement.dimensions);
+    if a.content.x != b.content.x || a.content.y != b.content.y
+        || !edges_eq(&a.margin, &b.margin)
+        || !edges_eq(&a.padding, &b.padding)
+        || !edges_eq(&a.border, &b.border)
+        || !edges_eq(&a.scrollbar, &b.scrollbar)
+        || a.content.height <= 0.0 || b.content.height <= 0.0
+    {
+        return Err("geometry_moved");
+    }
+    // A height change can end at the last child of a fixed-height
+    // parent. In every other case the following flow cursor must match.
+    let container = parent.dimensions.content;
+    let bounded = *index + 1 == parent.children.len()
+        && matches!(parent.style.height, Length::Px(px) if px > 0.0);
+    if a.content.height != b.content.height && !bounded {
+        return Err("height_changed");
+    }
+    // A wrapped line can overflow a fixed height. The document's scroll
+    // range and any surrounding scrollbar marks must keep their old values.
+    let reach = |block: &LayoutBox| {
+        let (mut right, mut bottom) = (container.right(), container.bottom());
+        block.reach_as_overflow(&mut right, &mut bottom);
+        (right, bottom)
+    };
+    if reach(old) != reach(&replacement) {
+        return Err("overflow_changed");
+    }
+    Ok(BlockResize { path, replacement: Box::new(replacement) })
+}
+
 /// What an incremental relayout did.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Relaid {
@@ -159,6 +283,43 @@ fn lay_out_root(
     let old_b = at(laid, path).ok_or("shape")?;
     let new_b = at(fresh, path).ok_or("shape")?;
     let parent = at(laid, &path[..path.len() - 1]).ok_or("shape")?;
+    let nb = layout_at_old_position(old_b, new_b, parent, visits)?;
+    let d = &old_b.dimensions;
+    let nd = &nb.dimensions;
+    if !close(nd.content.x, d.content.x)
+        || !close(nd.content.y, d.content.y)
+        || !close(nd.content.width, d.content.width)
+        || !edges_close(&nd.margin, &d.margin)
+    {
+        return Err("geometry_moved");
+    }
+    // Stage 3, the part that needs no resumed child loop: margins that
+    // collapse through an open edge with the first (last) child's, down the
+    // chain of open edges, sit outside the box. The full pass adjoined the
+    // top chain above the box and leaves the bottom chain pending after it;
+    // when both chains are the margins they were, the box's place and what
+    // follows it are as before but for the delta.
+    let same = |top: bool| {
+        matches!((edge_chain(old_b, top), edge_chain(&nb, top)), (Some(a), Some(b)) if a == b)
+    };
+    if !edge_closed_top(old_b) && !same(true) {
+        return Err("margin_collapse_top");
+    }
+    if !edge_closed_bottom(old_b) && !same(false) {
+        return Err("margin_collapse_bottom");
+    }
+    let delta = nb.dimensions.border_box().bottom() - d.border_box().bottom();
+    Ok((nb, delta))
+}
+
+/// A block at the old flow cursor. The caller must check its resulting
+/// margins and size before using it in place of the old block.
+fn layout_at_old_position(
+    old_b: &LayoutBox,
+    new_b: &LayoutBox,
+    parent: &LayoutBox,
+    visits: &mut u64,
+) -> Result<LayoutBox, Fallback> {
     let mut nb = new_b.clone();
     nb.set_viewport(old_b.viewport.0, old_b.viewport.1);
     nb.percent_height_is_auto = old_b.percent_height_is_auto;
@@ -211,31 +372,7 @@ fn lay_out_root(
     if (old_h <= 0.0 || new_h <= 0.0) && !closed {
         return Err("collapse_through");
     }
-    let nd = &nb.dimensions;
-    if !close(nd.content.x, d.content.x)
-        || !close(nd.content.y, d.content.y)
-        || !close(nd.content.width, d.content.width)
-        || !edges_close(&nd.margin, &d.margin)
-    {
-        return Err("geometry_moved");
-    }
-    // Stage 3, the part that needs no resumed child loop: margins that
-    // collapse through an open edge with the first (last) child's, down the
-    // chain of open edges, sit outside the box. The full pass adjoined the
-    // top chain above the box and leaves the bottom chain pending after it;
-    // when both chains are the margins they were, the box's place and what
-    // follows it are as before but for the delta.
-    let same = |top: bool| {
-        matches!((edge_chain(old_b, top), edge_chain(&nb, top)), (Some(a), Some(b)) if a == b)
-    };
-    if !edge_closed_top(old_b) && !same(true) {
-        return Err("margin_collapse_top");
-    }
-    if !edge_closed_bottom(old_b) && !same(false) {
-        return Err("margin_collapse_bottom");
-    }
-    let delta = nb.dimensions.border_box().bottom() - d.border_box().bottom();
-    Ok((nb, delta))
+    Ok(nb)
 }
 
 fn edge_child(b: &LayoutBox, top: bool) -> Option<&LayoutBox> {
@@ -600,6 +737,10 @@ fn own_inputs_equal(a: &LayoutBox, b: &LayoutBox) -> bool {
         // (`abspos_cb_hint`); never an input from the tree.
         children_laid_at: _,
         abspos_cb_hint: _,
+        // INLINE-MID-LINE: the line a parent hands an inline just before
+        // laying it out (taken by that layout), and what the layout left.
+        inline_flow: _,
+        inline_flow_end: _,
         root_element_height,
         table_span,
         table_caption_shift,
@@ -837,7 +978,30 @@ fn column_item_holds(c: &LayoutBox, n: &LayoutBox) -> bool {
         .map(|x| x.dimensions.margin_box().height)
         .sum::<f32>()
         + gap * items.len().saturating_sub(1) as f32;
-    sum <= c.dimensions.content.height + 0.5
+    let height = c.dimensions.content.height;
+    if sum < height - 0.5 {
+        // Space left over: nothing shrank.
+        return true;
+    }
+    if sum > height + 0.5 {
+        return false;
+    }
+    // The items fill the container: an exact fit, a grow, or a shrink to fit. A shrink reads each
+    // item's automatic minimum (its content), so it holds only when every item is laid out at
+    // least as tall as its own length height, which no shrink leaves it (300px items shrunk to
+    // 300/200 in a 500px body fill it as 40+32 rows fill a 72px one).
+    items.iter().all(|x| {
+        let s = &x.style;
+        if !fixed(&s.height) {
+            return false;
+        }
+        let frame = if s.box_sizing == rustkit_css::BoxSizing::BorderBox {
+            x.dimensions.padding.vertical() + x.dimensions.border_with_gutter().vertical()
+        } else {
+            0.0
+        };
+        x.dimensions.content.height + 0.5 >= x.length_to_px(&s.height, 0.0) - frame
+    })
 }
 
 /// Whether the box at a root's path can be laid out alone: `l` laid out,
@@ -1099,6 +1263,126 @@ pub fn compare_rects(a: &LayoutBox, b: &LayoutBox, limit: usize) -> (usize, Vec<
     let mut path = Vec::new();
     compare_into(a, b, &mut path, &mut count, &mut shown, limit);
     (count, shown)
+}
+
+#[cfg(test)]
+mod block_resize_tests {
+    use super::*;
+    use crate::DisplayList;
+    use rustkit_css::ComputedStyle;
+
+    fn block() -> LayoutBox {
+        LayoutBox::new(BoxType::Block, ComputedStyle::new())
+    }
+
+    fn page() -> LayoutBox {
+        let mut root = block();
+        let mut body = block();
+        let mut probe = block();
+        probe.node_id = Some(2);
+        probe.style.width = Length::Px(100.0);
+        probe.style.height = Length::Px(25.0);
+        probe.style.background_color = rustkit_css::Color::BLACK;
+        body.children.push(probe);
+        root.children.push(body);
+        root
+    }
+
+    fn full(input: &LayoutBox) -> LayoutBox {
+        let mut result = input.clone();
+        result.set_viewport(640.0, 480.0);
+        let mut margins = MarginCollapseContext::new();
+        margins.children_are_formatting_roots = true;
+        let mut cb = Dimensions::default();
+        cb.content.width = 640.0;
+        result.layout_with_collapse(&cb, &mut margins, &mut FloatContext::new());
+        result
+    }
+
+    fn compare(actual: &LayoutBox, input: &LayoutBox) {
+        let expected = full(input);
+        let (count, differences) = compare_rects(actual, &expected, 5);
+        assert_eq!(count, 0, "{differences:?}");
+        assert_eq!(DisplayList::build(actual).commands, DisplayList::build(&expected).commands);
+    }
+
+    #[test]
+    fn repeated_width_reads_only_lay_out_the_changed_block() {
+        let mut input = page();
+        let mut row = block();
+        row.style.height = Length::Px(50.0);
+        input.children[0].children.extend(vec![row; 100]);
+        let mut placed = full(&input);
+        for width in [108.0, 186.0, 95.0] {
+            placed.mark_hit_overflow();
+            let old_width = placed.children[0].children[0].dimensions.content.width;
+            input.children[0].children[0].style.width = Length::Px(width);
+            let before = layout_visits();
+            let edit = prepare_resize(&placed, &input, 2).unwrap();
+            assert_eq!(layout_visits() - before, 1);
+            assert_eq!(edit.path(), &[0, 0]);
+            assert_eq!(edit.replacement().dimensions.content.width, width);
+            assert_eq!(placed.children[0].children[0].dimensions.content.width, old_width);
+            edit.apply(&mut placed);
+            assert_eq!(placed.hit_overflow.get(), 0);
+            compare(&placed, &input);
+        }
+    }
+
+    #[test]
+    fn local_text_wrap_and_margin_collapse_match_the_full_pass() {
+        let mut input = page();
+        let mut first = block();
+        first.style.margin_bottom = Length::Px(10.0);
+        first.style.height = Length::Px(20.0);
+        input.children[0].children.insert(0, first);
+        let probe = &mut input.children[0].children[1];
+        probe.style.margin_top = Length::Px(8.0);
+        probe.style.height = Length::Px(150.0);
+        probe.style.padding_left = Length::Px(4.0);
+        probe.children.push(LayoutBox::new(
+            BoxType::Text("several short words on the same line".into()),
+            ComputedStyle::new(),
+        ));
+        let mut placed = full(&input);
+        input.children[0].children[1].style.width = Length::Px(450.0);
+        prepare_resize(&placed, &input, 2).unwrap().apply(&mut placed);
+        compare(&placed, &input);
+    }
+
+    #[test]
+    fn a_height_change_must_stop_at_its_parent() {
+        let mut input = page();
+        input.children[0].style.height = Length::Px(100.0);
+        let mut placed = full(&input);
+        input.children[0].children[0].style.height = Length::Px(80.0);
+        prepare_resize(&placed, &input, 2).unwrap().apply(&mut placed);
+        compare(&placed, &input);
+        input.children[0].children[0].style.height = Length::Px(150.0);
+        assert_eq!(prepare_resize(&placed, &input, 2).unwrap_err(), "overflow_changed");
+        input.children[0].children.push(block());
+        let placed = full(&input);
+        input.children[0].children[0].style.height = Length::Px(75.0);
+        assert_eq!(prepare_resize(&placed, &input, 2).unwrap_err(), "height_changed");
+    }
+
+    #[test]
+    fn uncertain_layout_inputs_keep_the_old_tree_intact() {
+        for case in 0..5 {
+            let mut input = page();
+            let body = &mut input.children[0];
+            match case {
+                0 => body.style.display = Display::Flex,
+                1 => body.style.width = Length::FitContent,
+                2 => body.children[0].style.position = rustkit_css::Position::Sticky,
+                3 => body.children[0].children.push(block()),
+                _ => body.children[0].style.overflow_y = rustkit_css::Overflow::Auto,
+            }
+            let placed = full(&input);
+            input.children[0].children[0].style.width = Length::Px(150.0);
+            assert!(prepare_resize(&placed, &input, 2).is_err(), "case {case}");
+        }
+    }
 }
 
 fn compare_into(

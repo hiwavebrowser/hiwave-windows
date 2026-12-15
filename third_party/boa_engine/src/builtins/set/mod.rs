@@ -504,6 +504,8 @@ impl Set {
                     if let Some(k) = set.get_index(index) {
                         k.clone()
                     } else {
+                        // HIWAVE PATCH (map-delete): step past an empty entry.
+                        index += 1;
                         continue;
                     }
                 } else {
@@ -606,6 +608,10 @@ impl Set {
 
         // 4. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
         if this.borrow().data().len() <= other_rec.size {
+            // HIWAVE PATCH (map-delete): hold the set's indexes still while
+            // `otherRec.[[Has]]` may delete from it (a delete leaves an empty
+            // entry, and compaction waits for the lock).
+            let _lock = SetLock::new(&this);
             // a. Let thisSize be the number of elements in O.[[SetData]].
             let mut this_size = this.borrow().data().full_len();
             // b. Let index be 0.
@@ -692,6 +698,10 @@ impl Set {
             return Ok(JsValue::from(false));
         }
 
+        // HIWAVE PATCH (map-delete): hold the set's indexes still while
+        // `otherRec.[[Has]]` may delete from it (a delete leaves an empty
+        // entry, and compaction waits for the lock).
+        let _lock = SetLock::new(&this);
         // 5. Let thisSize be the number of elements in O.[[SetData]].
         let mut this_size = this.borrow().data().full_len();
         // 6. Let index be 0.
@@ -938,6 +948,10 @@ impl Set {
 
         // 5. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
         if this.borrow().data().len() <= other_rec.size {
+            // HIWAVE PATCH (map-delete): hold the set's indexes still while
+            // `otherRec.[[Has]]` may delete from it (a delete leaves an empty
+            // entry, and compaction waits for the lock).
+            let _lock = SetLock::new(&this);
             // a. Let thisSize be the number of elements in O.[[SetData]].
             let mut this_size = this.borrow().data().full_len();
             // b. Let index be 0.
@@ -1039,6 +1053,9 @@ impl Set {
 
         // 5. If SetDataSize(O.[[SetData]]) ≤ otherRec.[[Size]], then
         if result_set.len() <= other_rec.size {
+            // HIWAVE PATCH (map-delete): the loop deletes from the copy it walks
+            // by index; keep its indexes still until the loop ends.
+            result_set.lock();
             // a. Let thisSize be the number of elements in O.[[SetData]].
             let this_size = this.borrow().data().full_len();
             // b. Let index be 0.
@@ -1070,6 +1087,7 @@ impl Set {
                 // iii. Set index to index + 1.
                 index += 1;
             }
+            result_set.unlock();
         }
         // 6. Else,
         else {

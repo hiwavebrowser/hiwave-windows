@@ -93,7 +93,11 @@ class Census(unittest.TestCase):
             path = REPO / "scripts" / "gate0" / name
             entries = [line.rstrip("\n") for line in path.read_text(encoding="utf-8").splitlines()
                        if line.strip() and not line.startswith("#")]
-            self.assertTrue(entries, name)
+            # The renderer's own set may be empty (A2a removed its last
+            # warnings, the dead GPU gradient path); the header must stay.
+            self.assertTrue(path.read_text(encoding="utf-8").startswith("# Gate 0 baseline"), name)
+            if name == "baseline-engine-app.txt":
+                self.assertTrue(entries, name)
             self.assertEqual(entries, sorted(entries), name + " is not sorted")
             for entry in entries:
                 self.assertRegex(entry, r"^.+ @ (crates|third_party)/\S+\.rs( x\d+)?$", name)

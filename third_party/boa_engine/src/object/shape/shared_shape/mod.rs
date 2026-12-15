@@ -140,6 +140,11 @@ impl SharedShape {
     pub fn prototype(&self) -> JsPrototype {
         self.inner.prototype.clone()
     }
+    /// HIWAVE PATCH (ic-hit-handle): the prototype, borrowed (no handle clone).
+    #[inline(always)]
+    pub(crate) fn prototype_ref(&self) -> Option<&JsObject> {
+        self.inner.prototype.as_ref()
+    }
     /// Get the property this [`SharedShape`] refers to.
     pub(crate) fn property(&self) -> (PropertyKey, Slot) {
         let inner = self.property_table().inner().borrow();
@@ -188,7 +193,12 @@ impl SharedShape {
     /// Create a [`SharedShape`] change prototype transition.
     pub(crate) fn change_prototype_transition(&self, prototype: JsPrototype) -> Self {
         if let Some(shape) = self.forward_transitions().get_prototype(&prototype) {
-            if let Some(inner) = shape.upgrade() {
+            // HIWAVE PATCH (proto-transition-weak): the table is keyed by
+            // the prototype's address; a live shape's prototype is alive, so
+            // a match here is the same object.
+            if let Some(inner) = shape.upgrade()
+                && inner.prototype == prototype
+            {
                 return Self { inner };
             }
 
@@ -206,7 +216,7 @@ impl SharedShape {
         let new_shape = Self::new(new_inner_shape);
 
         self.forward_transitions()
-            .insert_prototype(prototype, &new_shape.inner);
+            .insert_prototype(&prototype, &new_shape.inner);
 
         new_shape
     }
@@ -480,6 +490,15 @@ pub(crate) struct WeakSharedShape {
 }
 
 impl WeakSharedShape {
+    /// HIWAVE PATCH (ic-weak-mono): whether the shape is still alive, without upgrading (no
+    /// reference count taken). boa_gc clears a dead key's weak before it frees the key, in the same
+    /// collection, so a live answer means the address it had still belongs to it.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_alive(&self) -> bool {
+        self.inner.is_upgradable()
+    }
+
     /// Upgrade returns a [`SharedShape`] pointer for the internal value if the pointer is still live,
     /// or [`None`] if the value was already garbage collected.
     #[inline]

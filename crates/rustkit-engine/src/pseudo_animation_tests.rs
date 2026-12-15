@@ -87,7 +87,7 @@ fn commands(engine: &Engine, view: EngineViewId) -> Vec<DisplayCommand> {
         .as_ref()
         .expect("a display list")
         .commands
-        .clone()
+        .to_vec()
 }
 
 fn list(engine: &Engine, view: EngineViewId) -> String {

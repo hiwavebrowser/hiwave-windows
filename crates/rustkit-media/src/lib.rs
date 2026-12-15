@@ -26,13 +26,23 @@
 //!            └── VideoDecoder (TODO)
 //! ```
 
+/// AAC output under the media clock for MediaSource (MEDIA-AVF Milestone 2, §4.2).
+#[cfg(target_os = "macos")]
+pub mod audio_sync;
 #[cfg(target_os = "macos")]
 pub mod avf;
 /// The main-thread `MediaHost` on AVFoundation (MEDIA-AVF step 3), behind `media-avf`.
 #[cfg(all(target_os = "macos", feature = "media-avf"))]
 pub mod avf_host;
+/// The fragmented-MP4 demuxer behind MediaSource (MEDIA-AVF Milestone 2).
+pub mod fmp4;
 /// The contract between the engine and the main-thread `MediaHost` (MEDIA-AVF §3.2).
 pub mod host;
+/// MediaSource's coded-frame state machine (MEDIA-AVF Milestone 2).
+pub mod mse;
+/// VideoToolbox decode of MediaSource's coded video frames (MEDIA-AVF Milestone 2, §4.2).
+#[cfg(target_os = "macos")]
+pub mod vt;
 /// Off macOS there is no AVFoundation: nothing plays, every probe fails.
 #[cfg(not(target_os = "macos"))]
 pub mod avf {
@@ -63,6 +73,7 @@ pub mod avf {
         pub fn held(&self) -> usize {
             0
         }
+        pub fn evict_to(&self, _limit: u64) {}
         pub fn total(&self) -> Option<u64> {
             None
         }
@@ -74,7 +85,11 @@ pub mod avf {
     #[derive(Debug, Clone, PartialEq)]
     pub enum ProbeState {
         Pending,
-        Ready { duration: f64, video: Option<(f64, f64)>, audio: bool },
+        Ready {
+            duration: f64,
+            video: Option<(f64, f64)>,
+            audio: bool,
+        },
         Failed,
     }
 
@@ -267,7 +282,11 @@ pub enum MediaEvent {
     /// Stalled loading.
     Stalled,
     /// Metadata loaded (duration, dimensions).
-    LoadedMetadata { duration: f64, width: u32, height: u32 },
+    LoadedMetadata {
+        duration: f64,
+        width: u32,
+        height: u32,
+    },
     /// First frame loaded.
     LoadedData,
     /// Can start playing.
@@ -305,79 +324,79 @@ pub enum MediaEvent {
 pub struct HTMLMediaElement {
     /// Unique ID.
     pub id: MediaId,
-    
+
     /// Source URL.
     pub src: Option<Url>,
-    
+
     /// Current source (from <source> children or src attribute).
     pub current_src: Option<Url>,
-    
+
     /// Cross-origin setting.
     pub cross_origin: Option<String>,
-    
+
     /// Network state.
     pub network_state: NetworkState,
-    
+
     /// Ready state.
     pub ready_state: ReadyState,
-    
+
     /// Preload setting.
     pub preload: Preload,
-    
+
     /// Buffered time ranges.
     pub buffered: TimeRanges,
-    
+
     /// Seekable time ranges.
     pub seekable: TimeRanges,
-    
+
     /// Played time ranges.
     pub played: TimeRanges,
-    
+
     /// Whether seeking.
     pub seeking: bool,
-    
+
     /// Current playback position (seconds).
     pub current_time: f64,
-    
+
     /// Duration (seconds).
     pub duration: f64,
-    
+
     /// Whether paused.
     pub paused: bool,
-    
+
     /// Default playback rate.
     pub default_playback_rate: f64,
-    
+
     /// Current playback rate.
     pub playback_rate: f64,
-    
+
     /// Whether ended.
     pub ended: bool,
-    
+
     /// Autoplay attribute.
     pub autoplay: bool,
-    
+
     /// Loop attribute.
     pub loop_: bool,
-    
+
     /// Controls attribute (show native controls).
     pub controls: bool,
-    
+
     /// Volume (0.0 - 1.0).
     pub volume: f64,
-    
+
     /// Muted.
     pub muted: bool,
-    
+
     /// Default muted.
     pub default_muted: bool,
-    
+
     /// Text tracks (subtitles, captions).
     pub text_tracks: Vec<TextTrack>,
-    
+
     /// Event sender.
     event_tx: mpsc::UnboundedSender<MediaEvent>,
-    
+
     /// Error message.
     pub error: Option<String>,
 }
@@ -386,35 +405,38 @@ impl HTMLMediaElement {
     /// Create a new media element.
     pub fn new() -> (Self, mpsc::UnboundedReceiver<MediaEvent>) {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        
-        (Self {
-            id: MediaId::new(),
-            src: None,
-            current_src: None,
-            cross_origin: None,
-            network_state: NetworkState::Empty,
-            ready_state: ReadyState::HaveNothing,
-            preload: Preload::Auto,
-            buffered: TimeRanges::new(),
-            seekable: TimeRanges::new(),
-            played: TimeRanges::new(),
-            seeking: false,
-            current_time: 0.0,
-            duration: f64::NAN,
-            paused: true,
-            default_playback_rate: 1.0,
-            playback_rate: 1.0,
-            ended: false,
-            autoplay: false,
-            loop_: false,
-            controls: false,
-            volume: 1.0,
-            muted: false,
-            default_muted: false,
-            text_tracks: Vec::new(),
-            event_tx,
-            error: None,
-        }, event_rx)
+
+        (
+            Self {
+                id: MediaId::new(),
+                src: None,
+                current_src: None,
+                cross_origin: None,
+                network_state: NetworkState::Empty,
+                ready_state: ReadyState::HaveNothing,
+                preload: Preload::Auto,
+                buffered: TimeRanges::new(),
+                seekable: TimeRanges::new(),
+                played: TimeRanges::new(),
+                seeking: false,
+                current_time: 0.0,
+                duration: f64::NAN,
+                paused: true,
+                default_playback_rate: 1.0,
+                playback_rate: 1.0,
+                ended: false,
+                autoplay: false,
+                loop_: false,
+                controls: false,
+                volume: 1.0,
+                muted: false,
+                default_muted: false,
+                text_tracks: Vec::new(),
+                event_tx,
+                error: None,
+            },
+            event_rx,
+        )
     }
 
     /// Set source URL.
@@ -422,14 +444,14 @@ impl HTMLMediaElement {
         let url = Url::parse(src)
             .or_else(|_| Url::parse(&format!("file:///{}", src)))
             .map_err(|e| MediaError::InvalidState(e.to_string()))?;
-        
+
         self.src = Some(url.clone());
         self.current_src = Some(url);
         self.network_state = NetworkState::Loading;
         self.ready_state = ReadyState::HaveNothing;
-        
+
         let _ = self.event_tx.send(MediaEvent::LoadStart);
-        
+
         Ok(())
     }
 
@@ -442,7 +464,7 @@ impl HTMLMediaElement {
         self.seeking = false;
         self.ended = false;
         self.error = None;
-        
+
         let _ = self.event_tx.send(MediaEvent::LoadStart);
     }
 
@@ -456,12 +478,12 @@ impl HTMLMediaElement {
             "audio/flac" => "probably",
             "audio/webm" => "maybe",
             "audio/aac" => "maybe",
-            
+
             // Video formats (limited support for now)
             "video/mp4" => "maybe",
             "video/webm" => "maybe",
             "video/ogg" => "maybe",
-            
+
             _ => "",
         }
     }
@@ -471,16 +493,16 @@ impl HTMLMediaElement {
         if self.network_state == NetworkState::Empty {
             return Err(MediaError::InvalidState("No media loaded".to_string()));
         }
-        
+
         self.paused = false;
         self.ended = false;
-        
+
         let _ = self.event_tx.send(MediaEvent::Play);
-        
+
         if self.ready_state >= ReadyState::HaveFutureData {
             let _ = self.event_tx.send(MediaEvent::Playing);
         }
-        
+
         Ok(())
     }
 
@@ -497,37 +519,39 @@ impl HTMLMediaElement {
         if self.ready_state < ReadyState::HaveMetadata {
             return Err(MediaError::InvalidState("Not ready to seek".to_string()));
         }
-        
+
         let time = time.max(0.0);
         let time = if self.duration.is_finite() {
             time.min(self.duration)
         } else {
             time
         };
-        
+
         self.seeking = true;
         let _ = self.event_tx.send(MediaEvent::Seeking);
-        
+
         self.current_time = time;
-        
+
         self.seeking = false;
         let _ = self.event_tx.send(MediaEvent::Seeked);
-        
+
         Ok(())
     }
 
     /// Set volume.
     pub fn set_volume(&mut self, volume: f64) -> Result<(), MediaError> {
         if !(0.0..=1.0).contains(&volume) {
-            return Err(MediaError::InvalidState("Volume must be 0.0-1.0".to_string()));
+            return Err(MediaError::InvalidState(
+                "Volume must be 0.0-1.0".to_string(),
+            ));
         }
-        
+
         self.volume = volume;
         let _ = self.event_tx.send(MediaEvent::VolumeChange {
             volume: self.volume,
             muted: self.muted,
         });
-        
+
         Ok(())
     }
 
@@ -551,25 +575,29 @@ impl HTMLMediaElement {
         if self.paused || self.ended {
             return;
         }
-        
+
         let old_time = self.current_time;
         self.current_time += delta * self.playback_rate;
-        
+
         if self.duration.is_finite() && self.current_time >= self.duration {
             self.current_time = self.duration;
-            
+
             if self.loop_ {
                 self.current_time = 0.0;
-                let _ = self.event_tx.send(MediaEvent::TimeUpdate(self.current_time));
+                let _ = self
+                    .event_tx
+                    .send(MediaEvent::TimeUpdate(self.current_time));
             } else {
                 self.ended = true;
                 self.paused = true;
                 let _ = self.event_tx.send(MediaEvent::Ended);
             }
         } else {
-            let _ = self.event_tx.send(MediaEvent::TimeUpdate(self.current_time));
+            let _ = self
+                .event_tx
+                .send(MediaEvent::TimeUpdate(self.current_time));
         }
-        
+
         // Update played ranges
         self.played.add(old_time, self.current_time);
     }
@@ -579,7 +607,7 @@ impl HTMLMediaElement {
         self.duration = duration;
         self.ready_state = ReadyState::HaveMetadata;
         self.seekable.add(0.0, duration);
-        
+
         let _ = self.event_tx.send(MediaEvent::LoadedMetadata {
             duration,
             width,
@@ -592,11 +620,11 @@ impl HTMLMediaElement {
     pub fn set_ready(&mut self) {
         self.ready_state = ReadyState::HaveEnoughData;
         self.network_state = NetworkState::Idle;
-        
+
         let _ = self.event_tx.send(MediaEvent::LoadedData);
         let _ = self.event_tx.send(MediaEvent::CanPlay);
         let _ = self.event_tx.send(MediaEvent::CanPlayThrough);
-        
+
         if self.autoplay {
             let _ = self.play();
         }
@@ -644,7 +672,7 @@ impl Default for HTMLMediaElement {
 pub struct AudioPlayer {
     /// Media element state.
     pub element: HTMLMediaElement,
-    
+
     /// Event receiver.
     event_rx: mpsc::UnboundedReceiver<MediaEvent>,
 }
@@ -653,11 +681,8 @@ impl AudioPlayer {
     /// Create a new audio player.
     pub fn new() -> Self {
         let (element, event_rx) = HTMLMediaElement::new();
-        
-        Self {
-            element,
-            event_rx,
-        }
+
+        Self { element, event_rx }
     }
 
     /// Get the event receiver.
@@ -668,15 +693,15 @@ impl AudioPlayer {
     /// Load audio from URL.
     pub async fn load(&mut self, url: &str) -> Result<(), MediaError> {
         self.element.set_src(url)?;
-        
+
         // For now, just simulate loading
         // Real implementation would fetch and decode audio
         tokio::time::sleep(Duration::from_millis(100)).await;
-        
+
         // Set metadata (simulated)
         self.element.set_metadata(180.0, 0, 0); // 3 minutes, no video dimensions
         self.element.set_ready();
-        
+
         Ok(())
     }
 }
@@ -702,14 +727,14 @@ pub struct VideoFrame {
 pub struct VideoPlayer {
     /// Media element state.
     pub element: HTMLMediaElement,
-    
+
     /// Event receiver.
     event_rx: mpsc::UnboundedReceiver<MediaEvent>,
-    
+
     /// Video dimensions.
     pub width: u32,
     pub height: u32,
-    
+
     /// Current frame.
     pub current_frame: Option<VideoFrame>,
 }
@@ -718,7 +743,7 @@ impl VideoPlayer {
     /// Create a new video player.
     pub fn new() -> Self {
         let (element, event_rx) = HTMLMediaElement::new();
-        
+
         Self {
             element,
             event_rx,
@@ -736,17 +761,17 @@ impl VideoPlayer {
     /// Load video from URL.
     pub async fn load(&mut self, url: &str) -> Result<(), MediaError> {
         self.element.set_src(url)?;
-        
+
         // For now, just simulate loading
         // Real implementation would fetch and decode video
         tokio::time::sleep(Duration::from_millis(100)).await;
-        
+
         // Set metadata (simulated)
         self.width = 1920;
         self.height = 1080;
         self.element.set_metadata(120.0, self.width, self.height); // 2 minutes, 1080p
         self.element.set_ready();
-        
+
         Ok(())
     }
 
@@ -846,6 +871,18 @@ impl Default for MediaManager {
 mod tests {
     use super::*;
 
+    /// The engine (rustkit-engine/src/media.rs) calls these on every platform, so the
+    /// off-macOS `avf` stub must have each of them (#1766 R1: a missing `evict_to`
+    /// broke the engine's build off macOS). Compiles on both; runs off macOS too.
+    #[test]
+    fn the_avf_source_has_what_the_engine_calls_on_every_platform() {
+        let source = avf::MediaSource::new();
+        source.set_info(None, 0);
+        source.add(0, bytes::Bytes::new());
+        source.evict_to(0);
+        let _ = (source.take_wants(0), source.held(), source.total(), source.complete());
+    }
+
     #[test]
     fn test_media_element_creation() {
         let (element, _rx) = HTMLMediaElement::new();
@@ -859,7 +896,7 @@ mod tests {
         let (mut element, _rx) = HTMLMediaElement::new();
         assert!(element.set_volume(0.5).is_ok());
         assert_eq!(element.volume, 0.5);
-        
+
         assert!(element.set_volume(1.5).is_err());
     }
 
@@ -868,7 +905,7 @@ mod tests {
         let mut ranges = TimeRanges::new();
         ranges.add(0.0, 10.0);
         ranges.add(20.0, 30.0);
-        
+
         assert_eq!(ranges.length(), 2);
         assert_eq!(ranges.start(0), Some(0.0));
         assert_eq!(ranges.end(0), Some(10.0));
@@ -879,7 +916,7 @@ mod tests {
         let mut ranges = TimeRanges::new();
         ranges.add(0.0, 10.0);
         ranges.add(5.0, 15.0);
-        
+
         assert_eq!(ranges.length(), 1);
         assert_eq!(ranges.start(0), Some(0.0));
         assert_eq!(ranges.end(0), Some(15.0));
@@ -890,10 +927,10 @@ mod tests {
         let (mut element, _rx) = HTMLMediaElement::new();
         element.network_state = NetworkState::Idle;
         element.ready_state = ReadyState::HaveEnoughData;
-        
+
         assert!(element.play().is_ok());
         assert!(!element.paused);
-        
+
         element.pause();
         assert!(element.paused);
     }
@@ -903,10 +940,10 @@ mod tests {
         let (mut element, _rx) = HTMLMediaElement::new();
         element.ready_state = ReadyState::HaveMetadata;
         element.duration = 100.0;
-        
+
         assert!(element.seek(50.0).is_ok());
         assert_eq!(element.current_time, 50.0);
-        
+
         // Clamp to duration
         assert!(element.seek(150.0).is_ok());
         assert_eq!(element.current_time, 100.0);
@@ -936,13 +973,13 @@ mod tests {
     #[test]
     fn test_media_manager() {
         let mut manager = MediaManager::new();
-        
+
         let audio_id = manager.create_audio();
         let video_id = manager.create_video();
-        
+
         assert!(manager.get_audio(audio_id).is_some());
         assert!(manager.get_video(video_id).is_some());
-        
+
         assert!(manager.remove_audio(audio_id).is_some());
         assert!(manager.get_audio(audio_id).is_none());
     }
@@ -954,10 +991,10 @@ mod tests {
         element.ready_state = ReadyState::HaveEnoughData;
         element.duration = 100.0;
         element.paused = false;
-        
+
         element.update_time(1.0);
         assert_eq!(element.current_time, 1.0);
-        
+
         element.update_time(1.0);
         assert_eq!(element.current_time, 2.0);
     }
@@ -971,7 +1008,7 @@ mod tests {
         element.paused = false;
         element.loop_ = true;
         element.current_time = 9.5;
-        
+
         element.update_time(1.0);
         assert_eq!(element.current_time, 0.0);
         assert!(!element.ended);
@@ -986,10 +1023,9 @@ mod tests {
         element.paused = false;
         element.loop_ = false;
         element.current_time = 9.5;
-        
+
         element.update_time(1.0);
         assert!(element.ended);
         assert!(element.paused);
     }
 }
-

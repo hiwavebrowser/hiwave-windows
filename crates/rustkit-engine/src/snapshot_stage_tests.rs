@@ -218,6 +218,7 @@ fn lazily_formatted_styles_equal_the_whole_page_snapshot() {
         &state.lay.boxless_styles.borrow(),
         &state.lay.pseudo_styles.borrow(),
         svg_paint.as_deref(),
+        &state.lay.svg_inline_display.borrow(),
     )
     .1;
     let lazy_layout = layout.clone();

@@ -52,7 +52,7 @@ pub(crate) enum SortAlgorithm {
 use crate::value::JsVariant;
 pub(crate) use array_iterator::ArrayIterator;
 
-#[cfg(feature = "experimental")]
+// HIWAVE PATCH (shipped-builtins): `Array.fromAsync` is not behind `experimental`.
 mod from_async;
 
 #[cfg(test)]
@@ -191,7 +191,7 @@ impl IntrinsicObject for Array {
                 Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::CONFIGURABLE,
             );
 
-        #[cfg(feature = "experimental")]
+        // HIWAVE PATCH (shipped-builtins)
         let builder = builder.static_method(Self::from_async, js_string!("fromAsync"), 1);
 
         builder.build();
@@ -3538,7 +3538,7 @@ fn array_exotic_define_own_property(
             // from the same site would store `n` straight into the slot: no truncation (old
             // elements stay readable and later index writes miss `length`), no ToUint32 and no
             // RangeError. A write to an array's `length` always goes through ArraySetLength.
-            context.slot().attributes |= crate::object::shape::slot::SlotAttributes::NOT_CACHEABLE;
+            context.set_not_cacheable(); // HIWAVE PATCH (ic-proto-chain)
             result
         }
         // 3. Else if P is an array index, then

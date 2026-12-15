@@ -79,9 +79,18 @@ pub mod dither;
 mod canvas_gpu;
 pub use canvas_gpu::{CanvasReplay, CANVAS_OVER_CAP_LIMIT, CANVAS_SCRATCH_BUDGET, CANVAS_TEXTURE_BUDGET, CANVAS_VERTEX_CAP};
 mod cull;
+mod scroll_index;
+pub use scroll_index::ScrollIndex;
 mod shadow_blur;
 mod frame_stats;
 mod glyph_grid;
+mod gradient_bake;
+#[cfg(test)]
+use gradient_bake::{GRADIENT_BAKE_BUDGET_TEXELS, GRADIENT_COARSE_TEXELS};
+#[cfg(test)]
+mod gradient_bake_tests;
+#[cfg(test)]
+mod rounded_clip_stretch_tests;
 #[cfg(test)]
 mod scroll_cost_tests;
 #[cfg(test)]
@@ -92,7 +101,9 @@ mod layer_cost_tests;
 mod clip_mask_cache_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod face_cache_tests;
-pub use frame_stats::FrameStats;
+#[cfg(all(test, target_os = "macos"))]
+mod text_input_caret_tests;
+pub use frame_stats::{FrameStats, KindStats};
 mod glyph;
 mod pipeline;
 pub mod screenshot;
@@ -157,6 +168,13 @@ const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
 
 fn is_decoration(cmd: &DisplayCommand) -> bool {
     matches!(cmd, DisplayCommand::TextDecoration { .. })
+}
+
+/// Preserve the local index for the text decoration lookahead in each part.
+fn frame_commands<'a>(
+    parts: &'a [&'a [DisplayCommand]],
+) -> impl Iterator<Item = (&'a [DisplayCommand], usize, &'a DisplayCommand)> {
+    parts.iter().copied().flat_map(|part| part.iter().enumerate().map(move |(i, cmd)| (part, i, cmd)))
 }
 
 /// True when the decoration at `commands[i]` belongs to a `Text`: the
@@ -312,6 +330,10 @@ pub(crate) fn downscale_rgba_to_fit(width: u32, height: u32, data: &[u8], limit:
 pub struct TextureCache {
     textures: HashMap<String, CachedTexture>,
     sampler: wgpu::Sampler,
+    /// Nearest filtering, for baked gradients (SCROLL-LAG-2 A2b): a texel is one CPU strip or
+    /// cell and must land on exactly the pixels that strip or cell covered, not blend into its
+    /// neighbours as images do.
+    nearest_sampler: wgpu::Sampler,
     bind_group_layout: wgpu::BindGroupLayout,
 }
 
@@ -328,11 +350,74 @@ impl TextureCache {
             ..Default::default()
         });
 
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
         Self {
             textures: HashMap::new(),
             sampler,
+            nearest_sampler,
             bind_group_layout,
         }
+    }
+
+    /// Put `data` under `key` sampled nearest (a baked gradient tile, at most the device's
+    /// texture side): written into the texture already there when the size is the same, else a
+    /// new texture.
+    pub(crate) fn put_nearest(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: &str,
+        width: u32,
+        height: u32,
+        data: &[u8],
+    ) {
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let same = self.textures.get(key).is_some_and(|t| t.width == width && t.height == height);
+        if !same {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(key),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.nearest_sampler) },
+                ],
+                label: Some("gradient_bind_group"),
+            });
+            self.textures.insert(
+                key.to_string(),
+                CachedTexture { texture, view, bind_group, width, height, premultiplied: false },
+            );
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.textures[key].texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * width), rows_per_image: Some(height) },
+            size,
+        );
     }
 
     /// Get or create a texture from RGBA data.
@@ -528,13 +613,6 @@ pub struct Renderer {
     // Backdrop filter pipelines (compute shaders for blur + color filters)
     backdrop_filter_pipelines: pipeline::BackdropFilterPipelines,
 
-    // GPU gradient pipeline
-    gradient_pipeline: pipeline::GradientPipeline,
-
-    /// Enable GPU gradient rendering (controlled by RUSTKIT_GPU_GRADIENTS env var)
-    /// When disabled, uses cell-by-cell rendering for gradients
-    gpu_gradients_enabled: bool,
-
     // Uniform buffer
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
@@ -558,11 +636,8 @@ pub struct Renderer {
     image_runs: Vec<(String, u32)>,
     /// Blurred box shadow meshes by shape (`shadow_mesh`).
     shadow_meshes: shadow_blur::MeshCache,
-
-    // GPU gradient queues for batched rendering
-    gradient_queue: Vec<QueuedLinearGradient>,
-    radial_gradient_queue: Vec<QueuedRadialGradient>,
-    conic_gradient_queue: Vec<QueuedConicGradient>,
+    /// The glyph-key size each text draw takes (`glyph::SizeHistory`).
+    size_history: crate::glyph::SizeHistory,
 
     // State stacks
     clip_stack: Vec<ClipEntry>,
@@ -585,9 +660,17 @@ pub struct Renderer {
     /// Address and length of the last list `execute` drew, so a test can
     /// tell the list it handed over was drawn in place and not copied.
     last_list: (usize, usize),
+    scroll_index: ScrollIndex,
     /// Counters of the frame being drawn (see `FrameStats`).
     stats: FrameStats,
     submits: frame_stats::SubmitCounter,
+    /// Bytes pushed into the draw arena this frame (`FrameStats::bytes_uploaded`).
+    arena_bytes: frame_stats::SubmitCounter,
+    /// Measure mode: per command kind, what the last frame drew, culled and emitted.
+    kind_stats: std::collections::BTreeMap<&'static str, KindStats>,
+    /// Inside a measured `process_command`: a command it splits into others
+    /// (a `Polyline` into `Line`s) is counted once, as itself.
+    kind_nested: bool,
     /// The frame's command encoder (LAT13): every pass `execute` draws, the
     /// flushes, layer clears, layer composites and backdrop filters, is
     /// recorded into it in paint order and it is submitted once at the end
@@ -603,6 +686,16 @@ pub struct Renderer {
     /// reference the one-submit frame is compared against.
     #[cfg(test)]
     immediate_submits: bool,
+    /// Tests: the x of every caret drawn, in order.
+    #[cfg(test)]
+    caret_probe: Vec<f32>,
+    /// Tests: the pen after each character of the last run
+    /// `draw_text_with_metrics` drew (the painted end of that prefix).
+    #[cfg(test)]
+    pen_probe: Vec<f32>,
+    /// Tests: the selection rects every text control drew.
+    #[cfg(test)]
+    selection_probe: Vec<Rect>,
     /// `set_measure`: time the overlap check and count off-screen quads.
     measure: bool,
     /// The batched glyph quads, by screen cell, for the overlap check.
@@ -618,6 +711,15 @@ pub struct Renderer {
     /// scan, the reference the fast path is compared against.
     #[cfg(test)]
     reference: bool,
+    /// Tests: draw gradients as the per-cell solid quads they were before A2b, the
+    /// parity oracle the baked texture is compared against.
+    #[cfg(test)]
+    gradient_quads: bool,
+    /// Baked gradients (SCROLL-LAG-2 A2b): their keys and tiles; the textures are in
+    /// `texture_cache`.
+    gradient_cache: gradient_bake::GradientCache,
+    /// Draw calls recorded this frame (`FrameStats::draws`).
+    draw_counter: frame_stats::SubmitCounter,
     /// Open `PushOpacity` scopes on the paths that fade per command.
     opacity_scopes: OpacityScopes,
     /// Layer textures for opacity and filter groups, by nesting depth, up to
@@ -686,45 +788,6 @@ pub struct Renderer {
 pub struct StackingContext {
     pub z_index: i32,
     pub rect: Rect,
-}
-
-/// A queued linear gradient to be rendered with the GPU shader.
-/// Enable GPU gradients via RUSTKIT_GPU_GRADIENTS=1 environment variable.
-#[derive(Debug, Clone)]
-struct QueuedLinearGradient {
-    rect: Rect,
-    angle_rad: f32,
-    stops: Vec<(f32, rustkit_css::ColorF32)>,
-    repeating: bool,
-    border_radius: rustkit_layout::BorderRadius,
-}
-
-/// A queued radial gradient to be rendered with the GPU shader.
-#[derive(Debug, Clone)]
-struct QueuedRadialGradient {
-    rect: Rect,
-    /// X radius in pixels
-    rx: f32,
-    /// Y radius in pixels
-    ry: f32,
-    /// Center position (0-1 normalized within rect)
-    center: (f32, f32),
-    stops: Vec<(f32, rustkit_css::ColorF32)>,
-    repeating: bool,
-    border_radius: rustkit_layout::BorderRadius,
-}
-
-/// A queued conic gradient to be rendered with the GPU shader.
-#[derive(Debug, Clone)]
-struct QueuedConicGradient {
-    rect: Rect,
-    /// Starting angle in radians
-    from_angle_rad: f32,
-    /// Center position (0-1 normalized within rect)
-    center: (f32, f32),
-    stops: Vec<(f32, rustkit_css::ColorF32)>,
-    repeating: bool,
-    border_radius: rustkit_layout::BorderRadius,
 }
 
 impl Renderer {
@@ -859,13 +922,6 @@ impl Renderer {
         // Create backdrop filter pipelines (compute shaders for blur + color filters)
         let backdrop_filter_pipelines = pipeline::create_backdrop_filter_pipelines(&device);
 
-        // Create GPU gradient pipeline
-        let gradient_pipeline = pipeline::create_gradient_pipeline(
-            &device,
-            surface_format,
-            &uniform_bind_group_layout,
-        );
-
         // Create caches
         let texture_cache = TextureCache::new(&device, texture_bind_group_layout.clone());
         let glyph_cache = GlyphCache::new(&device, &queue, texture_bind_group_layout.clone())?;
@@ -881,27 +937,6 @@ impl Renderer {
             ..Default::default()
         });
 
-        // GPU gradients: the flag is READ but the path is NOT IMPLEMENTED.
-        //
-        // The queues below are pushed to and cleared, never drained:
-        // `render_linear_gradient_gpu` has zero callers, and draw_linear_gradient
-        // does `push(...); return;` — skipping the CPU path. Honouring this flag
-        // therefore DELETED EVERY GRADIENT ON THE PAGE, silently, with the CPU
-        // renderer bypassed and nothing drawn in its place.
-        //
-        // Forced off until the queues are actually drained. The flag still logs
-        // loudly so an operator who sets it learns it did nothing, rather than
-        // debugging vanished gradients. Do NOT flip this to `is_ok()` without
-        // first wiring flush_to to consume the three queues.
-        let gpu_gradients_requested = std::env::var("RUSTKIT_GPU_GRADIENTS").is_ok();
-        if gpu_gradients_requested {
-            tracing::warn!(
-                "RUSTKIT_GPU_GRADIENTS is set but GPU gradient rendering is NOT implemented \
-                 (the queues are never drained). Ignoring the flag and using the CPU path. \
-                 Honouring it would render no gradients at all."
-            );
-        }
-        let gpu_gradients_enabled = false;
         let max_buffer_bytes = device.limits().max_buffer_size.min(MAX_BUFFER_SIZE);
 
         Ok(Self {
@@ -916,8 +951,6 @@ impl Renderer {
             clip_mask_pipeline,
             image_pipeline,
             backdrop_filter_pipelines,
-            gradient_pipeline,
-            gpu_gradients_enabled,
             uniform_buffer,
             uniform_bind_group,
             viewport_size: (800, 600),
@@ -931,9 +964,7 @@ impl Renderer {
             image_indices: Vec::with_capacity(512),
             image_runs: Vec::with_capacity(64),
             shadow_meshes: shadow_blur::MeshCache::default(),
-            gradient_queue: Vec::with_capacity(64),
-            radial_gradient_queue: Vec::with_capacity(16),
-            conic_gradient_queue: Vec::with_capacity(16),
+            size_history: crate::glyph::SizeHistory::default(),
             clip_stack: Vec::new(),
             clip_pieces: Vec::new(),
             stacking_contexts: Vec::new(),
@@ -943,18 +974,32 @@ impl Renderer {
             window_sticky_outer: Vec::new(),
             window_sticky_outside_fixed: (0.0, 0.0),
             last_list: (0, 0),
+            scroll_index: ScrollIndex::window(),
             stats: FrameStats::default(),
             submits: Default::default(),
+            arena_bytes: Default::default(),
+            kind_stats: Default::default(),
+            kind_nested: false,
             frame_encoder: std::sync::Mutex::new(None),
             arena: std::sync::Mutex::new(DrawArena::default()),
             #[cfg(test)]
             immediate_submits: false,
+            #[cfg(test)]
+            caret_probe: Vec::new(),
+            #[cfg(test)]
+            pen_probe: Vec::new(),
+            #[cfg(test)]
+            selection_probe: Vec::new(),
             measure: false,
             glyph_grid: Default::default(),
             max_buffer_bytes,
             max_batch_bytes: MAX_BATCH_BYTES,
             #[cfg(test)]
             reference: false,
+            #[cfg(test)]
+            gradient_quads: false,
+            gradient_cache: Default::default(),
+            draw_counter: Default::default(),
             opacity_scopes: OpacityScopes::default(),
             layer_slots: Vec::new(),
             clip_masks: Vec::new(),
@@ -1007,6 +1052,13 @@ impl Renderer {
         };
     }
 
+    /// CAPTURE-EXACT-GLYPHS: the next frame draws every glyph at its exact
+    /// size (`glyph::SizeHistory::reset`). A capture calls this before it
+    /// renders; live frames after it start their history over.
+    pub fn draw_next_frame_exact(&mut self) {
+        self.size_history.reset();
+    }
+
     /// Set the viewport size.
     /// Render `commands` to an offscreen target and save it as PNG plus a
     /// JSON sidecar. The native-win32 shell's screenshot harness and
@@ -1022,6 +1074,7 @@ impl Renderer {
 
         let (texture, view) =
             screenshot::create_offscreen_target(&self.device, width, height, capture_format);
+        self.draw_next_frame_exact();
         self.execute(commands, &view)?;
 
         let readback = screenshot::GpuReadbackBuffer::new(&self.device, width, height);
@@ -1229,6 +1282,7 @@ impl Renderer {
     /// `bytes` in the frame's draw arena (at most `max_buffer_bytes` a
     /// buffer; `split_draws` keeps each push under it).
     fn arena_push(&self, bytes: &[u8]) -> ArenaSlice {
+        self.arena_bytes.add(bytes.len() as u64);
         lock_arena(&self.arena).push(&self.device, bytes, self.max_buffer_bytes)
     }
 
@@ -1258,6 +1312,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
+            self.draw_counter.add(draws.len() as u64);
             for draw in draws {
                 match &draw.kind {
                     DrawKind::Color => pass.set_pipeline(&self.color_pipeline),
@@ -1286,64 +1341,6 @@ impl Renderer {
         self.recorded();
     }
 
-    /// Flush batched vertices before rendering a GPU gradient.
-    /// This ensures correct z-order: batched content renders before the gradient.
-    fn flush_batches_for_gradient(&mut self, target: &wgpu::TextureView, clear: bool) -> Result<(), RendererError> {
-        self.settle_opacity();
-        self.tally_flush();
-        if self.color_vertices.is_empty()
-            && self.texture_vertices.is_empty()
-            && self.image_vertices.is_empty()
-        {
-            // Nothing to flush, but if this is the first call we still need to clear
-            if clear {
-                let mut slot = frame_slot(&self.frame_encoder, &self.device);
-                let encoder = slot.as_mut().expect("frame encoder");
-                {
-                    let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Clear Pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: target,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(self.first_clear()),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                }
-                drop(slot);
-                self.recorded();
-            }
-            return Ok(());
-        }
-
-        let load = if clear {
-            wgpu::LoadOp::Clear(self.first_clear())
-        } else {
-            wgpu::LoadOp::Load
-        };
-        let draws = self.batch_draws();
-        self.record_pass(target, load, &draws);
-
-        // Clear batches after flushing
-        self.color_vertices.clear();
-        self.color_indices.clear();
-        self.texture_vertices.clear();
-        self.texture_indices.clear();
-        self.color_glyph_vertices.clear();
-        self.color_glyph_indices.clear();
-        self.glyph_grid.clear();
-        self.image_vertices.clear();
-        self.image_indices.clear();
-        self.image_runs.clear();
-        self.opacity_scopes.rebase();
-        Ok(())
-    }
-
     /// Draw the lists that follow scrolled by `offset`: the list stays in
     /// document coordinates and the whole of it is drawn inside one
     /// translate by `-offset`, except a `position: fixed` run
@@ -1368,6 +1365,58 @@ impl Renderer {
         self.stats
     }
 
+    /// Tests: baked gradients held in the cache.
+    #[cfg(test)]
+    pub(crate) fn gradient_cache_len(&self) -> usize {
+        self.gradient_cache.entries.len()
+    }
+
+    /// Tests: whether `cmd`'s bake is in the cache.
+    #[cfg(test)]
+    pub(crate) fn gradient_cached(&self, cmd: &DisplayCommand) -> bool {
+        use gradient_bake::Spec;
+        let key = match cmd {
+            DisplayCommand::LinearGradient { rect, direction, stops, repeating, border_radius } => {
+                gradient_bake::key(Spec::Linear { direction: *direction }, *rect, stops, *repeating, *border_radius)
+            }
+            DisplayCommand::RadialGradient { rect, shape, size, center, stops, repeating, border_radius } => {
+                gradient_bake::key(Spec::Radial { shape: *shape, size: *size, center: *center }, *rect, stops, *repeating, *border_radius)
+            }
+            DisplayCommand::ConicGradient { rect, from_angle, center, stops, repeating, border_radius } => {
+                gradient_bake::key(Spec::Conic { from_angle: *from_angle, center: *center }, *rect, stops, *repeating, *border_radius)
+            }
+            _ => return false,
+        };
+        self.gradient_cache.entries.contains_key(&key)
+    }
+
+    /// Tests: coarse stand-in bakes drawn in the last frame.
+    #[cfg(test)]
+    pub(crate) fn gradient_coarse_last_frame(&self) -> u32 {
+        self.gradient_cache.coarse
+    }
+
+    /// Tests: bakes inserted into the cache since the renderer was made.
+    #[cfg(test)]
+    pub(crate) fn gradient_inserts(&self) -> u64 {
+        self.gradient_cache.inserts
+    }
+
+    /// Measure mode: the last frame's commands by kind (drawn, culled, quads
+    /// emitted). Empty when `set_measure` is off.
+    pub fn last_kind_stats(&self) -> Vec<(&'static str, KindStats)> {
+        self.kind_stats.iter().map(|(k, v)| (*k, *v)).collect()
+    }
+
+    /// The quads in the batches now (measure mode's per-kind count).
+    fn batched_quads(&self) -> u64 {
+        ((self.color_vertices.len()
+            + self.texture_vertices.len()
+            + self.color_glyph_vertices.len()
+            + self.image_vertices.len())
+            / 4) as u64
+    }
+
     /// Turn on the costlier counters of `FrameStats` (overlap time,
     /// off-screen quads). Off by default.
     pub fn set_measure(&mut self, on: bool) {
@@ -1379,6 +1428,9 @@ impl Renderer {
     fn culled(&mut self, cmd: &DisplayCommand) -> bool {
         let out = self.off_screen(cmd);
         self.stats.culled += out as u64;
+        if out && self.measure {
+            self.kind_stats.entry(command_kind(cmd)).or_default().culled += 1;
+        }
         out
     }
 
@@ -1388,11 +1440,12 @@ impl Renderer {
         if self.reference {
             return false;
         }
-        let Some(bounds) = cull::paint_bounds(cmd) else {
+        let m = self.current_transform();
+        let Some(bounds) = cull::cull_bounds(cmd, m) else {
             return false;
         };
         let (w, h) = (self.viewport_size.0 as f32, self.viewport_size.1 as f32);
-        cull::outside(self.current_transform(), bounds, w, h)
+        cull::outside(m, bounds, w, h)
     }
 
     /// Whether `commands[i]` must wait for a flush to keep paint order
@@ -1500,23 +1553,98 @@ impl Renderer {
         commands: &[DisplayCommand],
         target: &wgpu::TextureView,
     ) -> Result<(), RendererError> {
+        self.execute_with_overlay(commands, &[], target)
+    }
+
+    /// Draw the page and a self-contained viewport overlay in one frame. Keep
+    /// both slices borrowed across glyph retries and deferred layer passes.
+    /// The boundary must not split a text run from its decorations.
+    pub fn execute_with_overlay(
+        &mut self,
+        commands: &[DisplayCommand],
+        overlay: &[DisplayCommand],
+        target: &wgpu::TextureView,
+    ) -> Result<(), RendererError> {
+        self.execute_parts(commands, &[commands, overlay], 0, false, target)
+    }
+
+    /// Window scroll retains the same page across frames. Keep the page's
+    /// original identity and command count even when skipping offscreen runs.
+    pub fn execute_retained(
+        &mut self,
+        list: &Arc<rustkit_layout::DisplayList>,
+        overlay: &[DisplayCommand],
+        target: &wgpu::TextureView,
+    ) -> Result<(), RendererError> {
+        let commands = &list.commands;
+        #[cfg(test)]
+        if self.reference {
+            return self.execute_with_overlay(commands, overlay, target);
+        }
+        if !self.measure {
+            if let Some((base, range, replacement)) = commands.panel_edit() {
+                let indexed = self.scroll_index.tracks(base);
+                let mut parts = self.scroll_index.panel_parts(
+                    base, range, replacement, self.scroll_offset.1, self.viewport_size.1 as f32,
+                );
+                let rebuilt = !indexed && self.scroll_index.tracks(base);
+                let skipped = commands.len() - parts.iter().map(|p| p.len()).sum::<usize>();
+                parts.push(overlay);
+                return self.execute_parts(&base.commands, &parts, skipped, rebuilt, target);
+            }
+        }
+        // Pay nothing on an initial draw at the top. When scrolling back
+        // to the top, use the same index as the preceding frames.
+        let indexed = self.scroll_index.tracks(list);
+        if self.measure || commands.len() < 256 || (!self.scrolled() && !indexed) {
+            return self.execute_with_overlay(commands, overlay, target);
+        }
+        let mut parts = self.scroll_index.visible(list, self.scroll_offset.1, self.viewport_size.1 as f32);
+        let index_rebuilt = !indexed && self.scroll_index.tracks(list);
+        let skipped = commands.len() - parts.iter().map(|p| p.len()).sum::<usize>();
+        parts.push(overlay);
+        self.execute_parts(commands, &parts, skipped, index_rebuilt, target)
+    }
+
+    fn execute_parts(
+        &mut self,
+        commands: &[DisplayCommand],
+        parts: &[&[DisplayCommand]],
+        skipped: usize,
+        index_rebuilt: bool,
+        target: &wgpu::TextureView,
+    ) -> Result<(), RendererError> {
         self.last_list = (commands.as_ptr() as usize, commands.len());
+        let count = skipped + parts.iter().map(|p| p.len()).sum::<usize>();
         // A frame: the shadow meshes' build budget starts over.
         self.shadow_meshes.begin_frame();
+        // And the sizes text was drawn at move back a frame.
+        self.size_history.begin_frame();
+        // Baked gradients: the bake budget starts over; bakes past the cache's bytes go, before
+        // anything of this frame is drawn from them.
+        for key in self.gradient_cache.begin_frame() {
+            self.texture_cache.remove(&key);
+        }
+        self.draw_counter.take();
         #[cfg(test)]
         {
             self.glyph_grid.scan_only = self.reference;
         }
         let fresh_stats = |rebuilds: u64, per_pass: bool| FrameStats {
-            commands: commands.len() as u64,
+            commands: count as u64,
+            culled: skipped as u64,
+            indexed_skipped: skipped as u64,
+            index_rebuilt,
             rebuilds,
             per_pass,
             ..FrameStats::default()
         };
         self.stats = fresh_stats(0, false);
         self.submits.take();
+        self.arena_bytes.take();
+        self.kind_stats.clear();
         let before = self.glyph_cache.resets();
-        let drawn = self.execute_once(commands, target);
+        let drawn = self.execute_once(parts, target);
         let resets = self.glyph_cache.resets() - before;
         if drawn.is_err() || resets == 0 {
             return self.finish_frame(drawn);
@@ -1537,8 +1665,10 @@ impl Renderer {
         if resets == 1 {
             self.stats = fresh_stats(1, false);
             self.submits.take();
+            self.arena_bytes.take();
+            self.kind_stats.clear();
             let before = self.glyph_cache.resets();
-            let drawn = self.execute_once(commands, target);
+            let drawn = self.execute_once(parts, target);
             if drawn.is_err() || self.glyph_cache.resets() == before {
                 return self.finish_frame(drawn);
             }
@@ -1550,14 +1680,14 @@ impl Renderer {
         // the text batched together with glyphs from after a reset is
         // wrong. From an empty atlas, so the frame is the same every time.
         tracing::warn!(
-            commands = commands.len(),
+            commands = count,
             "One frame's glyphs do not fit in the glyph atlas: drawn a pass at a time, some of its text may be wrong"
         );
         self.stats = fresh_stats(self.stats.rebuilds + 1, true);
         self.submits.take();
         self.glyph_cache.start_over(&self.queue);
         self.per_pass = true;
-        let drawn = self.execute_once(commands, target);
+        let drawn = self.execute_once(parts, target);
         self.per_pass = false;
         self.finish_frame(drawn)
     }
@@ -1566,6 +1696,8 @@ impl Renderer {
     fn finish_frame(&mut self, drawn: Result<(), RendererError>) -> Result<(), RendererError> {
         self.submit_frame();
         self.stats.submits = self.submits.take();
+        self.stats.bytes_uploaded = self.arena_bytes.take();
+        self.stats.draws = self.draw_counter.take();
         self.trim_layer_slots();
         drawn
     }
@@ -1592,9 +1724,6 @@ impl Renderer {
         self.image_vertices.clear();
         self.image_indices.clear();
         self.image_runs.clear();
-        self.gradient_queue.clear();
-        self.radial_gradient_queue.clear();
-        self.conic_gradient_queue.clear();
         self.clip_stack.clear();
         self.stacking_contexts.clear();
         self.transform_stack.clear();
@@ -1606,38 +1735,26 @@ impl Renderer {
 
     fn execute_once(
         &mut self,
-        commands: &[DisplayCommand],
+        parts: &[&[DisplayCommand]],
         target: &wgpu::TextureView,
     ) -> Result<(), RendererError> {
         self.begin_frame_state();
+        // Baked gradients: this walk's slots count from 0 (the glyph atlas can walk a frame twice).
+        self.gradient_cache.begin_walk();
 
         // A `backdrop-filter` reads what is drawn under it, so the frame
         // is drawn into a texture the renderer can sample (the target may
         // only be a render attachment) and copied to the target at the end.
-        let has_backdrop = commands
-            .iter()
+        let has_backdrop = parts.iter().copied().flatten()
             .any(|cmd| matches!(cmd, DisplayCommand::BackdropFilter { .. }));
 
-        // Check if there are any GPU gradients that need z-order aware rendering
-        let has_gpu_gradients = self.gpu_gradients_enabled && commands.iter().any(|cmd| {
-            matches!(cmd,
-                DisplayCommand::LinearGradient { .. } |
-                DisplayCommand::RadialGradient { .. } |
-                DisplayCommand::ConicGradient { .. }
-            )
-        });
-
-        if has_gpu_gradients && !has_backdrop {
-            // Use GPU gradient path - flush batches before each gradient for correct z-order
-            self.execute_with_gpu_gradients(commands, target)?;
-        } else {
-            // Fast path - no backdrop blur or GPU gradients, process normally.
+        {
             // One z-order hazard remains: the batch flush draws ALL color
             // quads before ALL glyph quads, so a solid fill that arrives
             // AFTER glyphs are batched — e.g. a positioned box's background
             // painting above in-flow text per CSS 2.1 Appendix E — would be
             // drawn UNDER that text. Flush first so paint follows command
-            // order (same discipline as the GPU-gradient path).
+            // order.
             //
             // An opacity scope is drawn into a layer of its own and the
             // layer is laid over what is under it, faded: the group is
@@ -1655,15 +1772,13 @@ impl Renderer {
                 target.clone()
             };
             let target = &base;
-            let layered = commands
-                .iter()
+            let layered = parts.iter().copied().flatten()
                 .filter(|cmd| {
                     matches!(cmd, DisplayCommand::PushOpacity(_) | DisplayCommand::PushFilter(_))
                 })
                 .count()
                 <= MAX_OPACITY_LAYERS;
-            let grouped = commands
-                .iter()
+            let grouped = parts.iter().copied().flatten()
                 .any(|cmd| matches!(cmd, DisplayCommand::PushOpacity(_) | DisplayCommand::PushFilter(_) | DisplayCommand::PushClipPath { .. }));
             // Outlines no list drew in the last `CLIP_MASK_KEEP_FRAMES` are
             // dropped. Not just the last one: a fractional scroll cycles an
@@ -1683,7 +1798,7 @@ impl Renderer {
                     self.window_sticky_outer.clone(),
                     self.window_sticky_outside_fixed,
                 );
-                if self.execute_deferred_layers(commands, target)? {
+                if self.execute_deferred_layers(parts, target)? {
                     return Ok(());
                 }
                 // More overlapping groups at one depth than there are layer
@@ -1691,6 +1806,9 @@ impl Renderer {
                 // this frame started in.
                 self.stats = FrameStats {
                     commands: self.stats.commands,
+                    culled: self.stats.indexed_skipped,
+                    indexed_skipped: self.stats.indexed_skipped,
+                    index_rebuilt: self.stats.index_rebuilt,
                     rebuilds: self.stats.rebuilds,
                     per_pass: self.stats.per_pass,
                     ..FrameStats::default()
@@ -1707,7 +1825,7 @@ impl Renderer {
             // `PushClipPath` layer.
             let mut clip_layers: Vec<bool> = Vec::new();
             self.clip_masks.clear();
-            for (i, cmd) in commands.iter().enumerate() {
+            for (commands, i, cmd) in frame_commands(parts) {
                 if layered {
                     match cmd {
                         // An outline clip is a layer composited through the
@@ -1876,369 +1994,6 @@ impl Renderer {
             self.image_indices.len() * size_of::<u32>(),
         ];
         bytes.iter().any(|&b| b as u64 >= self.max_batch_bytes)
-    }
-
-    /// Execute commands with GPU gradient support for correct z-order.
-    ///
-    /// This method flushes batched content BEFORE each gradient to ensure
-    /// parent gradients render behind child content (correct DOM z-order).
-    fn execute_with_gpu_gradients(
-        &mut self,
-        commands: &[DisplayCommand],
-        target: &wgpu::TextureView,
-    ) -> Result<(), RendererError> {
-        let mut is_first_flush = true;
-
-        for (i, cmd) in commands.iter().enumerate() {
-            // Check if this is a GPU gradient command
-            let is_gpu_gradient = matches!(cmd,
-                DisplayCommand::LinearGradient { .. } |
-                DisplayCommand::RadialGradient { .. } |
-                DisplayCommand::ConicGradient { .. }
-            );
-
-            if is_gpu_gradient {
-                // Flush batched content FIRST (before gradient)
-                // This ensures children render before their parent's gradient
-                self.flush_batches_for_gradient(target, is_first_flush)?;
-                is_first_flush = false;
-
-                // Render the gradient directly (inline, not queued)
-                self.render_gpu_gradient_inline(cmd, target);
-            } else {
-                // Process command normally (batched), ordered as in the
-                // blur path.
-                let culled = self.culled(cmd);
-                if self.order_flush_needed(commands, i, culled) {
-                    self.stats.overlap_flushes += 1;
-                    self.flush_batches_for_gradient(target, is_first_flush)?;
-                    is_first_flush = false;
-                } else if !culled && self.batches_full() && !is_decoration(cmd) {
-                    self.flush_batches_for_gradient(target, is_first_flush)?;
-                    is_first_flush = false;
-                }
-                if !culled {
-                    self.process_command(cmd);
-                }
-            }
-        }
-        self.end_scroll_translate();
-
-        // Flush any remaining batched content
-        if !self.color_vertices.is_empty()
-            || !self.texture_vertices.is_empty()
-            || !self.image_vertices.is_empty()
-        {
-            self.flush_batches_for_gradient(target, is_first_flush)?;
-        }
-
-        Ok(())
-    }
-
-    /// Render a GPU gradient inline (immediately, not queued).
-    /// Called from execute_with_gpu_gradients() for correct z-order.
-    fn render_gpu_gradient_inline(&mut self, cmd: &DisplayCommand, target: &wgpu::TextureView) {
-        match cmd {
-            DisplayCommand::LinearGradient { rect, direction, stops, repeating, border_radius } => {
-                self.render_linear_gradient_inline(*rect, *direction, stops, *repeating, *border_radius, target);
-            }
-            DisplayCommand::RadialGradient { rect, shape, size, center, stops, repeating, border_radius } => {
-                self.render_radial_gradient_inline(*rect, *shape, *size, *center, stops, *repeating, *border_radius, target);
-            }
-            DisplayCommand::ConicGradient { rect, from_angle, center, stops, repeating, border_radius } => {
-                self.render_conic_gradient_inline(*rect, *from_angle, *center, stops, *repeating, *border_radius, target);
-            }
-            _ => {}
-        }
-    }
-
-    /// Render a linear gradient directly to the target (inline GPU path).
-    fn render_linear_gradient_inline(
-        &self,
-        rect: Rect,
-        direction: rustkit_css::GradientDirection,
-        stops: &[rustkit_css::ColorStop],
-        repeating: bool,
-        border_radius: rustkit_layout::BorderRadius,
-        target: &wgpu::TextureView,
-    ) {
-        if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
-        }
-
-        // Convert direction to angle in radians
-        let angle_deg = direction.to_degrees();
-        let angle_rad = angle_deg.to_radians();
-
-        // Calculate gradient geometry
-        let (sin_a, cos_a) = (angle_rad.sin(), angle_rad.cos());
-        let half_width = rect.width / 2.0;
-        let half_height = rect.height / 2.0;
-        let gradient_half_length = (half_width * sin_a.abs() + half_height * cos_a.abs()).max(0.001);
-
-        // Check if any stop uses pixel positions
-        let has_pixel_positions = stops.iter().any(|s| {
-            s.position.as_ref().map(|p| p.is_pixels()).unwrap_or(false)
-        });
-
-        // Calculate repeat length for pixel-based repeating gradients
-        let repeat_length_pixels = if repeating && has_pixel_positions {
-            stops.last()
-                .and_then(|s| s.position.as_ref())
-                .map(|p| match p {
-                    rustkit_css::StopPosition::Pixels(px) => *px,
-                    rustkit_css::StopPosition::Percent(pct) => *pct * gradient_half_length * 2.0,
-                })
-                .unwrap_or(gradient_half_length * 2.0)
-                .max(0.001)
-        } else {
-            gradient_half_length * 2.0
-        };
-
-        // Normalize stops
-        let normalized_stops: Vec<(f32, rustkit_css::ColorF32)> = stops.iter().enumerate()
-            .map(|(i, stop)| {
-                let pos = match &stop.position {
-                    Some(p) => {
-                        if has_pixel_positions && repeating {
-                            match p {
-                                rustkit_css::StopPosition::Pixels(px) => *px / repeat_length_pixels,
-                                rustkit_css::StopPosition::Percent(pct) => *pct,
-                            }
-                        } else {
-                            match p {
-                                rustkit_css::StopPosition::Percent(pct) => *pct,
-                                rustkit_css::StopPosition::Pixels(px) => *px / (gradient_half_length * 2.0),
-                            }
-                        }
-                    }
-                    None => {
-                        if stops.len() == 1 { 0.5 } else { i as f32 / (stops.len() - 1) as f32 }
-                    }
-                };
-                (pos, rustkit_css::ColorF32::from_color(stop.color))
-            })
-            .collect();
-
-        // Render using GPU
-        self.render_linear_gradient_gpu_with_clear(
-            target,
-            rect,
-            angle_rad,
-            &normalized_stops,
-            repeating,
-            border_radius,
-            None, // LoadOp::Load to preserve previous content
-        );
-    }
-
-    /// Render a radial gradient directly to the target (inline GPU path).
-    fn render_radial_gradient_inline(
-        &self,
-        rect: Rect,
-        shape: rustkit_css::RadialShape,
-        size: rustkit_css::RadialSize,
-        center: (f32, f32),
-        stops: &[rustkit_css::ColorStop],
-        repeating: bool,
-        border_radius: rustkit_layout::BorderRadius,
-        target: &wgpu::TextureView,
-    ) {
-        if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
-        }
-
-        // Calculate radii based on shape and size
-        let (rx, ry) = self.calculate_radial_radii(rect, shape, size, center);
-
-        // Check if any stop uses pixel positions
-        let has_pixel_positions = stops.iter().any(|s| {
-            s.position.as_ref().map(|p| p.is_pixels()).unwrap_or(false)
-        });
-
-        // Calculate repeat length for pixel-based repeating gradients
-        let repeat_length_pixels = if repeating && has_pixel_positions {
-            stops.last()
-                .and_then(|s| s.position.as_ref())
-                .map(|p| match p {
-                    rustkit_css::StopPosition::Pixels(px) => *px,
-                    rustkit_css::StopPosition::Percent(pct) => *pct * rx.max(ry),
-                })
-                .unwrap_or(rx.max(ry))
-                .max(0.001)
-        } else {
-            rx.max(ry)
-        };
-
-        // Normalize stops
-        let normalized_stops: Vec<(f32, rustkit_css::ColorF32)> = stops.iter().enumerate()
-            .map(|(i, stop)| {
-                let pos = match &stop.position {
-                    Some(p) => {
-                        if has_pixel_positions && repeating {
-                            match p {
-                                rustkit_css::StopPosition::Pixels(px) => *px / repeat_length_pixels,
-                                rustkit_css::StopPosition::Percent(pct) => *pct,
-                            }
-                        } else {
-                            match p {
-                                rustkit_css::StopPosition::Percent(pct) => *pct,
-                                rustkit_css::StopPosition::Pixels(px) => *px / rx.max(ry).max(0.001),
-                            }
-                        }
-                    }
-                    None => {
-                        if stops.len() == 1 { 0.5 } else { i as f32 / (stops.len() - 1) as f32 }
-                    }
-                };
-                (pos, rustkit_css::ColorF32::from_color(stop.color))
-            })
-            .collect();
-
-        // Render using GPU
-        self.render_radial_gradient_gpu(
-            target,
-            rect,
-            rx, ry,
-            center,
-            &normalized_stops,
-            repeating,
-            border_radius,
-        );
-    }
-
-    /// Render a conic gradient directly to the target (inline GPU path).
-    fn render_conic_gradient_inline(
-        &self,
-        rect: Rect,
-        from_angle: f32,
-        center: (f32, f32),
-        stops: &[rustkit_css::ColorStop],
-        repeating: bool,
-        border_radius: rustkit_layout::BorderRadius,
-        target: &wgpu::TextureView,
-    ) {
-        if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
-        }
-
-        // Conic gradients use angular positions (0-360 degrees or 0-1 normalized)
-        let normalized_stops: Vec<(f32, rustkit_css::ColorF32)> = stops.iter().enumerate()
-            .map(|(i, stop)| {
-                let pos = match &stop.position {
-                    Some(p) => match p {
-                        rustkit_css::StopPosition::Percent(pct) => *pct,
-                        rustkit_css::StopPosition::Pixels(deg) => *deg / 360.0, // Degrees to 0-1
-                    },
-                    None => {
-                        if stops.len() == 1 { 0.5 } else { i as f32 / (stops.len() - 1) as f32 }
-                    }
-                };
-                (pos, rustkit_css::ColorF32::from_color(stop.color))
-            })
-            .collect();
-
-        // Convert from_angle to radians
-        let from_rad = from_angle.to_radians();
-
-        // Render using GPU
-        self.render_conic_gradient_gpu(
-            target,
-            rect,
-            from_rad,
-            center,
-            &normalized_stops,
-            repeating,
-            border_radius,
-        );
-    }
-
-    /// Calculate radial gradient radii based on shape and size.
-    fn calculate_radial_radii(
-        &self,
-        rect: Rect,
-        shape: rustkit_css::RadialShape,
-        size: rustkit_css::RadialSize,
-        center: (f32, f32),
-    ) -> (f32, f32) {
-        let cx = rect.x + rect.width * center.0;
-        let cy = rect.y + rect.height * center.1;
-
-        // Distances to each edge from center
-        let dist_left = (cx - rect.x).abs();
-        let dist_right = (rect.x + rect.width - cx).abs();
-        let dist_top = (cy - rect.y).abs();
-        let dist_bottom = (rect.y + rect.height - cy).abs();
-
-        // Distances to corners
-        let corner_tl = ((cx - rect.x).powi(2) + (cy - rect.y).powi(2)).sqrt();
-        let corner_tr = ((rect.x + rect.width - cx).powi(2) + (cy - rect.y).powi(2)).sqrt();
-        let corner_bl = ((cx - rect.x).powi(2) + (rect.y + rect.height - cy).powi(2)).sqrt();
-        let corner_br = ((rect.x + rect.width - cx).powi(2) + (rect.y + rect.height - cy).powi(2)).sqrt();
-
-        let (rx, ry) = match size {
-            rustkit_css::RadialSize::ClosestSide => {
-                let dx = dist_left.min(dist_right);
-                let dy = dist_top.min(dist_bottom);
-                match shape {
-                    rustkit_css::RadialShape::Circle => {
-                        let r = dx.min(dy);
-                        (r, r)
-                    }
-                    rustkit_css::RadialShape::Ellipse => (dx, dy),
-                }
-            }
-            rustkit_css::RadialSize::FarthestSide => {
-                let dx = dist_left.max(dist_right);
-                let dy = dist_top.max(dist_bottom);
-                match shape {
-                    rustkit_css::RadialShape::Circle => {
-                        let r = dx.max(dy);
-                        (r, r)
-                    }
-                    rustkit_css::RadialShape::Ellipse => (dx, dy),
-                }
-            }
-            rustkit_css::RadialSize::ClosestCorner => {
-                let min_corner = corner_tl.min(corner_tr).min(corner_bl).min(corner_br);
-                match shape {
-                    rustkit_css::RadialShape::Circle => (min_corner, min_corner),
-                    rustkit_css::RadialShape::Ellipse => {
-                        // css-images-3 §3.3.3: the corner ellipse has the
-                        // SAME ASPECT as the closest-side ellipse and passes
-                        // through the closest corner — exactly the per-axis
-                        // side distances scaled by sqrt(2). (Was: Euclidean
-                        // corner distance as rx with ry from the box aspect,
-                        // which made every corner-sized ellipse too small.)
-                        let dx = dist_left.min(dist_right);
-                        let dy = dist_top.min(dist_bottom);
-                        (dx * std::f32::consts::SQRT_2, dy * std::f32::consts::SQRT_2)
-                    }
-                }
-            }
-            rustkit_css::RadialSize::FarthestCorner => {
-                let max_corner = corner_tl.max(corner_tr).max(corner_bl).max(corner_br);
-                match shape {
-                    rustkit_css::RadialShape::Circle => (max_corner, max_corner),
-                    rustkit_css::RadialShape::Ellipse => {
-                        // css-images-3 §3.3.3 — see ClosestCorner. Verified
-                        // against Chrome 148: 150x100 box, center position,
-                        // Chrome's ramp gives rx = 106.1 = 75·sqrt(2).
-                        let dx = dist_left.max(dist_right);
-                        let dy = dist_top.max(dist_bottom);
-                        (dx * std::f32::consts::SQRT_2, dy * std::f32::consts::SQRT_2)
-                    }
-                }
-            }
-            rustkit_css::RadialSize::Explicit(w, h) => {
-                match shape {
-                    rustkit_css::RadialShape::Circle => (w, w),
-                    rustkit_css::RadialShape::Ellipse => (w, h),
-                }
-            }
-        };
-
-        (rx.max(0.001), ry.max(0.001))
     }
 
     fn has_batched(&self) -> bool {
@@ -2423,7 +2178,7 @@ impl Renderer {
     /// was drawn and the caller draws the list a pass per layer instead.
     fn execute_deferred_layers(
         &mut self,
-        commands: &[DisplayCommand],
+        parts: &[&[DisplayCommand]],
         target: &wgpu::TextureView,
     ) -> Result<bool, RendererError> {
         self.size_layer_slots();
@@ -2431,7 +2186,7 @@ impl Renderer {
         let mut frame = DeferredFrame::default();
         let mut clip_path_layers = 0usize;
         let mut clip_layers: Vec<bool> = Vec::new();
-        for (i, cmd) in commands.iter().enumerate() {
+        for (commands, i, cmd) in frame_commands(parts) {
             match cmd {
                 DisplayCommand::PushClipPath { rect, contours, even_odd }
                     if clip_path_layers < MAX_CLIP_PATH_LAYERS =>
@@ -3306,6 +3061,23 @@ impl Renderer {
 
     /// Process a single display command.
     fn process_command(&mut self, cmd: &DisplayCommand) {
+        if self.measure && !self.kind_nested {
+            self.kind_nested = true;
+            let before = self.batched_quads();
+            self.process_command_inner(cmd);
+            self.kind_nested = false;
+            // A flush inside the command empties the batches; what it added
+            // after that is still counted, what it added before is lost (rare).
+            let added = self.batched_quads().saturating_sub(before);
+            let k = self.kind_stats.entry(command_kind(cmd)).or_default();
+            k.drawn += 1;
+            k.quads += added;
+            return;
+        }
+        self.process_command_inner(cmd);
+    }
+
+    fn process_command_inner(&mut self, cmd: &DisplayCommand) {
         // The vector primitives push their triangles straight into the
         // color batch, so the clip in force is applied to what they pushed
         // (CB1a: the Mode select's arrow, a `Polyline`, painted over the
@@ -3316,7 +3088,9 @@ impl Renderer {
         if matches!(
             cmd,
             DisplayCommand::Line { .. }
+                | DisplayCommand::FillQuads { .. }
                 | DisplayCommand::FillPolygon { .. }
+                | DisplayCommand::GradientPolygon { .. }
                 | DisplayCommand::FillCircle { .. }
                 | DisplayCommand::StrokeCircle { .. }
                 | DisplayCommand::FillEllipse { .. }
@@ -3551,6 +3325,7 @@ impl Renderer {
                 padding,
                 kind,
                 selection,
+                spacing,
             } => {
                 self.draw_text_input(
                     *rect,
@@ -3569,6 +3344,7 @@ impl Renderer {
                     *padding,
                     *kind,
                     *selection,
+                    *spacing,
                 );
             }
 
@@ -3750,6 +3526,28 @@ impl Renderer {
                 }
             }
 
+            DisplayCommand::FillQuads { quads, color } => {
+                let color = [
+                    color.r as f32 / 255.0,
+                    color.g as f32 / 255.0,
+                    color.b as f32 / 255.0,
+                    color.a,
+                ];
+                let m = self.current_transform();
+                self.color_vertices.reserve(quads.len() * 4);
+                self.color_indices.reserve(quads.len() * 6);
+                for quad in quads.iter() {
+                    let i = self.color_vertices.len() as u32;
+                    for &(x, y) in quad {
+                        self.color_vertices.push(ColorVertex {
+                            position: [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]],
+                            color,
+                        });
+                    }
+                    self.color_indices.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
+                }
+            }
+
             DisplayCommand::FillPolygon { points, color } => {
                 // Simple triangle fan for convex polygons
                 if points.len() >= 3 {
@@ -3772,6 +3570,29 @@ impl Renderer {
                     }
                     
                     // Triangle fan
+                    for i in 1..points.len() as u32 - 1 {
+                        self.color_indices.extend_from_slice(&[base, base + i, base + i + 1]);
+                    }
+                }
+            }
+
+            DisplayCommand::GradientPolygon { points, colors } => {
+                // A triangle fan like FillPolygon's, each point with its own
+                // colour; the triangles interpolate between them.
+                if points.len() >= 3 && points.len() == colors.len() {
+                    let m = self.current_transform();
+                    let base = self.color_vertices.len() as u32;
+                    for ((x, y), color) in points.iter().zip(colors) {
+                        self.color_vertices.push(ColorVertex {
+                            position: [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]],
+                            color: [
+                                color.r as f32 / 255.0,
+                                color.g as f32 / 255.0,
+                                color.b as f32 / 255.0,
+                                color.a,
+                            ],
+                        });
+                    }
                     for i in 1..points.len() as u32 - 1 {
                         self.color_indices.extend_from_slice(&[base, base + i, base + i + 1]);
                     }
@@ -3907,6 +3728,7 @@ impl Renderer {
 
     /// Draw a solid color rectangle using high-precision color.
     /// This is the preferred internal method for gradient rendering.
+    #[cfg(test)]
     fn draw_solid_rect_f32(&mut self, rect: Rect, color: rustkit_css::ColorF32) {
         // Color already in normalized f32 format - no conversion needed
         self.draw_clipped_quad(rect, color.to_array());
@@ -3930,12 +3752,28 @@ impl Renderer {
         // inside `collect_clipped_pieces` does not collide with the mutable
         // borrow the emit loop needs. Reused rather than freshly allocated
         // because gradients call this once per cell — up to 100k times a frame.
+        let m = self.current_transform();
+        // A rotation or skew under a clip: clip the quad where it lands, as
+        // a polygon (ROTATED-CLIP). The axis-aligned paths below are as they
+        // were.
+        if m[1] != 0.0 || m[2] != 0.0 {
+            if let Some(entry) = self.clip_stack.last() {
+                let corners = quad_corners_under(m, rect);
+                match clip_quad_polygon(corners, entry) {
+                    PolygonClip::Inside => self.push_screen_corners(corners, color),
+                    PolygonClip::Outside => {}
+                    PolygonClip::Cut(poly) => self.push_screen_polygon(&poly, color),
+                }
+                return;
+            }
+        }
         let mut pieces = std::mem::take(&mut self.clip_pieces);
         pieces.clear();
         let space = clip_quad_under(
-            self.current_transform(),
+            m,
             self.clip_stack.last(),
             rect,
+            self.target_rows(),
             &mut pieces,
         );
 
@@ -3992,6 +3830,19 @@ impl Renderer {
             base, base + 1, base + 2,
             base, base + 2, base + 3,
         ]);
+    }
+
+    /// A convex polygon ALREADY in screen space, as a triangle fan.
+    fn push_screen_polygon(&mut self, p: &[[f32; 2]], c: [f32; 4]) {
+        if p.len() < 3 {
+            return;
+        }
+        let base = self.color_vertices.len() as u32;
+        self.color_vertices
+            .extend(p.iter().map(|&position| ColorVertex { position, color: c }));
+        for i in 1..p.len() as u32 - 1 {
+            self.color_indices.extend_from_slice(&[base, base + i, base + i + 1]);
+        }
     }
 
     /// `push_screen_corners` with a colour per corner, interpolated across
@@ -4776,554 +4627,155 @@ impl Renderer {
         .collect()
     }
 
-    /// Render a linear gradient using the GPU shader.
-    /// This method renders the gradient immediately using a separate render pass.
-    /// Note: This may cause z-ordering issues with other content.
-    /// Enable via RUSTKIT_GPU_GRADIENTS=1 environment variable.
-    fn render_linear_gradient_gpu(
-        &self,
-        target: &wgpu::TextureView,
+    /// Draw a linear gradient: baked once into a texture and drawn as a textured quad in the
+    /// image batch (SCROLL-LAG-2 A2b, `gradient_bake`).
+    fn draw_linear_gradient(
+        &mut self,
         rect: Rect,
-        angle_rad: f32,
-        stops: &[(f32, rustkit_css::ColorF32)],
+        direction: rustkit_css::GradientDirection,
+        stops: &[rustkit_css::ColorStop],
         repeating: bool,
         border_radius: rustkit_layout::BorderRadius,
     ) {
-        if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
+        #[cfg(test)]
+        if self.gradient_quads {
+            return self.draw_linear_gradient_quads(rect, direction, stops, repeating, border_radius);
         }
-
-        // Calculate repeat length for repeating gradients
-        let repeat_length = if repeating && !stops.is_empty() {
-            stops.last().map(|(pos, _)| *pos).unwrap_or(1.0).max(0.001)
-        } else {
-            1.0
-        };
-
-        // Update gradient parameters uniform buffer
-        let params = pipeline::GradientParams {
-            rect_x: rect.x,
-            rect_y: rect.y,
-            rect_width: rect.width,
-            rect_height: rect.height,
-            param0: angle_rad,  // linear gradient uses angle in radians
-            param1: 0.0,
-            param2: 0.5,
-            param3: 0.5,
-            gradient_type: 0,  // 0 = linear
-            repeating: if repeating { 1 } else { 0 },
-            repeat_length,
-            num_stops: stops.len().min(self.gradient_pipeline.max_stops) as u32,
-            radius_tl: border_radius.top_left.h,
-            radius_tr: border_radius.top_right.h,
-            radius_br: border_radius.bottom_right.h,
-            radius_bl: border_radius.bottom_left.h,
-            debug_mode: std::env::var("RUSTKIT_GPU_DEBUG")
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0),
-            _padding0: 0,
-            _padding1: 0,
-            _padding2: 0,
-        };
-
-        self.queue.write_buffer(
-            &self.gradient_pipeline.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[params]),
-        );
-
-        // Update color stops storage buffer
-        let gpu_stops: Vec<pipeline::GradientColorStop> = stops
-            .iter()
-            .take(self.gradient_pipeline.max_stops)
-            .map(|(pos, color)| pipeline::GradientColorStop {
-                position: *pos,
-                r: color.r,
-                g: color.g,
-                b: color.b,
-                a: color.a,
-            })
-            .collect();
-
-        if !gpu_stops.is_empty() {
-            self.queue.write_buffer(
-                &self.gradient_pipeline.stops_buffer,
-                0,
-                bytemuck::cast_slice(&gpu_stops),
-            );
-        }
-
-        // Create vertices for the gradient quad
-        // We use ColorVertex but the fragment shader ignores the color
-        let dummy_color = [0.0f32, 0.0, 0.0, 1.0];
-        let vertices = [
-            ColorVertex { position: [rect.x, rect.y], color: dummy_color },
-            ColorVertex { position: [rect.x + rect.width, rect.y], color: dummy_color },
-            ColorVertex { position: [rect.x + rect.width, rect.y + rect.height], color: dummy_color },
-            ColorVertex { position: [rect.x, rect.y + rect.height], color: dummy_color },
-        ];
-        let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
-
-        let vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Gradient Vertex Buffer"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Gradient Index Buffer"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        // Create command encoder and render pass
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("GPU Gradient Encoder"),
-        });
-
-        {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("GPU Gradient Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,  // Don't clear, preserve existing content
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            render_pass.set_pipeline(&self.gradient_pipeline.pipeline);
-            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.set_bind_group(1, &self.gradient_pipeline.bind_group, &[]);
-            render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-            render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..6, 0, 0..1);
-        }
-
-        self.submit(encoder);
+        self.draw_gradient(gradient_bake::Spec::Linear { direction }, rect, stops, repeating, border_radius);
     }
 
-    /// Render a linear gradient using the GPU shader with optional clear.
-    /// When clear_color is Some, the target is cleared before rendering.
-    /// When clear_color is None, existing content is preserved (LoadOp::Load).
-    fn render_linear_gradient_gpu_with_clear(
-        &self,
-        target: &wgpu::TextureView,
+    /// Draw a radial gradient (see `draw_linear_gradient`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_radial_gradient(
+        &mut self,
         rect: Rect,
-        angle_rad: f32,
-        stops: &[(f32, rustkit_css::ColorF32)],
+        shape: rustkit_css::RadialShape,
+        size: rustkit_css::RadialSize,
+        center: (f32, f32),
+        stops: &[rustkit_css::ColorStop],
         repeating: bool,
         border_radius: rustkit_layout::BorderRadius,
-        clear_color: Option<wgpu::Color>,
     ) {
+        #[cfg(test)]
+        if self.gradient_quads {
+            return self.draw_radial_gradient_quads(rect, shape, size, center, stops, repeating, border_radius);
+        }
+        self.draw_gradient(gradient_bake::Spec::Radial { shape, size, center }, rect, stops, repeating, border_radius);
+    }
+
+    /// Draw a conic gradient (see `draw_linear_gradient`).
+    fn draw_conic_gradient(
+        &mut self,
+        rect: Rect,
+        from_angle: f32,
+        center: (f32, f32),
+        stops: &[rustkit_css::ColorStop],
+        repeating: bool,
+        border_radius: rustkit_layout::BorderRadius,
+    ) {
+        #[cfg(test)]
+        if self.gradient_quads {
+            return self.draw_conic_gradient_quads(rect, from_angle, center, stops, repeating, border_radius);
+        }
+        self.draw_gradient(gradient_bake::Spec::Conic { from_angle, center }, rect, stops, repeating, border_radius);
+    }
+
+    /// A gradient as textured quads: its bake from the cache, or baked now (see
+    /// `gradient_bake::GradientCache::plan`), one quad per tile and clip piece, pushed into the
+    /// image batch at the command's place in the list.
+    fn draw_gradient(
+        &mut self,
+        spec: gradient_bake::Spec,
+        rect: Rect,
+        stops: &[rustkit_css::ColorStop],
+        repeating: bool,
+        border_radius: rustkit_layout::BorderRadius,
+    ) {
+        use gradient_bake::Plan;
         if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-
-        // Calculate repeat length for repeating gradients
-        let repeat_length = if repeating && !stops.is_empty() {
-            stops.last().map(|(pos, _)| *pos).unwrap_or(1.0).max(0.001)
-        } else {
-            1.0
-        };
-
-        // Update gradient parameters uniform buffer
-        let params = pipeline::GradientParams {
-            rect_x: rect.x,
-            rect_y: rect.y,
-            rect_width: rect.width,
-            rect_height: rect.height,
-            param0: angle_rad,
-            param1: 0.0,
-            param2: 0.5,
-            param3: 0.5,
-            gradient_type: 0,  // 0 = linear
-            repeating: if repeating { 1 } else { 0 },
-            repeat_length,
-            num_stops: stops.len().min(self.gradient_pipeline.max_stops) as u32,
-            radius_tl: border_radius.top_left.h,
-            radius_tr: border_radius.top_right.h,
-            radius_br: border_radius.bottom_right.h,
-            radius_bl: border_radius.bottom_left.h,
-            // Debug mode: 0=normal, 1=t-value, 2=direction, 3=position, 4=coverage, 5=raw-t
-            //            6=first-stop, 7=num-stops, 8=interp-color
-            // Set via RUSTKIT_GPU_DEBUG=N environment variable
-            debug_mode: std::env::var("RUSTKIT_GPU_DEBUG")
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0),
-            _padding0: 0,
-            _padding1: 0,
-            _padding2: 0,
-        };
-
-        // Debug output for GPU gradient parameters
-        if std::env::var("RUSTKIT_GPU_TRACE").is_ok() {
-            eprintln!("GPU Gradient (with_clear): rect=({:.1}, {:.1}, {:.1}, {:.1}), angle={:.2}rad, num_stops={}, repeating={}",
-                params.rect_x, params.rect_y, params.rect_width, params.rect_height,
-                params.param0, params.num_stops, params.repeating);
-            for (i, (pos, color)) in stops.iter().enumerate() {
-                eprintln!("  Stop {}: pos={:.3}, RGBA=({:.3}, {:.3}, {:.3}, {:.3})",
-                    i, pos, color.r, color.g, color.b, color.a);
+        let key = gradient_bake::key(spec, rect, stops, repeating, border_radius);
+        let origin = self.transform_point(rect.x, rect.y);
+        let texels = gradient_bake::texel_count(spec, rect, border_radius);
+        let style = gradient_bake::style(spec, stops, repeating, border_radius);
+        let size = gradient_bake::size_of(rect);
+        let mut plan = self.gradient_cache.plan(spec.kind(), origin, &key, style, size, texels);
+        if let Plan::Cached(tiles) = &plan {
+            // A cached bake whose texture went (`texture_cache()` is public) would be pushed and
+            // never drawn: bake it again instead.
+            if !tiles.iter().all(|t| self.texture_cache.contains(&t.key)) {
+                self.gradient_cache.entries.remove(&key);
+                plan = Plan::Insert;
             }
         }
-
-        self.queue.write_buffer(
-            &self.gradient_pipeline.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[params]),
-        );
-
-        // Update color stops storage buffer
-        let gpu_stops: Vec<pipeline::GradientColorStop> = stops
-            .iter()
-            .take(self.gradient_pipeline.max_stops)
-            .map(|(pos, color)| pipeline::GradientColorStop {
-                position: *pos,
-                r: color.r,
-                g: color.g,
-                b: color.b,
-                a: color.a,
-            })
-            .collect();
-
-        if !gpu_stops.is_empty() {
-            self.queue.write_buffer(
-                &self.gradient_pipeline.stops_buffer,
-                0,
-                bytemuck::cast_slice(&gpu_stops),
-            );
-        }
-
-        // Create vertices for the gradient quad
-        let dummy_color = [0.0f32, 0.0, 0.0, 1.0];
-
-        let vertices = [
-            ColorVertex { position: [rect.x, rect.y], color: dummy_color },
-            ColorVertex { position: [rect.x + rect.width, rect.y], color: dummy_color },
-            ColorVertex { position: [rect.x + rect.width, rect.y + rect.height], color: dummy_color },
-            ColorVertex { position: [rect.x, rect.y + rect.height], color: dummy_color },
-        ];
-        let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
-
-        let vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Gradient Vertex Buffer"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Gradient Index Buffer"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        // Create command encoder and render pass
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("GPU Gradient Encoder (with_clear)"),
-        });
-
-        let load_op = match clear_color {
-            Some(color) => wgpu::LoadOp::Clear(color),
-            None => wgpu::LoadOp::Load,
+        let tiles = match plan {
+            Plan::Cached(tiles) => tiles,
+            Plan::Insert => {
+                let (tiles, bytes) = self.bake_gradient(spec, rect, stops, repeating, border_radius, None, &key);
+                self.gradient_cache.insert(key, tiles.clone(), bytes);
+                tiles
+            }
+            Plan::Churn(prefix) => {
+                let (tiles, _) = self.bake_gradient(spec, rect, stops, repeating, border_radius, None, &prefix);
+                tiles.iter().for_each(|t| self.gradient_cache.touch_transient(&t.key));
+                tiles
+            }
+            Plan::Coarse(prefix) => {
+                let cap = Some(gradient_bake::GRADIENT_COARSE_TEXELS);
+                let (tiles, _) = self.bake_gradient(spec, rect, stops, repeating, border_radius, cap, &prefix);
+                tiles.iter().for_each(|t| self.gradient_cache.touch_transient(&t.key));
+                tiles
+            }
         };
-
-        {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("GPU Gradient Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: load_op,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            render_pass.set_pipeline(&self.gradient_pipeline.pipeline);
-            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.set_bind_group(1, &self.gradient_pipeline.bind_group, &[]);
-            render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-            render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..6, 0, 0..1);
+        for tile in tiles {
+            let tile_rect = Rect::new(rect.x + tile.rect[0], rect.y + tile.rect[1], tile.rect[2], tile.rect[3]);
+            for (p, [l, t, r, b], coverage) in self.textured_pieces(tile_rect, tile.uv) {
+                let color = [1.0, 1.0, 1.0, coverage];
+                self.push_image_quad(
+                    &tile.key,
+                    [
+                        TextureVertex { position: p[0], tex_coords: [l, t], color },
+                        TextureVertex { position: p[1], tex_coords: [r, t], color },
+                        TextureVertex { position: p[2], tex_coords: [r, b], color },
+                        TextureVertex { position: p[3], tex_coords: [l, b], color },
+                    ],
+                );
+            }
         }
-
-        self.submit(encoder);
     }
 
-    /// Render a radial gradient using the GPU shader.
-    fn render_radial_gradient_gpu(
-        &self,
-        target: &wgpu::TextureView,
+    /// Bake a gradient and upload its tiles under `prefix#i`: (the tiles, their bytes).
+    #[allow(clippy::too_many_arguments)]
+    fn bake_gradient(
+        &mut self,
+        spec: gradient_bake::Spec,
         rect: Rect,
-        rx: f32,
-        ry: f32,
-        center: (f32, f32),
-        stops: &[(f32, rustkit_css::ColorF32)],
+        stops: &[rustkit_css::ColorStop],
         repeating: bool,
         border_radius: rustkit_layout::BorderRadius,
-    ) {
-        if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
+        cap: Option<u64>,
+        prefix: &str,
+    ) -> (Vec<gradient_bake::Tile>, usize) {
+        let started = std::time::Instant::now();
+        let bake = gradient_bake::bake(spec, rect, stops, repeating, border_radius, cap);
+        let mut tiles = Vec::new();
+        let mut bytes = 0;
+        for (i, (r, uv, w, h, px)) in gradient_bake::tiles(&bake, rect).into_iter().enumerate() {
+            let key = format!("{prefix}#{i}");
+            self.texture_cache.put_nearest(&self.device, &self.queue, &key, w, h, &px);
+            bytes += px.len();
+            tiles.push(gradient_bake::Tile { key, rect: r, uv });
         }
-
-        // Calculate repeat length for repeating gradients
-        let repeat_length = if repeating && !stops.is_empty() {
-            stops.last().map(|(pos, _)| *pos).unwrap_or(1.0).max(0.001)
-        } else {
-            1.0
-        };
-
-        // Update gradient parameters uniform buffer
-        let params = pipeline::GradientParams {
-            rect_x: rect.x,
-            rect_y: rect.y,
-            rect_width: rect.width,
-            rect_height: rect.height,
-            param0: rx,  // radial: x radius in pixels
-            param1: ry,  // radial: y radius in pixels
-            param2: center.0,  // radial: center x (0-1)
-            param3: center.1,  // radial: center y (0-1)
-            gradient_type: 1,  // 1 = radial
-            repeating: if repeating { 1 } else { 0 },
-            repeat_length,
-            num_stops: stops.len().min(self.gradient_pipeline.max_stops) as u32,
-            radius_tl: border_radius.top_left.h,
-            radius_tr: border_radius.top_right.h,
-            radius_br: border_radius.bottom_right.h,
-            radius_bl: border_radius.bottom_left.h,
-            debug_mode: std::env::var("RUSTKIT_GPU_DEBUG")
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0),
-            _padding0: 0,
-            _padding1: 0,
-            _padding2: 0,
-        };
-
-        self.queue.write_buffer(
-            &self.gradient_pipeline.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[params]),
-        );
-
-        // Update color stops storage buffer
-        let gpu_stops: Vec<pipeline::GradientColorStop> = stops
-            .iter()
-            .take(self.gradient_pipeline.max_stops)
-            .map(|(pos, color)| pipeline::GradientColorStop {
-                position: *pos,
-                r: color.r,
-                g: color.g,
-                b: color.b,
-                a: color.a,
-            })
-            .collect();
-
-        if !gpu_stops.is_empty() {
-            self.queue.write_buffer(
-                &self.gradient_pipeline.stops_buffer,
-                0,
-                bytemuck::cast_slice(&gpu_stops),
-            );
-        }
-
-        // Create vertices for the gradient quad
-        let dummy_color = [0.0f32, 0.0, 0.0, 1.0];
-        let vertices = [
-            ColorVertex { position: [rect.x, rect.y], color: dummy_color },
-            ColorVertex { position: [rect.x + rect.width, rect.y], color: dummy_color },
-            ColorVertex { position: [rect.x + rect.width, rect.y + rect.height], color: dummy_color },
-            ColorVertex { position: [rect.x, rect.y + rect.height], color: dummy_color },
-        ];
-        let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
-
-        let vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Radial Gradient Vertex Buffer"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Radial Gradient Index Buffer"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        // Create command encoder and render pass (LoadOp::Load to preserve existing content)
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("GPU Radial Gradient Encoder"),
-        });
-
-        {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("GPU Radial Gradient Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            render_pass.set_pipeline(&self.gradient_pipeline.pipeline);
-            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.set_bind_group(1, &self.gradient_pipeline.bind_group, &[]);
-            render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-            render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..6, 0, 0..1);
-        }
-
-        self.submit(encoder);
+        self.stats.gradient_bakes += 1;
+        self.stats.gradient_bake_texels += bake.texels();
+        self.stats.gradient_bake_ns += (started.elapsed().as_nanos() as u64).max(1);
+        (tiles, bytes)
     }
 
-    /// Render a conic gradient using the GPU shader.
-    fn render_conic_gradient_gpu(
-        &self,
-        target: &wgpu::TextureView,
-        rect: Rect,
-        from_angle_rad: f32,
-        center: (f32, f32),
-        stops: &[(f32, rustkit_css::ColorF32)],
-        repeating: bool,
-        border_radius: rustkit_layout::BorderRadius,
-    ) {
-        if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
-        }
-
-        // Calculate repeat length for repeating gradients
-        let repeat_length = if repeating && !stops.is_empty() {
-            stops.last().map(|(pos, _)| *pos).unwrap_or(1.0).max(0.001)
-        } else {
-            1.0
-        };
-
-        // Update gradient parameters uniform buffer
-        let params = pipeline::GradientParams {
-            rect_x: rect.x,
-            rect_y: rect.y,
-            rect_width: rect.width,
-            rect_height: rect.height,
-            param0: from_angle_rad,  // conic: starting angle in radians
-            param1: 0.0,
-            param2: center.0,  // conic: center x (0-1)
-            param3: center.1,  // conic: center y (0-1)
-            gradient_type: 2,  // 2 = conic
-            repeating: if repeating { 1 } else { 0 },
-            repeat_length,
-            num_stops: stops.len().min(self.gradient_pipeline.max_stops) as u32,
-            radius_tl: border_radius.top_left.h,
-            radius_tr: border_radius.top_right.h,
-            radius_br: border_radius.bottom_right.h,
-            radius_bl: border_radius.bottom_left.h,
-            debug_mode: std::env::var("RUSTKIT_GPU_DEBUG")
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(0),
-            _padding0: 0,
-            _padding1: 0,
-            _padding2: 0,
-        };
-
-        self.queue.write_buffer(
-            &self.gradient_pipeline.uniform_buffer,
-            0,
-            bytemuck::cast_slice(&[params]),
-        );
-
-        // Update color stops storage buffer
-        let gpu_stops: Vec<pipeline::GradientColorStop> = stops
-            .iter()
-            .take(self.gradient_pipeline.max_stops)
-            .map(|(pos, color)| pipeline::GradientColorStop {
-                position: *pos,
-                r: color.r,
-                g: color.g,
-                b: color.b,
-                a: color.a,
-            })
-            .collect();
-
-        if !gpu_stops.is_empty() {
-            self.queue.write_buffer(
-                &self.gradient_pipeline.stops_buffer,
-                0,
-                bytemuck::cast_slice(&gpu_stops),
-            );
-        }
-
-        // Create vertices for the gradient quad
-        let dummy_color = [0.0f32, 0.0, 0.0, 1.0];
-        let vertices = [
-            ColorVertex { position: [rect.x, rect.y], color: dummy_color },
-            ColorVertex { position: [rect.x + rect.width, rect.y], color: dummy_color },
-            ColorVertex { position: [rect.x + rect.width, rect.y + rect.height], color: dummy_color },
-            ColorVertex { position: [rect.x, rect.y + rect.height], color: dummy_color },
-        ];
-        let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
-
-        let vertex_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Conic Gradient Vertex Buffer"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let index_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Conic Gradient Index Buffer"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        // Create command encoder and render pass (LoadOp::Load to preserve existing content)
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("GPU Conic Gradient Encoder"),
-        });
-
-        {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("GPU Conic Gradient Render Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-
-            render_pass.set_pipeline(&self.gradient_pipeline.pipeline);
-            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.set_bind_group(1, &self.gradient_pipeline.bind_group, &[]);
-            render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-            render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..6, 0, 0..1);
-        }
-
-        self.submit(encoder);
-    }
-
-    /// Draw a linear gradient with optional border-radius clipping.
-    fn draw_linear_gradient(
+    /// The per-cell solid quads every gradient was drawn as before A2b: the parity oracle.
+    #[cfg(test)]
+    fn draw_linear_gradient_quads(
         &mut self,
         rect: Rect,
         direction: rustkit_css::GradientDirection,
@@ -5405,19 +4857,6 @@ impl Renderer {
         } else {
             normalized_stops.last().map(|(pos, _)| *pos).unwrap_or(1.0).max(0.001)
         };
-
-        // GPU gradient path: queue for deferred rendering
-        // Enable via RUSTKIT_GPU_GRADIENTS=1 environment variable
-        if self.gpu_gradients_enabled {
-            self.gradient_queue.push(QueuedLinearGradient {
-                rect,
-                angle_rad,
-                stops: normalized_stops,
-                repeating,
-                border_radius,
-            });
-            return; // GPU will render during flush_to
-        }
 
         // CPU path: cell-by-cell rendering (default)
 
@@ -5559,8 +4998,10 @@ impl Renderer {
         }
     }
     
-    /// Draw a radial gradient with optional border-radius clipping.
-    fn draw_radial_gradient(
+    /// The radial gradient's quads before A2b (see `draw_linear_gradient_quads`).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn draw_radial_gradient_quads(
         &mut self,
         rect: Rect,
         shape: rustkit_css::RadialShape,
@@ -5682,20 +5123,6 @@ impl Renderer {
             1.0
         };
 
-        // GPU radial gradient path: queue for deferred rendering
-        if self.gpu_gradients_enabled {
-            self.radial_gradient_queue.push(QueuedRadialGradient {
-                rect,
-                rx,
-                ry,
-                center,
-                stops: normalized_stops,
-                repeating,
-                border_radius,
-            });
-            return; // GPU will render during flush_to
-        }
-
         // CPU path: cell-by-cell rendering
 
         // Adaptive step sizing to prevent GPU buffer overflow for large gradients
@@ -5764,8 +5191,9 @@ impl Renderer {
         }
     }
 
-    /// Draw a conic gradient with optional border-radius clipping.
-    fn draw_conic_gradient(
+    /// The conic gradient's quads before A2b (see `draw_linear_gradient_quads`).
+    #[cfg(test)]
+    fn draw_conic_gradient_quads(
         &mut self,
         rect: Rect,
         from_angle: f32,
@@ -5812,19 +5240,6 @@ impl Renderer {
         } else {
             1.0
         };
-
-        // GPU conic gradient path: queue for deferred rendering
-        if self.gpu_gradients_enabled {
-            self.conic_gradient_queue.push(QueuedConicGradient {
-                rect,
-                from_angle_rad: from_rad,
-                center,
-                stops: normalized_stops,
-                repeating,
-                border_radius,
-            });
-            return; // GPU will render during flush_to
-        }
 
         // CPU path: cell-by-cell rendering
 
@@ -5876,9 +5291,13 @@ impl Renderer {
                     let dy = cell_center_y - cy;
                     let angle = dy.atan2(dx) - from_rad;
 
-                    // Normalize angle to 0-1 range
-                    let normalized_angle = ((angle + std::f32::consts::PI) / (2.0 * std::f32::consts::PI)) % 1.0;
-                    let raw_t = if normalized_angle < 0.0 { normalized_angle + 1.0 } else { normalized_angle };
+                    // `angle` is already measured from the start direction
+                    // (`from_rad` folds in CSS's 0deg = up), so a turn is
+                    // all that is left to take off. Adding another half
+                    // turn here put the gradient's start at the bottom: a
+                    // `conic-gradient(red 25%, ...)` was red bottom-left,
+                    // Chrome 148 top-right.
+                    let raw_t = (angle / std::f32::consts::TAU).rem_euclid(1.0);
 
                     // Apply repeating logic
                     let t = apply_t(raw_t);
@@ -6079,6 +5498,7 @@ impl Renderer {
         padding: [f32; 4],
         kind: rustkit_layout::TextControlKind,
         selection: Option<(usize, usize)>,
+        spacing: rustkit_layout::forms::TextInputSpacing,
     ) {
         let menu_list = kind == rustkit_layout::TextControlKind::MenuList;
 
@@ -6116,30 +5536,53 @@ impl Renderer {
             text_x
         };
 
-        let (display_text, display_color) = if value.is_empty() {
-            (placeholder, placeholder_color)
+        // TEXTINPUT-SPACING: what is drawn is the value transformed
+        // (`text-transform`), and `drawn` maps a character index of the
+        // value (the caret, the selection) to one of the drawn text.
+        let (shown, starts, advances) = if value.is_empty() {
+            (String::new(), vec![0], Vec::new())
         } else {
-            (value, text_color)
+            text_control_run(value, spacing, text_x, text_color, font_size, font_family, font_weight)
+        };
+        // TEXTINPUT-PLACEHOLDER-SPACING: an empty field's placeholder is
+        // drawn as its value would be, with the field's spacing and
+        // transform (Chrome 148).
+        let placeholder_run = (value.is_empty() && !placeholder.is_empty()).then(|| {
+            text_control_run(placeholder, spacing, text_x, placeholder_color, font_size, font_family, font_weight)
+        });
+        let (display_text, display_color, display_advances) = match &placeholder_run {
+            Some((drawn, _, placeholder_advances)) => (drawn.as_str(), placeholder_color, placeholder_advances.as_slice()),
+            None => (shown.as_str(), text_color, advances.as_slice()),
         };
 
         if menu_list {
             self.draw_menu_list_arrow(rect, text_color);
         }
 
+        // CARET-ONE-RUN: the value is painted at these advances, and the
+        // caret and the selection are placed on their prefix sums, so all
+        // three agree. They used to come from `measure_run_width`: one font
+        // for the whole value (the first family that exists, weight 400, no
+        // per-character fallback) while the glyphs are drawn per character
+        // in the run's weight and face, and the caret drifted from the last
+        // letter with every character typed.
+        let drawn = |i: usize| starts.get(i).copied().unwrap_or(advances.len());
+
         // The selected part of the value, behind the text, measured as the
         // caret is so the highlight ends at it.
         if let (true, Some((start, end))) = (focused && !value.is_empty(), selection) {
-            let measure = |t: &str| Self::measure_run_width(t, font_family, font_size);
-            let rects = rustkit_layout::forms::calculate_selection_rects(
-                value,
-                start,
-                end,
+            let rects = rustkit_layout::forms::selection_rects_from_advances(
+                &shown,
+                drawn(start),
+                drawn(end),
                 text_x,
                 text_top,
                 ascent + descent,
-                &measure,
+                &advances,
             );
             for r in rects {
+                #[cfg(test)]
+                self.selection_probe.push(r);
                 self.draw_solid_rect(r, rustkit_layout::SELECTION_COLOR);
             }
         }
@@ -6154,7 +5597,7 @@ impl Renderer {
                 font_family,
                 font_weight,
                 0,
-                None,
+                Some(display_advances),
                 Some(ascent),
                 None,
                 false,
@@ -6165,12 +5608,13 @@ impl Renderer {
         // `:focus-visible { outline: auto }`, which an author `outline:
         // none` turns off (CH2.E22).
 
-        // Draw caret if focused and position is set: after the measured
-        // width of the value's first `pos` chars, spanning the text line.
+        // Draw caret if focused and position is set: after the painted
+        // advances of the value's first `pos` characters, spanning the text
+        // line. `pos` is a character index (the engine converts the edit
+        // state's byte offset).
         if focused {
             if let Some(pos) = caret_position {
-                let prefix: String = value.chars().take(pos).collect();
-                let caret_x = text_x + Self::measure_run_width(&prefix, font_family, font_size);
+                let caret_x = text_x + advances.iter().take(drawn(pos)).sum::<f32>();
                 self.draw_caret(caret_x, text_top, ascent + descent, text_color);
             }
         }
@@ -6371,6 +5815,8 @@ impl Renderer {
     
     /// Draw a text caret (cursor).
     fn draw_caret(&mut self, x: f32, y: f32, height: f32, color: Color) {
+        #[cfg(test)]
+        self.caret_probe.push(x);
         self.draw_solid_rect(
             Rect::new(x, y, 2.0, height),
             color,
@@ -6473,6 +5919,8 @@ impl Renderer {
         let mut cursor_x = x;
         let atlas_size = self.glyph_cache.atlas_size() as f32;
         let web_face = GlyphKey::web_face_for(font_family, font_weight, font_style);
+        // Exact, or tenths while sizes change (`glyph::SizeHistory`).
+        let size = self.size_history.key(font_size);
         // Glyph entries are baseline-relative (ADVANCE CONTRACT): layout's
         // ascent when shipped, one per-run fallback otherwise.
         let baseline = y
@@ -6502,7 +5950,7 @@ impl Renderer {
                 subpixel_phase: phase,
                 codepoint: ch,
                 font_family: font_family.to_string(),
-                font_size: (font_size * 10.0) as u32,
+                font_size: size,
                 font_weight,
                 font_style,
                 web_face,
@@ -6689,7 +6137,7 @@ impl Renderer {
         let inner_top = rect.y + border_width + padding[0];
         let inner_h = (rect.height - 2.0 * border_width - padding[0] - padding[2]).max(0.0);
         let text_top = inner_top + (inner_h - (ascent + descent)) / 2.0;
-        let text_x = rect.x + border_width + padding[3];
+        let text_x = text_control_origin_x(rect, border_width, padding);
         (text_x, text_top, ascent, descent)
     }
 
@@ -6714,10 +6162,11 @@ impl Renderer {
     ) -> bool {
         // The glyph-mask law for the run's colour (`glyph::coverage_for`).
         let coverage = crate::glyph::coverage_for([color.r, color.g, color.b], undilated);
+        let size = self.size_history.key(run.font_size);
         let key_for = |glyph_id: u16, phase: u8| RunGlyphKey {
             face: run.face.id,
             glyph_id,
-            font_size: (run.font_size * 10.0) as u32,
+            font_size: size,
             subpixel_phase: phase,
             coverage,
         };
@@ -6804,6 +6253,139 @@ impl Renderer {
         true
     }
 
+    /// The glyph `draw_text_with_metrics` draws for `chars[char_idx]` with
+    /// its pen at `cursor_x` (the key includes the pen's quarter phase): the
+    /// atlas entry and whether it is colour artwork, or `None` when nothing
+    /// is drawn. Shared with `text_pen_advances`, so a caret measured from
+    /// it lands where the glyphs end.
+    #[allow(clippy::too_many_arguments)]
+    fn run_glyph(
+        &mut self,
+        chars: &[char],
+        char_idx: usize,
+        faces: Option<&[rustkit_text::GlyphFace]>,
+        cursor_x: f32,
+        font_size: f32,
+        font_family: &str,
+        font_weight: u16,
+        font_style: u8,
+        web_face: u64,
+        coverage: u8,
+    ) -> Option<(crate::glyph::GlyphEntry, bool)> {
+        let ch = chars[char_idx];
+        let next = chars.get(char_idx + 1).copied();
+        let face = match faces {
+            Some(faces) => FaceKey::Recorded(faces[char_idx]),
+            None => FaceKey::Auto(rustkit_text::Variation::after(next)),
+        };
+        // TX3: the quarter phase of the pen (`glyph::skia_glyph_origin`).
+        let (_, phase) = crate::glyph::skia_glyph_origin(cursor_x);
+        let key = GlyphKey {
+            // EM1: an emoji sequence layout folded into this character.
+            cluster: Self::emoji_cluster_at(chars, faces, char_idx),
+            // The quarter phase Skia rounds this glyph to (TX3).
+            subpixel_phase: phase,
+            codepoint: ch,
+            font_family: font_family.to_string(),
+            // Exact, or tenths while sizes change (`glyph::SizeHistory`).
+            font_size: self.size_history.key(font_size),
+            font_weight,
+            font_style,
+            web_face,
+            face,
+            coverage,
+        };
+
+        // The glyph, and whether it is colour artwork (the RGBA atlas +
+        // blit pipeline, untinted) or a coverage mask (the grayscale
+        // atlas the text pipeline tints). On macOS the face in the key
+        // decides the path (`get_or_rasterize_faced`): a colour face's
+        // glyph is colour, any other a mask, whatever the character.
+        #[cfg(target_os = "macos")]
+        let drawn = self.glyph_cache.get_or_rasterize_faced(&self.queue, &key);
+        #[cfg(windows)]
+        let drawn = match crate::glyph::windows_paint(ch, face) {
+            // A text-presentation symbol, or a character the run's face
+            // lacks: the coverage mask from the text face layout measured
+            // it in (Segoe UI Symbol, Cambria Math, ...), as Chrome draws
+            // it, not Segoe UI Emoji's colour artwork.
+            crate::glyph::WindowsPaint::TextFallback => {
+                let symbol = GlyphKey {
+                    font_family: crate::glyph::windows_text_fallback_family(ch, font_family),
+                    font_weight: 400,
+                    font_style: 0,
+                    web_face: 0,
+                    ..key.clone()
+                };
+                self.glyph_cache
+                    .get_or_rasterize(&self.device, &self.queue, &symbol)
+                    .map(|entry| (entry, false))
+            }
+            paint => {
+                let colour = if paint == crate::glyph::WindowsPaint::Colour {
+                    self.glyph_cache
+                        .get_or_rasterize_color(&self.device, &self.queue, &key)
+                        .map(|entry| (entry, true))
+                } else {
+                    None
+                };
+                colour.or_else(|| {
+                    self.glyph_cache
+                        .get_or_rasterize(&self.device, &self.queue, &key)
+                        .map(|entry| (entry, false))
+                })
+            }
+        };
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let drawn = {
+            let _ = &face;
+            self.glyph_cache
+                .get_or_rasterize(&self.device, &self.queue, &key)
+                .map(|entry| (entry, false))
+        };
+        drawn
+    }
+
+    /// The pen advance `draw_text_with_metrics` gives each character of
+    /// `text` drawn from `x` in `color` with no layout advances or faces:
+    /// the same glyph per character (`run_glyph`), the same fallback when
+    /// none is drawn. CARET-ONE-RUN: a text control paints its value at
+    /// these advances and places its caret and selection on their prefix
+    /// sums, so the three cannot disagree.
+    /// Paint's text controls draw at `text_control_advances`, which a test
+    /// pins equal to these.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn text_pen_advances(
+        &mut self,
+        text: &str,
+        x: f32,
+        color: Color,
+        font_size: f32,
+        font_family: &str,
+        font_weight: u16,
+        font_style: u8,
+    ) -> Vec<f32> {
+        let coverage = crate::glyph::coverage_for([color.r, color.g, color.b], false);
+        let web_face = GlyphKey::web_face_for(font_family, font_weight, font_style);
+        let chars: Vec<char> = text.chars().collect();
+        let mut cursor_x = x;
+        let mut advances = Vec::with_capacity(chars.len());
+        for (char_idx, &ch) in chars.iter().enumerate() {
+            let advance = match self.run_glyph(
+                &chars, char_idx, None, cursor_x, font_size, font_family, font_weight, font_style, web_face,
+                coverage,
+            ) {
+                Some((entry, _)) => entry.advance,
+                None if rustkit_text::is_default_ignorable(ch) => 0.0,
+                None => font_size * 0.6,
+            };
+            cursor_x += advance;
+            advances.push(advance);
+        }
+        advances
+    }
+
     /// Draw text honoring the ADVANCE CONTRACT: when layout ships per-char
     /// advances and an ascent, glyphs are placed at layout's advances and
     /// the baseline sits at y + layout_ascent — the renderer's own advance
@@ -6826,6 +6408,8 @@ impl Renderer {
         undilated: bool,
     ) {
         let mut cursor_x = x;
+        #[cfg(test)]
+        self.pen_probe.clear();
         // The glyph-mask law for this colour, once per command
         // (`glyph::coverage_for` costs three `powf`).
         let coverage = crate::glyph::coverage_for([color.r, color.g, color.b], undilated);
@@ -6869,7 +6453,6 @@ impl Renderer {
         // Get atlas size before the loop to avoid borrow issues
         let atlas_size = self.glyph_cache.atlas_size() as f32;
         let web_face = GlyphKey::web_face_for(font_family, font_weight, font_style);
-
         let chars: Vec<char> = text.chars().collect();
         // FACE CONTRACT: layout's record of the face each character was
         // measured in, when the command carries one for this text. Paint
@@ -6878,79 +6461,16 @@ impl Renderer {
         // its own font, from the selector after the character.
         let faces = layout_faces.filter(|faces| faces.len() == chars.len());
         for (char_idx, &ch) in chars.iter().enumerate() {
-            let next = chars.get(char_idx + 1).copied();
-            let face = match faces {
-                Some(faces) => FaceKey::Recorded(faces[char_idx]),
-                None => FaceKey::Auto(rustkit_text::Variation::after(next)),
-            };
             // TX3: whole-pixel origin and quarter phase (`glyph::skia_glyph_origin`).
-            let (origin_x, phase) = crate::glyph::skia_glyph_origin(cursor_x);
-            let key = GlyphKey {
-                // EM1: an emoji sequence layout folded into this character.
-                cluster: Self::emoji_cluster_at(&chars, faces, char_idx),
-                // The quarter phase Skia rounds this glyph to (TX3).
-                subpixel_phase: phase,
-                codepoint: ch,
-                font_family: font_family.to_string(),
-                font_size: (font_size * 10.0) as u32,
-                font_weight,
-                font_style,
-                web_face,
-                face,
-                coverage,
-            };
+            let (origin_x, _) = crate::glyph::skia_glyph_origin(cursor_x);
             // ADVANCE CONTRACT: layout's advance wins when present so
             // painted ink tracks measured width 1:1; the atlas advance is
             // the fallback for legacy callers.
             let layout_advance = layout_advances.and_then(|a| a.get(char_idx).copied());
-
-            // The glyph, and whether it is colour artwork (the RGBA atlas +
-            // blit pipeline, untinted) or a coverage mask (the grayscale
-            // atlas the text pipeline tints). On macOS the face in the key
-            // decides the path (`get_or_rasterize_faced`): a colour face's
-            // glyph is colour, any other a mask, whatever the character.
-            #[cfg(target_os = "macos")]
-            let drawn = self.glyph_cache.get_or_rasterize_faced(&self.queue, &key);
-            #[cfg(windows)]
-            let drawn = match crate::glyph::windows_paint(ch, face) {
-                // A text-presentation symbol, or a character the run's face
-                // lacks: the coverage mask from the text face layout measured
-                // it in (Segoe UI Symbol, Cambria Math, ...), as Chrome draws
-                // it, not Segoe UI Emoji's colour artwork.
-                crate::glyph::WindowsPaint::TextFallback => {
-                    let symbol = GlyphKey {
-                        font_family: crate::glyph::windows_text_fallback_family(ch, font_family),
-                        font_weight: 400,
-                        font_style: 0,
-                        web_face: 0,
-                        ..key.clone()
-                    };
-                    self.glyph_cache
-                        .get_or_rasterize(&self.device, &self.queue, &symbol)
-                        .map(|entry| (entry, false))
-                }
-                paint => {
-                    let colour = if paint == crate::glyph::WindowsPaint::Colour {
-                        self.glyph_cache
-                            .get_or_rasterize_color(&self.device, &self.queue, &key)
-                            .map(|entry| (entry, true))
-                    } else {
-                        None
-                    };
-                    colour.or_else(|| {
-                        self.glyph_cache
-                            .get_or_rasterize(&self.device, &self.queue, &key)
-                            .map(|entry| (entry, false))
-                    })
-                }
-            };
-            #[cfg(not(any(target_os = "macos", windows)))]
-            let drawn = {
-                let _ = &face;
-                self.glyph_cache
-                    .get_or_rasterize(&self.device, &self.queue, &key)
-                    .map(|entry| (entry, false))
-            };
+            let drawn = self.run_glyph(
+                &chars, char_idx, faces, cursor_x, font_size, font_family, font_weight, font_style, web_face,
+                coverage,
+            );
 
             let Some((entry, colour)) = drawn else {
                 // Nothing to draw (a selector, or a character no face has):
@@ -6961,6 +6481,8 @@ impl Renderer {
                 } else {
                     font_size * 0.6
                 });
+                #[cfg(test)]
+                self.pen_probe.push(cursor_x);
                 continue;
             };
 
@@ -6972,6 +6494,8 @@ impl Renderer {
             // The advance is owed whether or not the glyph survives the
             // clip — a clipped-away glyph still occupies its run.
             cursor_x += layout_advance.unwrap_or(entry.advance);
+            #[cfg(test)]
+            self.pen_probe.push(cursor_x);
 
             if colour {
                 for ([[x0, y0], [x1, y1], [x2, y2], [x3, y3]], tex, coverage) in self
@@ -7369,6 +6893,14 @@ impl Renderer {
         self.push_clip_rounded(rect, rustkit_layout::BorderRadius::default());
     }
 
+    /// The rows of the target a screen-space piece can reach, `[0, height)`:
+    /// a rounded clip's per-row pieces outside them would draw nothing
+    /// (`clip_quad_to_rounded`). Every target (the frame, a layer slot) is
+    /// the viewport's size.
+    fn target_rows(&self) -> (f32, f32) {
+        (0.0, self.viewport_size.1 as f32)
+    }
+
     /// Push a clipping rectangle whose corners may be rounded.
     ///
     /// The rect half intersects as it always did. The rounded half accumulates:
@@ -7409,6 +6941,7 @@ impl Renderer {
             self.clip_stack.last(),
             rect,
             tex,
+            self.target_rows(),
             &mut pieces,
         );
         pieces
@@ -7536,6 +7069,7 @@ impl Renderer {
     /// FULL rect — a per-element cap that composes into millions of quads on
     /// a long page of offscreen gradient cards, dying with BufferTooLarge
     /// every frame (2026-09-08, autotrader smoke).
+    #[cfg(test)]
     fn visible_cell_range(
         &self,
         axis_start: f32,
@@ -7553,6 +7087,7 @@ impl Renderer {
         )
     }
 
+    #[cfg(test)]
     fn visible_strip_range(
         &self,
         axis_start: f32,
@@ -7727,12 +7262,6 @@ impl Renderer {
             self.clear_color
         };
 
-        // Clear gradient queues (safety measure - they should already be empty)
-        // GPU gradients are now rendered inline via execute_with_gpu_gradients() for correct z-order
-        self.gradient_queue.clear();
-        self.radial_gradient_queue.clear();
-        self.conic_gradient_queue.clear();
-
         self.settle_opacity();
         self.tally_flush();
 
@@ -7764,9 +7293,6 @@ impl Renderer {
         // Render batched content; always clear on first pass
         let draws = self.batch_draws();
         self.record_pass(target, wgpu::LoadOp::Clear(clear_color), &draws);
-
-        // Note: GPU gradients are now rendered inline via execute_with_gpu_gradients()
-        // for correct z-order (gradients render in DOM order, not all-at-end)
 
         Ok(())
     }
@@ -7824,6 +7350,10 @@ struct ClipEntry {
     /// Rounded constraints still in force, outermost first. A point must be
     /// inside every one of them.
     rounded: Vec<(Rect, rustkit_layout::BorderRadius)>,
+    /// `rounded` as convex polygons, built the first time a rotated quad is
+    /// clipped under this entry (ROTATED-CLIP) and reused for every quad
+    /// after it: a gradient under a rotation is thousands of cells.
+    rounded_polygons: std::cell::OnceCell<Vec<Vec<[f32; 2]>>>,
 }
 
 /// The most opacity scopes one display list may hold and still have each
@@ -7882,6 +7412,21 @@ struct Draw {
 struct ArenaSlice {
     chunk: usize,
     range: std::ops::Range<u64>,
+}
+
+/// The variant name of `cmd` (measure mode only: it formats the command).
+fn command_kind(cmd: &DisplayCommand) -> &'static str {
+    let s = format!("{cmd:?}");
+    let name = s.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+    // Interned: a few dozen variant names at most.
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = names.iter().find(|n| **n == name) {
+        return n;
+    }
+    let n: &'static str = Box::leak(name.to_string().into_boxed_str());
+    names.push(n);
+    n
 }
 
 /// The vertex and index bytes of a frame's draws (LAT13), uploaded in as
@@ -8272,6 +7817,7 @@ fn clip_entry_for(
     ClipEntry {
         rect: clip,
         rounded,
+        ..ClipEntry::default()
     }
 }
 
@@ -8339,6 +7885,110 @@ fn invert_matrix_2d(m: [f32; 6]) -> Option<[f32; 6]> {
 /// The texture-cache key a mask image is stored under: the same image
 /// used as a mask and as an ordinary image needs two textures, the mask
 /// one white.
+/// Where a text control's text starts: the left edge of its border box,
+/// inside its border and left padding (`form_text_seat`). CARET-ONE-RUN:
+/// the engine's click-to-caret starts from the same x paint does.
+pub fn text_control_origin_x(rect: Rect, border_width: f32, padding: [f32; 4]) -> f32 {
+    rect.x + border_width + padding[3]
+}
+
+/// CARET-ONE-RUN: the pen advance of each character of a text control's
+/// text drawn from `text_x`, as paint draws it: per character, the glyph
+/// key `run_glyph` builds (face chosen per character, pen phase, colour
+/// coverage) and the advance the glyph atlas files for it
+/// (`GlyphCache::raster_advance`, no GPU), or for a character nothing
+/// draws the advance paint owes. The value is painted at these advances,
+/// its caret and selection sit on their sums, and the engine maps a click
+/// or drag back to a character with the same numbers, so none of them can
+/// drift from the glyphs. Elsewhere than macOS, layout's per-character
+/// measure.
+#[allow(clippy::too_many_arguments)]
+pub fn text_control_advances(
+    text: &str,
+    text_x: f32,
+    color: Color,
+    font_size: f32,
+    font_family: &str,
+    font_weight: u16,
+) -> Vec<f32> {
+    let chars: Vec<char> = text.chars().collect();
+    #[cfg(target_os = "macos")]
+    {
+        let coverage = crate::glyph::coverage_for([color.r, color.g, color.b], false);
+        let web_face = GlyphKey::web_face_for(font_family, font_weight, 0);
+        // Pair kerning, as page text is kerned and Chrome kerns an input's
+        // value (INPUT-PAIR-KERNING): the raster advances are nominal.
+        let kerning = rustkit_layout::text_pair_kerning(text, font_family, font_size, font_weight);
+        let mut cursor_x = text_x;
+        let mut advances = Vec::with_capacity(chars.len());
+        for (i, &ch) in chars.iter().enumerate() {
+            let (_, phase) = crate::glyph::skia_glyph_origin(cursor_x);
+            let key = GlyphKey {
+                cluster: None,
+                subpixel_phase: phase,
+                codepoint: ch,
+                font_family: font_family.to_string(),
+                // The exact size: a control at rest is drawn at it
+                // (`run_glyph`); no history here, so a control whose size
+                // is animating measures exact while it paints in tenths.
+                font_size: crate::glyph::size_key(font_size),
+                font_weight,
+                font_style: 0,
+                web_face,
+                face: FaceKey::Auto(rustkit_text::Variation::after(chars.get(i + 1).copied())),
+                coverage,
+            };
+            let advance = crate::glyph::GlyphCache::raster_advance(&key).unwrap_or(
+                if rustkit_text::is_default_ignorable(ch) { 0.0 } else { font_size * 0.6 },
+            );
+            let advance = advance + kerning.get(i).copied().unwrap_or(0.0);
+            cursor_x += advance;
+            advances.push(advance);
+        }
+        advances
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (text_x, color);
+        chars
+            .iter()
+            .map(|c| {
+                rustkit_layout::measure_text_advanced(
+                    &c.to_string(),
+                    font_family,
+                    font_size,
+                    rustkit_css::FontWeight(font_weight),
+                    rustkit_css::FontStyle::Normal,
+                )
+                .width
+            })
+            .collect()
+    }
+}
+
+/// A text control's text as drawn (TEXTINPUT-SPACING): the value
+/// transformed (`TextInputSpacing::display`), the map from each value
+/// character boundary to a drawn index, and the advance each drawn character
+/// is painted at (`text_control_advances` plus letter- and word-spacing).
+/// Paint draws exactly this, and the engine's click and drag hit test maps a
+/// point back to the value with the same run (`forms::value_index_at`), so
+/// the two cannot drift.
+#[allow(clippy::too_many_arguments)]
+pub fn text_control_run(
+    value: &str,
+    spacing: rustkit_layout::forms::TextInputSpacing,
+    text_x: f32,
+    color: Color,
+    font_size: f32,
+    font_family: &str,
+    font_weight: u16,
+) -> (String, Vec<usize>, Vec<f32>) {
+    let (shown, starts) = spacing.display(value);
+    let mut advances = text_control_advances(&shown, text_x, color, font_size, font_family, font_weight);
+    spacing.space(&shown, &mut advances);
+    (shown, starts, advances)
+}
+
 pub fn mask_texture_key(url: &str) -> String {
     format!("mask-alpha:{url}")
 }
@@ -8432,14 +8082,15 @@ fn clip_quad_under(
     m: [f32; 6],
     clip: Option<&ClipEntry>,
     rect: Rect,
+    rows: (f32, f32),
     out: &mut Vec<(Rect, f32)>,
 ) -> QuadSpace {
     if m == IDENTITY_2D {
-        collect_clipped_pieces(clip, rect, out);
+        collect_clipped_pieces(clip, rect, rows, out);
         return QuadSpace::Screen;
     }
     if let Some(screen) = map_rect_axis_aligned(m, rect) {
-        collect_clipped_pieces(clip, screen, out);
+        collect_clipped_pieces(clip, screen, rows, out);
         return QuadSpace::Screen;
     }
     match clip {
@@ -8448,14 +8099,191 @@ fn clip_quad_under(
             if let Some(inv) = invert_matrix_2d(m) {
                 let fallback = ClipEntry {
                     rect: map_rect_bounds(inv, entry.rect),
-                    rounded: Vec::new(),
+                    ..ClipEntry::default()
                 };
-                collect_clipped_pieces(Some(&fallback), rect, out);
+                // Document space: no rounded part, so no rows to bound.
+                collect_clipped_pieces(Some(&fallback), rect, EVERY_ROW, out);
             }
             // A singular transform paints nothing visible.
         }
     }
     QuadSpace::Document
+}
+
+/// The four corners of `rect` mapped through `m`, in emit order (top-left,
+/// top-right, bottom-right, bottom-left).
+fn quad_corners_under(m: [f32; 6], rect: Rect) -> [[f32; 2]; 4] {
+    let map = |x: f32, y: f32| [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+    [
+        map(rect.x, rect.y),
+        map(rect.x + rect.width, rect.y),
+        map(rect.x + rect.width, rect.y + rect.height),
+        map(rect.x, rect.y + rect.height),
+    ]
+}
+
+/// What is left of a screen-space quad under a clip entry.
+#[derive(Debug, Clone, PartialEq)]
+enum PolygonClip {
+    /// All of it: emit the quad as it is.
+    Inside,
+    /// None of it.
+    Outside,
+    /// The convex polygon that survives.
+    Cut(Vec<[f32; 2]>),
+}
+
+/// A rotated or skewed quad (`corners` in screen space) clipped to `entry`:
+/// its rect, then each rounded constraint as a convex polygon whose corners
+/// are arcs cut into short segments. Sutherland-Hodgman against each edge;
+/// a rect and a rounded rect are both convex, so the result is one convex
+/// polygon. Rounded corners are cut without the antialiasing ramp
+/// `clip_quad_to_rounded` gives an axis-aligned quad.
+fn clip_quad_polygon(corners: [[f32; 2]; 4], entry: &ClipEntry) -> PolygonClip {
+    let r = entry.rect;
+    if r.width <= 0.0 || r.height <= 0.0 {
+        return PolygonClip::Outside;
+    }
+    let inside_rect = |p: &[f32; 2]| {
+        p[0] >= r.x && p[0] <= r.x + r.width && p[1] >= r.y && p[1] <= r.y + r.height
+    };
+    let all_inside_rect = corners.iter().all(inside_rect);
+    if all_inside_rect
+        && entry.rounded.iter().all(|(rect, radius)| {
+            let radius = radius.fitted(rect.width, rect.height);
+            corners.iter().all(|p| inside_rounded_rect(*rect, radius, *p))
+        })
+    {
+        return PolygonClip::Inside;
+    }
+    // Wholly to one side of the clip rect: nothing survives.
+    let (min_x, max_x) = corners.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+    let (min_y, max_y) = corners.iter().fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p[1]), b.max(p[1])));
+    if max_x <= r.x || min_x >= r.x + r.width || max_y <= r.y || min_y >= r.y + r.height {
+        return PolygonClip::Outside;
+    }
+    let rounded = entry.rounded_polygons.get_or_init(|| {
+        entry
+            .rounded
+            .iter()
+            .map(|(rect, radius)| rounded_rect_polygon(*rect, radius.fitted(rect.width, rect.height)))
+            .collect()
+    });
+    let rect_poly = [
+        [r.x, r.y],
+        [r.x + r.width, r.y],
+        [r.x + r.width, r.y + r.height],
+        [r.x, r.y + r.height],
+    ];
+    let mut poly = if all_inside_rect { corners.to_vec() } else { clip_convex(&corners, &rect_poly) };
+    for clip in rounded {
+        if poly.len() < 3 {
+            break;
+        }
+        poly = clip_convex(&poly, clip);
+    }
+    if poly.len() < 3 {
+        PolygonClip::Outside
+    } else {
+        PolygonClip::Cut(poly)
+    }
+}
+
+/// Whether `p` is inside `rect` with its corners rounded by `radius`
+/// (fitted): in the rect, and inside the ellipse of any corner box it is in.
+fn inside_rounded_rect(rect: Rect, radius: rustkit_layout::BorderRadius, p: [f32; 2]) -> bool {
+    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+    if p[0] < x0 || p[0] > x1 || p[1] < y0 || p[1] > y1 {
+        return false;
+    }
+    let corners = [
+        (radius.top_left, x0 + radius.top_left.h, y0 + radius.top_left.v, p[0] < x0 + radius.top_left.h && p[1] < y0 + radius.top_left.v),
+        (radius.top_right, x1 - radius.top_right.h, y0 + radius.top_right.v, p[0] > x1 - radius.top_right.h && p[1] < y0 + radius.top_right.v),
+        (radius.bottom_right, x1 - radius.bottom_right.h, y1 - radius.bottom_right.v, p[0] > x1 - radius.bottom_right.h && p[1] > y1 - radius.bottom_right.v),
+        (radius.bottom_left, x0 + radius.bottom_left.h, y1 - radius.bottom_left.v, p[0] < x0 + radius.bottom_left.h && p[1] > y1 - radius.bottom_left.v),
+    ];
+    corners.iter().all(|&(c, cx, cy, in_box)| {
+        if !in_box || c.h <= 0.0 || c.v <= 0.0 {
+            return true;
+        }
+        let (dx, dy) = ((p[0] - cx) / c.h, (p[1] - cy) / c.v);
+        dx * dx + dy * dy <= 1.0
+    })
+}
+
+/// A rounded rect as a convex polygon, clockwise on screen (y down). Each
+/// corner arc is cut into segments about 3px long, 2 to 16 of them.
+fn rounded_rect_polygon(rect: Rect, radius: rustkit_layout::BorderRadius) -> Vec<[f32; 2]> {
+    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+    let corners = [
+        (radius.top_left, x0 + radius.top_left.h, y0 + radius.top_left.v, 180.0_f32),
+        (radius.top_right, x1 - radius.top_right.h, y0 + radius.top_right.v, 270.0),
+        (radius.bottom_right, x1 - radius.bottom_right.h, y1 - radius.bottom_right.v, 0.0),
+        (radius.bottom_left, x0 + radius.bottom_left.h, y1 - radius.bottom_left.v, 90.0),
+    ];
+    let mut out = Vec::with_capacity(36);
+    for (c, cx, cy, start) in corners {
+        if c.h <= 0.0 || c.v <= 0.0 {
+            out.push([cx, cy]);
+            continue;
+        }
+        let n = ((c.h.max(c.v) / 3.0).ceil() as usize).clamp(2, 16);
+        for i in 0..=n {
+            let a = (start + 90.0 * i as f32 / n as f32).to_radians();
+            out.push([cx + c.h * a.cos(), cy + c.v * a.sin()]);
+        }
+    }
+    out
+}
+
+/// Twice the signed area of `poly`: positive when it is clockwise on screen.
+fn signed_area2(poly: &[[f32; 2]]) -> f32 {
+    let mut a = 0.0;
+    for i in 0..poly.len() {
+        let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
+        a += p[0] * q[1] - q[0] * p[1];
+    }
+    a
+}
+
+/// Whether `p` is inside the convex polygon `clip` (either winding). For tests.
+#[cfg(test)]
+fn inside_convex(clip: &[[f32; 2]], p: [f32; 2]) -> bool {
+    let sign = signed_area2(clip).signum();
+    (0..clip.len()).all(|i| {
+        let (a, b) = (clip[i], clip[(i + 1) % clip.len()]);
+        sign * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) >= -1e-3
+    })
+}
+
+/// Sutherland-Hodgman: `poly` cut to the convex polygon `clip`.
+fn clip_convex(poly: &[[f32; 2]], clip: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    let sign = signed_area2(clip).signum();
+    let mut out: Vec<[f32; 2]> = poly.to_vec();
+    for i in 0..clip.len() {
+        if out.is_empty() {
+            break;
+        }
+        let (a, b) = (clip[i], clip[(i + 1) % clip.len()]);
+        if a == b {
+            continue;
+        }
+        let side =
+            |p: [f32; 2]| sign * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]));
+        let input = std::mem::take(&mut out);
+        for j in 0..input.len() {
+            let (p, q) = (input[j], input[(j + 1) % input.len()]);
+            let (sp, sq) = (side(p), side(q));
+            if sp >= 0.0 {
+                out.push(p);
+            }
+            if (sp >= 0.0) != (sq >= 0.0) {
+                let t = sp / (sp - sq);
+                out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]);
+            }
+        }
+    }
+    out
 }
 
 /// `clip_textured_rect` under transform `m`, on the same law as
@@ -8532,7 +8360,11 @@ fn clip_textured_rect(
 /// as `clip_entry_for`: a rule inside a `Renderer` method cannot be
 /// mutation-checked on a machine without a GPU, and a guard that cannot fail is
 /// not a guard.
-fn collect_clipped_pieces(clip: Option<&ClipEntry>, rect: Rect, out: &mut Vec<(Rect, f32)>) {
+/// Rows without a bound: document-space pieces, and tests of the geometry.
+const EVERY_ROW: (f32, f32) = (f32::NEG_INFINITY, f32::INFINITY);
+
+/// `rows`: the target rows a piece can reach (`clip_quad_to_rounded`).
+fn collect_clipped_pieces(clip: Option<&ClipEntry>, rect: Rect, rows: (f32, f32), out: &mut Vec<(Rect, f32)>) {
     let rect = match clip {
         Some(entry) => match rect.intersect(&entry.rect) {
             Some(clipped) => clipped,
@@ -8546,7 +8378,7 @@ fn collect_clipped_pieces(clip: Option<&ClipEntry>, rect: Rect, out: &mut Vec<(R
         out.push((rect, 1.0));
         return;
     }
-    out.extend(clip_quad_to_rounded(rect, rounded));
+    out.extend(clip_quad_to_rounded(rect, rounded, rows));
 }
 
 /// How far inside the ellipse with semi-axes `(h, v)` the point `(dx, dy)`
@@ -8804,6 +8636,7 @@ fn push_row_pieces(
 /// Grid-aligned cell-index window along one axis that can reach the viewport
 /// `[0, viewport_extent)`. Free function so the math is testable without a GPU
 /// device; `Renderer::visible_cell_range` supplies the transform guard.
+#[cfg(test)]
 fn cell_range_for_viewport(
     axis_start: f32,
     cell_size: f32,
@@ -8822,6 +8655,7 @@ fn cell_range_for_viewport(
 fn clip_quad_to_rounded(
     quad: Rect,
     rounded: &[(Rect, rustkit_layout::BorderRadius)],
+    rows: (f32, f32),
 ) -> Vec<(Rect, f32)> {
     if quad.width <= 0.0 || quad.height <= 0.0 {
         return Vec::new();
@@ -8846,9 +8680,20 @@ fn clip_quad_to_rounded(
     }
 
     let mut out = Vec::new();
+    // RENDER-STRETCH-MEM: only the rows inside `rows` (the target's) are
+    // emitted. A corner band is one piece per row of its SCREEN height, and
+    // under `scaleY(1000)` a 25px radius is 25,000 rows a quad, past the
+    // target and without bound (seed 269 of the culling fuzz: 45 GB in 8 s,
+    // an inset shadow's cells under a rounded clip, all but a few hundred
+    // rows off screen). The skipped rows are whole steps of the same 1px
+    // grid from `from`, so every row that is emitted is the row it was.
     let emit_rows = |out: &mut Vec<(Rect, f32)>, from: f32, to: f32| {
         let mut y = from;
-        while y < to {
+        if rows.0 > y {
+            y += (rows.0 - y).floor();
+        }
+        let end = to.min(rows.1);
+        while y < end {
             let height = 1.0_f32.min(to - y);
             let centre = y + height * 0.5;
             let mut left = quad.x;
@@ -8875,6 +8720,9 @@ fn clip_quad_to_rounded(
             }
             if inside {
                 push_row_pieces(out, left, right, y, height, left_cut, right_cut);
+            }
+            if y + height <= y {
+                break; // past f32's whole numbers: a step no longer moves
             }
             y += height;
         }
@@ -8929,6 +8777,7 @@ fn clip_textured_pieces_under(
     clip: Option<&ClipEntry>,
     rect: Rect,
     tex: [f32; 4],
+    rows: (f32, f32),
     out: &mut Vec<(Rect, [f32; 4], f32)>,
 ) -> QuadSpace {
     let Some((quad, tex, space)) = clip_textured_under(m, clip.map(|entry| entry.rect), rect, tex)
@@ -8946,7 +8795,7 @@ fn clip_textured_pieces_under(
 
     let u_per_px = (tex[2] - tex[0]) / quad.width;
     let v_per_px = (tex[3] - tex[1]) / quad.height;
-    for (piece, coverage) in clip_quad_to_rounded(quad, rounded) {
+    for (piece, coverage) in clip_quad_to_rounded(quad, rounded, rows) {
         // An antialiased end cell is a whole pixel and can start before the
         // quad does; a piece only has texels where the quad is.
         let Some(piece) = piece.intersect(&quad) else {
@@ -9396,7 +9245,7 @@ mod tests {
 
     fn pieces_under(clip: Option<&ClipEntry>, rect: Rect) -> Vec<(Rect, f32)> {
         let mut out = Vec::new();
-        collect_clipped_pieces(clip, rect, &mut out);
+        collect_clipped_pieces(clip, rect, EVERY_ROW, &mut out);
         out
     }
 
@@ -9495,8 +9344,52 @@ mod tests {
 
     fn quad_pieces_under(m: [f32; 6], clip: Option<&ClipEntry>, rect: Rect) -> (Vec<(Rect, f32)>, QuadSpace) {
         let mut out = Vec::new();
-        let space = clip_quad_under(m, clip, rect, &mut out);
+        let space = clip_quad_under(m, clip, rect, EVERY_ROW, &mut out);
         (out, space)
+    }
+
+    fn rotate(deg: f32) -> [f32; 6] {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        [cs, sn, -sn, cs, 0.0, 0.0]
+    }
+
+    /// ROTATED-CLIP: a 45deg square over a smaller clip is cut where it
+    /// lands; nothing of it is left outside the clip rect.
+    #[test]
+    fn a_rotated_quad_is_cut_to_the_clip_in_screen_space() {
+        let clip = clip_entry_under(None, IDENTITY_2D, Rect::new(0.0, 0.0, 200.0, 100.0), radius(0.0));
+        let corners = quad_corners_under(rotate(45.0), Rect::new(0.0, 0.0, 300.0, 300.0));
+        let PolygonClip::Cut(poly) = clip_quad_polygon(corners, &clip) else {
+            panic!("expected a cut polygon");
+        };
+        for p in &poly {
+            assert!(p[0] >= -1e-3 && p[0] <= 200.001 && p[1] >= -1e-3 && p[1] <= 100.001, "{p:?}");
+        }
+        // Turned about its top-left corner, the square covers the clip's
+        // lower left and misses its upper right.
+        assert!(inside_convex(&poly, [50.0, 90.0]));
+        assert!(!inside_convex(&poly, [190.0, 10.0]));
+    }
+
+    #[test]
+    fn a_rotated_quad_inside_or_outside_the_clip_is_whole_or_gone() {
+        let clip = clip_entry_under(None, IDENTITY_2D, Rect::new(0.0, 0.0, 400.0, 400.0), radius(0.0));
+        let small = quad_corners_under(rotate(30.0), Rect::new(100.0, 50.0, 50.0, 50.0));
+        assert_eq!(clip_quad_polygon(small, &clip), PolygonClip::Inside);
+        let away = quad_corners_under(rotate(30.0), Rect::new(900.0, 900.0, 50.0, 50.0));
+        assert_eq!(clip_quad_polygon(away, &clip), PolygonClip::Outside);
+    }
+
+    /// A rounded clipper cuts its corners off a rotated quad too.
+    #[test]
+    fn a_rounded_clip_cuts_the_corners_of_a_rotated_quad() {
+        let clip = clip_entry_under(None, IDENTITY_2D, Rect::new(0.0, 0.0, 200.0, 100.0), radius(40.0));
+        let corners = quad_corners_under(rotate(1.0), Rect::new(-50.0, -50.0, 400.0, 300.0));
+        let PolygonClip::Cut(poly) = clip_quad_polygon(corners, &clip) else {
+            panic!("expected a cut polygon");
+        };
+        assert!(!inside_convex(&poly, [2.0, 2.0]), "the corner outside the arc is cut");
+        assert!(inside_convex(&poly, [100.0, 50.0]));
     }
 
     #[test]
@@ -9632,7 +9525,7 @@ mod tests {
         tex: [f32; 4],
     ) -> Vec<(Rect, [f32; 4], f32)> {
         let mut out = Vec::new();
-        clip_textured_pieces_under(IDENTITY_2D, clip, rect, tex, &mut out);
+        clip_textured_pieces_under(IDENTITY_2D, clip, rect, tex, EVERY_ROW, &mut out);
         out
     }
 
@@ -9730,9 +9623,41 @@ mod tests {
     }
 
     #[test]
+    fn windowed_rows_are_the_rows_the_target_shows() {
+        // RENDER-STRETCH-MEM: a corner band cut only on the target's rows
+        // gives exactly the pieces the whole cut gives on those rows, so a
+        // frame does not change; the rows past the target are not cut.
+        let clip = Rect::new(100.3, -5000.25, 400.0, 100_000.0);
+        let radius = rustkit_layout::BorderRadius {
+            top_left: rustkit_layout::CornerRadius { h: 20.0, v: 20_000.0 },
+            top_right: rustkit_layout::CornerRadius { h: 20.0, v: 20_000.0 },
+            bottom_right: rustkit_layout::CornerRadius { h: 20.0, v: 20_000.0 },
+            bottom_left: rustkit_layout::CornerRadius { h: 20.0, v: 20_000.0 },
+        };
+        let quad = Rect::new(90.0, -6000.6, 420.0, 30_000.0);
+        let whole = clip_quad_to_rounded(quad, &[(clip, radius)], EVERY_ROW);
+        let rows = (0.0, 768.0);
+        let windowed = clip_quad_to_rounded(quad, &[(clip, radius)], rows);
+        let shown: Vec<_> = whole
+            .iter()
+            .filter(|(r, _)| r.y + r.height > rows.0 && r.y < rows.1)
+            .cloned()
+            .collect();
+        assert!(whole.len() > 20 * shown.len(), "{} pieces, {} shown", whole.len(), shown.len());
+        // The middle band (whole height, one piece) is kept as it was.
+        let windowed_shown: Vec<_> = windowed
+            .iter()
+            .filter(|(r, _)| r.y + r.height > rows.0 && r.y < rows.1)
+            .cloned()
+            .collect();
+        assert_eq!(windowed_shown, shown);
+        assert!(windowed.len() <= shown.len() + 2, "{} pieces kept", windowed.len());
+    }
+
+    #[test]
     fn no_rounded_constraint_passes_the_quad_through_untouched() {
         let quad = Rect::new(10.0, 10.0, 100.0, 50.0);
-        let pieces = clip_quad_to_rounded(quad, &[]);
+        let pieces = clip_quad_to_rounded(quad, &[], EVERY_ROW);
         assert_eq!(pieces.len(), 1);
         assert_eq!(pieces[0].1, 1.0);
         assert_eq!(pieces[0].0.width, 100.0);
@@ -9745,7 +9670,7 @@ mod tests {
         // Before rounded clipping the child painted the full square and the
         // notch carried the child's fill — Gate B's `missing_clip`.
         let clip = Rect::new(0.0, 0.0, 200.0, 200.0);
-        let pieces = clip_quad_to_rounded(clip, &[(clip, radius(12.0))]);
+        let pieces = clip_quad_to_rounded(clip, &[(clip, radius(12.0))], EVERY_ROW);
 
         // (1,1) is deep inside the top-left arc: 12 - sqrt(12^2 - 11^2) ~= 7.2,
         // so x must be >= ~7.2 at that row. Nothing may paint there.
@@ -9772,7 +9697,7 @@ mod tests {
         // The other half of the failure mode: a clip that eats paint it should
         // have kept is worse than no clip at all.
         let clip = Rect::new(0.0, 0.0, 200.0, 200.0);
-        let pieces = clip_quad_to_rounded(clip, &[(clip, radius(12.0))]);
+        let pieces = clip_quad_to_rounded(clip, &[(clip, radius(12.0))], EVERY_ROW);
 
         for (x, y) in [
             (100.0, 100.0), // centre
@@ -9808,7 +9733,7 @@ mod tests {
         // A row inside the top arc band (y < 20), but an x-span the arc at
         // that row does not reach: the corner only bites the first ~20px.
         let tile = Rect::new(100.3, 4.0, TILE_W, 1.0);
-        let pieces = clip_quad_to_rounded(tile, &[(clip, radius(20.0))]);
+        let pieces = clip_quad_to_rounded(tile, &[(clip, radius(20.0))], EVERY_ROW);
 
         assert_eq!(
             pieces.len(),
@@ -9833,8 +9758,8 @@ mod tests {
         let a = Rect::new(100.3, 4.0, TILE_W, 1.0);
         let b = Rect::new(100.3 + TILE_W, 4.0, TILE_W, 1.0);
 
-        let mut pieces = clip_quad_to_rounded(a, &[(clip, radius(20.0))]);
-        pieces.extend(clip_quad_to_rounded(b, &[(clip, radius(20.0))]));
+        let mut pieces = clip_quad_to_rounded(a, &[(clip, radius(20.0))], EVERY_ROW);
+        pieces.extend(clip_quad_to_rounded(b, &[(clip, radius(20.0))], EVERY_ROW));
 
         assert!(
             pieces.iter().all(|(_, cov)| *cov == 1.0),
@@ -9860,7 +9785,7 @@ mod tests {
         // right end's. This campaign's recurring survivor shape: the guard
         // written against the example rather than against the rule.
         let clip = Rect::new(0.0, 0.0, 200.0, 200.0);
-        let pieces = clip_quad_to_rounded(Rect::new(0.0, 4.0, 200.0, 1.0), &[(clip, radius(20.0))]);
+        let pieces = clip_quad_to_rounded(Rect::new(0.0, 4.0, 200.0, 1.0), &[(clip, radius(20.0))], EVERY_ROW);
 
         let (left, right) =
             rounded_row_span(clip, radius(20.0), 4.5).expect("row crosses the rounded rect");
@@ -9886,7 +9811,7 @@ mod tests {
         // it, and the notch tests alone would not say which.
         let clip = Rect::new(0.0, 0.0, 200.0, 120.0);
         let r = 20.0_f32;
-        let pieces = clip_quad_to_rounded(clip, &[(clip, radius(r))]);
+        let pieces = clip_quad_to_rounded(clip, &[(clip, radius(r))], EVERY_ROW);
 
         let expected = 200.0 * 120.0 - (4.0 - std::f32::consts::PI) * r * r;
         let actual = covered_area(&pieces);
@@ -9920,7 +9845,7 @@ mod tests {
         // one quad per scanline for its whole height.
         let clip = Rect::new(0.0, 0.0, 200.0, 600.0);
         let quad = Rect::new(0.0, 100.0, 200.0, 400.0);
-        let pieces = clip_quad_to_rounded(quad, &[(clip, radius(12.0))]);
+        let pieces = clip_quad_to_rounded(quad, &[(clip, radius(12.0))], EVERY_ROW);
         assert_eq!(
             pieces.len(),
             1,
@@ -9939,6 +9864,7 @@ mod tests {
         let pieces = clip_quad_to_rounded(
             inner,
             &[(outer, radius(20.0)), (inner, radius(0.0))],
+            EVERY_ROW,
         );
         assert!(
             !painted_at(&pieces, 1.0, 1.0, 0.0),
@@ -9951,7 +9877,7 @@ mod tests {
         // A row that clears no span must emit no pieces, not a zero-width one.
         let clip = Rect::new(0.0, 0.0, 40.0, 40.0);
         let quad = Rect::new(0.0, 0.0, 2.0, 2.0);
-        let pieces = clip_quad_to_rounded(quad, &[(clip, radius(20.0))]);
+        let pieces = clip_quad_to_rounded(quad, &[(clip, radius(20.0))], EVERY_ROW);
         assert!(
             covered_area(&pieces) < 0.5,
             "the corner of a pill should be empty, covered {}",
@@ -9963,7 +9889,7 @@ mod tests {
     fn radii_are_clamped_so_opposite_corners_cannot_overlap() {
         // 100px radius on a 40px-tall box is a pill, not a negative span.
         let clip = Rect::new(0.0, 0.0, 200.0, 40.0);
-        let pieces = clip_quad_to_rounded(clip, &[(clip, radius(100.0))]);
+        let pieces = clip_quad_to_rounded(clip, &[(clip, radius(100.0))], EVERY_ROW);
         assert!(
             painted_at(&pieces, 100.0, 20.0, 0.999),
             "the middle of a pill must still be painted"
@@ -9997,7 +9923,7 @@ mod tests {
             top_right: rustkit_layout::CornerRadius::circular(40.0),
             ..Default::default()
         };
-        let pieces = clip_quad_to_rounded(clip, &[(clip, tab)]);
+        let pieces = clip_quad_to_rounded(clip, &[(clip, tab)], EVERY_ROW);
         let expected = 200.0 * 40.0 - (2.0 - std::f32::consts::FRAC_PI_2) * 40.0 * 40.0;
         assert!(
             (covered_area(&pieces) - expected).abs() < 2.0,
@@ -10024,7 +9950,7 @@ mod tests {
         assert!((left - 13.397).abs() < 0.01, "left {left}");
         assert!((right - 186.603).abs() < 0.01, "right {right}");
 
-        let pieces = clip_quad_to_rounded(clip, &[(clip, ellipse(100.0, 50.0))]);
+        let pieces = clip_quad_to_rounded(clip, &[(clip, ellipse(100.0, 50.0))], EVERY_ROW);
         // One sample per row: the rows nearest the flat top and bottom are
         // where the span changes fastest, so allow them a few px^2.
         let expected = std::f32::consts::PI * 100.0 * 50.0;
@@ -10049,7 +9975,7 @@ mod tests {
     fn an_elliptical_corner_loses_its_own_area_to_the_clip() {
         // Each corner loses (1 - pi/4) * h * v.
         let clip = Rect::new(0.0, 0.0, 200.0, 120.0);
-        let pieces = clip_quad_to_rounded(clip, &[(clip, ellipse(60.0, 30.0))]);
+        let pieces = clip_quad_to_rounded(clip, &[(clip, ellipse(60.0, 30.0))], EVERY_ROW);
         let expected = 200.0 * 120.0 - (4.0 - std::f32::consts::PI) * 60.0 * 30.0;
         assert!(
             (covered_area(&pieces) - expected).abs() < 6.0,
@@ -10246,7 +10172,7 @@ mod tests {
         // is a hard staircase while a painted rounded corner next to it is
         // smooth, and the two disagree along every shared edge.
         let clip = Rect::new(0.0, 0.0, 200.0, 200.0);
-        let pieces = clip_quad_to_rounded(clip, &[(clip, radius(12.0))]);
+        let pieces = clip_quad_to_rounded(clip, &[(clip, radius(12.0))], EVERY_ROW);
         let partial = pieces.iter().filter(|(_, c)| *c > 0.0 && *c < 1.0).count();
         assert!(
             partial >= 8,
@@ -10389,28 +10315,6 @@ mod tests {
         assert!((t - 1.0).abs() < 0.01, "Right center t: expected 1.0, got {}", t);
     }
 
-    /// Test GradientParams struct size matches what GPU expects.
-    #[test]
-    fn test_gradient_params_size() {
-        // GradientParams should be 80 bytes (20 x 4-byte values)
-        assert_eq!(
-            std::mem::size_of::<crate::pipeline::GradientParams>(),
-            80,
-            "GradientParams size mismatch"
-        );
-    }
-
-    /// Test GradientColorStop struct size matches what GPU expects.
-    #[test]
-    fn test_gradient_color_stop_size() {
-        // GradientColorStop should be 20 bytes (5 f32 values)
-        assert_eq!(
-            std::mem::size_of::<crate::pipeline::GradientColorStop>(),
-            20,
-            "GradientColorStop size mismatch"
-        );
-    }
-
     /// Test buffer size validation logic (unit test without GPU).
     #[test]
     fn test_buffer_size_validation_logic() {
@@ -10442,7 +10346,7 @@ mod tests {
 
         // Test pathological gradient scenario (10K stops)
         let pathological_stops = 10_000;
-        let stop_size = std::mem::size_of::<crate::pipeline::GradientColorStop>() as u64; // 20 bytes
+        let stop_size: u64 = 20; // one gradient stop: offset + RGBA as f32
         let total_size = pathological_stops * stop_size;
         // 10K stops = 200KB, well within limits
         assert!(validate(total_size).is_ok(), "10K gradient stops should fit in buffer");
@@ -11213,7 +11117,7 @@ mod shaped_run_paint_tests {
         RunGlyphKey {
             face: run.face.id,
             glyph_id,
-            font_size: (run.font_size * 10.0) as u32,
+            font_size: crate::glyph::size_key(run.font_size),
             subpixel_phase: 0,
             coverage: 0,
         }
@@ -11242,7 +11146,7 @@ mod shaped_run_paint_tests {
             // The character path, at the size its key quantizes to.
             let old = rustkit_text::macos::GlyphRasterizer::with_style(
                 GEORGIA_LIST,
-                (size * 10.0) as u32 as f32 / 10.0,
+                crate::glyph::size_px(crate::glyph::size_key(size)),
                 weight,
                 false,
             );
@@ -11315,7 +11219,7 @@ mod shaped_run_measured_face_tests {
         let key = RunGlyphKey {
             face: run.face.id,
             glyph_id: run.glyphs[0].glyph_id,
-            font_size: 140,
+            font_size: crate::glyph::size_key(14.0),
             subpixel_phase: 0,
             coverage: 0,
         };
@@ -11346,7 +11250,7 @@ mod shaped_run_windows_paint_tests {
         RunGlyphKey {
             face: run.face.id,
             glyph_id,
-            font_size: (run.font_size * 10.0) as u32,
+            font_size: crate::glyph::size_key(run.font_size),
             subpixel_phase: 0,
             coverage: 0,
         }

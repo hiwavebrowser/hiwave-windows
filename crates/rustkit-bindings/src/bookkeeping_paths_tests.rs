@@ -182,6 +182,12 @@ fn the_next_timer_is_read_without_the_pages_math() {
 fn an_interval_keeps_its_grid_without_the_pages_math_or_clock() {
     let got = bounded(|| {
         let (b, _) = bindings(false);
+        // Real time is a value (`__rk.testRealMs`) that does not move: an interval held back on the
+        // real clock runs once in the turn, however long a starved test thread took to get here.
+        b.runtime
+            .borrow_mut()
+            .evaluate_host_bookkeeping("var fake = 0; __rk.testRealMs = function () { return fake; }; return 0")
+            .unwrap();
         b.evaluate(KIT).unwrap();
         b.evaluate(
             "var n = 0, realFloor = Math.floor, realNow = Date.now;

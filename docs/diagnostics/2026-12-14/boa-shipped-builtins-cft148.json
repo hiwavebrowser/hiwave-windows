@@ -1,0 +1,15 @@
+{
+ "fromAsync_shape": "function,1,fromAsync,false",
+ "fromAsync_async_generator": "[1,2]",
+ "fromAsync_sync_iterable": "[3,4]",
+ "fromAsync_array_like": "[\"a\",\"b\"]",
+ "fromAsync_mapfn_and_this": "[10,20]",
+ "fromAsync_awaits_promises": "[5,6]",
+ "fromAsync_bad_mapfn_rejects": "rejected:TypeError",
+ "fromAsync_this_constructor": "true,1,1",
+ "isError_shape": "function,1,isError",
+ "isError_values": "true,true,true,false,false,false,false,false,true",
+ "pause_shape": "function,0,pause",
+ "pause_values": "undefined,undefined,undefined,undefined",
+ "pause_rejects_non_integers": "TypeError,TypeError,TypeError,TypeError,ok,TypeError"
+}

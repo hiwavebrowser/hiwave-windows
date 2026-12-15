@@ -151,3 +151,41 @@ fn a_page_overrides_the_videos_object_fit() {
     check("video style object-fit:cover");
     check("video sheet object-fit:fill");
 }
+
+/// ebay Live (Pete's hand test 12-06): `<video width=245px height=375px>` and
+/// `width=100% height=100%` were ignored, so the card's video was 300x150. The
+/// attributes are HTML dimension values: `245px` is 245 (the text after the
+/// number is dropped) and `100%` a percentage; `+20` is no number at all.
+/// Chrome for Testing 148.0.7778.216:
+/// `a:0:0:245:375 b:0:375:245:375 c:0:750:245:375 d:0:1129:100:150 e:100:1129:51:150`.
+#[test]
+fn video_width_and_height_attributes_take_units_and_percentages() {
+    let html = "<!doctype html><body style='margin:0'>\
+        <div style='width:245px;height:375px'><video id=a height=375px width=245px preload=none></video></div>\
+        <div style='position:relative;width:245px;height:375px'><video id=b height=100% width=100% preload=none></video></div>\
+        <div style='width:245px'><video id=c height=375 width=245 preload=none></video>\
+        <video id=d style='width:100px' preload=none></video>\
+        <video id=e width=' 50.5px' height='+20' preload=none></video></div></body>";
+    let mut engine = Engine::new(EngineConfig::default()).expect("engine");
+    let view = engine
+        .create_headless_view(Bounds::new(0, 0, 1280, 800))
+        .expect("view");
+    engine.load_html(view, html).expect("load_html");
+    let value = engine
+        .execute_script(
+            view,
+            "Array.prototype.map.call(document.querySelectorAll('video'), function (e) {\
+             var r = e.getBoundingClientRect();\
+             return e.id + ':' + Math.round(r.left) + ':' + Math.round(r.top) + ':' + Math.round(r.width) + ':' + Math.round(r.height);\
+             }).join(' ')",
+        )
+        .expect("script");
+    let got = value
+        .strip_prefix("String(\"")
+        .and_then(|v| v.strip_suffix("\")"))
+        .unwrap_or(&value);
+    assert_eq!(
+        got,
+        "a:0:0:245:375 b:0:375:245:375 c:0:750:245:375 d:0:1129:100:150 e:100:1129:51:150"
+    );
+}

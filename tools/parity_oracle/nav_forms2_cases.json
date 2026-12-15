@@ -1,0 +1,257 @@
+{
+ "chrome_version": "Chrome for Testing 148.0.7778.216",
+ "cases": [
+  {
+   "name": "location.href relative, no base",
+   "html": "<!doctype html><html><head></head><body><script>onload=function(){location.href='rel'}</script></body></html>",
+   "act": "load",
+   "answer": "landed",
+   "chrome": "/case/rel"
+  },
+  {
+   "name": "location.href relative under base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body><script>onload=function(){location.href='rel'}</script></body></html>",
+   "act": "load",
+   "answer": "landed",
+   "chrome": "/one/rel"
+  },
+  {
+   "name": "location.assign relative under base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body><script>onload=function(){location.assign('rel')}</script></body></html>",
+   "act": "load",
+   "answer": "landed",
+   "chrome": "/one/rel"
+  },
+  {
+   "name": "location.replace relative under base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body><script>onload=function(){location.replace('rel')}</script></body></html>",
+   "act": "load",
+   "answer": "landed",
+   "chrome": "/one/rel"
+  },
+  {
+   "name": "window.location = relative under base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body><script>onload=function(){window.location='rel'}</script></body></html>",
+   "act": "load",
+   "answer": "landed",
+   "chrome": "/one/rel"
+  },
+  {
+   "name": "location.href query-only under base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body><script>onload=function(){location.href='?q=1'}</script></body></html>",
+   "act": "load",
+   "answer": "landed",
+   "chrome": "/one/?q=1"
+  },
+  {
+   "name": "location.href absolute path under base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body><script>onload=function(){location.href='/abs'}</script></body></html>",
+   "act": "load",
+   "answer": "landed",
+   "chrome": "/abs"
+  },
+  {
+   "name": "history.pushState relative under base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body><script>onload=function(){history.pushState(null,'','rel');document.body.innerHTML='<pre id=landed>'+location.pathname+'</pre>'}</script></body></html>",
+   "act": "load",
+   "answer": "landed",
+   "chrome": "/one/rel"
+  },
+  {
+   "name": "a.pathname of a relative href under base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body><a id=a href=\"rel\">x</a><script>onload=function(){document.body.innerHTML='<pre id=landed>'+document.getElementById('a').pathname+'</pre>'}</script></body></html>",
+   "act": "load",
+   "answer": "landed",
+   "chrome": "/one/rel"
+  },
+  {
+   "name": "window.open relative under base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body><script>onload=function(){window.open('rel.html')}</script></body></html>",
+   "act": "load",
+   "answer": "requests",
+   "chrome": "/one/rel.html"
+  },
+  {
+   "name": "enter: text field and a submit button",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><button name=go value=1>Go</button></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "/s?q=x&go=1"
+  },
+  {
+   "name": "enter: one text field, no button",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "/s?q=x"
+  },
+  {
+   "name": "enter: two text fields, no button",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><input name=r value=y></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "stayed"
+  },
+  {
+   "name": "enter: text and password, no button",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><input type=password name=p value=y></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "stayed"
+  },
+  {
+   "name": "enter: text and search, no button",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><input type=search name=r value=y></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "stayed"
+  },
+  {
+   "name": "enter: text and number, no button",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><input type=number name=n value=2></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "stayed"
+  },
+  {
+   "name": "enter: text and checkbox, no button",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><input type=checkbox name=c checked></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "/s?q=x&c=on"
+  },
+  {
+   "name": "enter: text and hidden, no button",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><input type=hidden name=h value=z></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "/s?q=x&h=z"
+  },
+  {
+   "name": "enter: a field outside with form=f, no button",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input name=q value=x></form><input id=t form=f name=o value=y></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "stayed"
+  },
+  {
+   "name": "enter: the default button is outside with form=f",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><input name=r value=y></form><button form=f name=go value=out>Go</button></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "/s?q=x&r=y&go=out"
+  },
+  {
+   "name": "enter: a form=f button before the form beats one inside",
+   "html": "<!doctype html><html><head></head><body><button form=f name=go value=out>A</button><form id=f action=\"/s\"><input id=t name=q value=x><button name=go value=in>B</button></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "/s?go=out&q=x"
+  },
+  {
+   "name": "enter: a disabled default button submits nothing",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><button disabled name=go value=1>Go</button></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "stayed"
+  },
+  {
+   "name": "enter: a default button whose click is cancelled",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><button id=b name=go value=1>Go</button></form><script>onload=function(){document.getElementById('b').addEventListener('click',function(e){e.preventDefault()})}</script></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "stayed"
+  },
+  {
+   "name": "enter: a type=button first, then the submit",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><button type=button name=no value=1>No</button><input type=submit name=go value=yes></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "/s?q=x&go=yes"
+  },
+  {
+   "name": "enter: an image button as the default",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t name=q value=x><input type=image name=go alt=go src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\"></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "/s?q=x&go.x=0&go.y=0"
+  },
+  {
+   "name": "enter: in a textarea submits nothing",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><textarea id=t name=q>x</textarea><button name=go value=1>Go</button></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "stayed"
+  },
+  {
+   "name": "enter: in a checkbox with a submit button",
+   "html": "<!doctype html><html><head></head><body><form id=f action=\"/s\"><input id=t type=checkbox name=c checked><button name=go value=1>Go</button></form></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "/s?c=on&go=1"
+  },
+  {
+   "name": "enter: a field outside any form submits nothing",
+   "html": "<!doctype html><html><head></head><body><input id=t name=q value=x></body></html>",
+   "act": "enter:t",
+   "answer": "landed",
+   "chrome": "stayed"
+  },
+  {
+   "name": "script src, no base",
+   "html": "<!doctype html><html><head><script src=\"a.js\"></script></head><body></body></html>",
+   "act": "load",
+   "answer": "requests",
+   "chrome": "/case/a.js"
+  },
+  {
+   "name": "script src after base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"><script src=\"a.js\"></script></head><body></body></html>",
+   "act": "load",
+   "answer": "requests",
+   "chrome": "/one/a.js"
+  },
+  {
+   "name": "script src before base",
+   "html": "<!doctype html><html><head><script src=\"a.js\"></script><base href=\"/one/\"></head><body></body></html>",
+   "act": "load",
+   "answer": "requests",
+   "chrome": "/case/a.js"
+  },
+  {
+   "name": "script defer and async after base",
+   "html": "<!doctype html><html><head><base href=\"/one/\"></head><body><script defer src=\"d.js\"></script><script async src=\"s.js\"></script></body></html>",
+   "act": "load",
+   "answer": "requests",
+   "chrome": "/one/d.js,/one/s.js"
+  },
+  {
+   "name": "image button in a scrolled inner box: offset from its own box",
+   "html": "<!doctype html><html><head></head><body style=\"margin:0\"><form action=\"/s\"><div id=sc style=\"height:100px;overflow:auto\"><div style=\"height:80px\"></div><input type=image id=b name=go alt=go style=\"display:block;margin:0 0 0 0;width:40px;height:20px\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\"><div style=\"height:300px\"></div></div><input name=q value=x></form><script>onload=function(){document.getElementById('sc').scrollTop=50}</script></body></html>",
+   "act": "click:15,40",
+   "answer": "landed",
+   "chrome": "/s?go.x=15&go.y=10&q=x"
+  },
+  {
+   "name": "image button in a scrolled inner box on a scrolled page",
+   "html": "<!doctype html><html><head></head><body style=\"margin:0\"><div style=\"height:100px\"></div><form action=\"/s\"><div id=sc style=\"height:100px;overflow:auto\"><div style=\"height:80px\"></div><input type=image id=b name=go alt=go style=\"display:block;margin:0 0 0 0;width:40px;height:20px\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\"><div style=\"height:300px\"></div></div><input name=q value=x></form><div style=\"height:2000px\"></div><script>onload=function(){window.scrollTo(0,50);document.getElementById('sc').scrollTop=40}</script></body></html>",
+   "act": "click:15,95",
+   "answer": "landed",
+   "chrome": "/s?go.x=15&go.y=5&q=x"
+  },
+  {
+   "name": "image button in a box scrolled sideways",
+   "html": "<!doctype html><html><head></head><body style=\"margin:0\"><form action=\"/s\"><div id=sc style=\"width:200px;overflow:auto\"><div style=\"width:600px\"><input type=image id=b name=go alt=go style=\"display:block;margin:0 0 0 150px;width:40px;height:20px\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\"></div></div><input name=q value=x></form><script>onload=function(){document.getElementById('sc').scrollLeft=120}</script></body></html>",
+   "act": "click:40,10",
+   "answer": "landed",
+   "chrome": "/s?go.x=10&go.y=10&q=x"
+  },
+  {
+   "name": "image button held by position:fixed on a scrolled page",
+   "html": "<!doctype html><html><head></head><body style=\"margin:0\"><form action=\"/s\"><div style=\"position:fixed;left:20px;top:20px\"><input type=image id=b name=go alt=go style=\"display:block;margin:0 0 0 0;width:40px;height:20px\" src=\"data:image/gif;base64,R0lGODlhAQABAAAAACw=\"></div><input name=q value=x></form><div style=\"height:2000px\"></div><script>onload=function(){window.scrollTo(0,50)}</script></body></html>",
+   "act": "click:25,27",
+   "answer": "landed",
+   "chrome": "/s?go.x=5&go.y=7&q=x"
+  }
+ ]
+}

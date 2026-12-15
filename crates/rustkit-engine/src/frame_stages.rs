@@ -42,6 +42,9 @@ pub struct FrameStageTotals {
     pub snapshot_ms: f64,
     /// Inline SVG's pre-pass before the build.
     pub svg_ms: f64,
+    /// #1825: the whole-page paint path's compare of the new build with the kept tree
+    /// (`declared_restyle_needs_layout`), after the build and before any layout.
+    pub paint_compare_ms: f64,
     /// `Engine::render`: the commit and the presenter's draw. Its
     /// breakdown follows (not more time).
     pub render_ms: f64,
@@ -65,6 +68,7 @@ impl FrameStageTotals {
             display_list_ms: self.display_list_ms - before.display_list_ms,
             snapshot_ms: self.snapshot_ms - before.snapshot_ms,
             svg_ms: self.svg_ms - before.svg_ms,
+            paint_compare_ms: self.paint_compare_ms - before.paint_compare_ms,
             render_ms: self.render_ms - before.render_ms,
             acquire_ms: self.acquire_ms - before.acquire_ms,
             execute_ms: self.execute_ms - before.execute_ms,
@@ -82,6 +86,7 @@ impl FrameStageTotals {
             + self.display_list_ms
             + self.snapshot_ms
             + self.svg_ms
+            + self.paint_compare_ms
             + self.render_ms
     }
 }
@@ -99,6 +104,7 @@ thread_local! {
             display_list_ms: 0.0,
             snapshot_ms: 0.0,
             svg_ms: 0.0,
+            paint_compare_ms: 0.0,
             render_ms: 0.0,
             acquire_ms: 0.0,
             execute_ms: 0.0,
@@ -144,6 +150,11 @@ pub(crate) fn add_svg(ms: f64) {
     update(|t| t.svg_ms += ms);
 }
 
+/// `ms` more of the whole-page paint compare (not a W-gate stage).
+pub(crate) fn add_paint_compare(ms: f64) {
+    update(|t| t.paint_compare_ms += ms);
+}
+
 /// Turns on (`on`) or off this thread's timing that only the stage line
 /// needs: the canvas raster's per-draw clock and draw count, and the host
 /// call clock and count (and its per-function rows,
@@ -184,6 +195,7 @@ pub const FRAME_STAGE_FIELDS: &[&str] = &[
     "display_list_ms",
     "snapshot_ms",
     "svg_ms",
+    "paint_compare_ms",
     "render_ms",
     "acquire_ms",
     "execute_ms",
@@ -201,7 +213,7 @@ pub fn frame_stage_line(turn: u64, t_ms: f64, busy_ms: f64, wait_ms: f64, d: &Fr
     format!(
         "Frame stages turn={turn} t_ms={t_ms:.3} busy_ms={busy_ms:.3} wait_ms={wait_ms:.3} script_ms={:.3} \
          host_ms={:.3} host_calls={} canvas_raster_ms={:.3} canvas_draws={} build_ms={:.3} layout_ms={:.3} display_list_ms={:.3} \
-         snapshot_ms={:.3} svg_ms={:.3} render_ms={:.3} acquire_ms={:.3} execute_ms={:.3} present_ms={:.3} \
+         snapshot_ms={:.3} svg_ms={:.3} paint_compare_ms={:.3} render_ms={:.3} acquire_ms={:.3} execute_ms={:.3} present_ms={:.3} \
          renders={} other_ms={:.3}",
         d.script_ms,
         d.host_ms,
@@ -213,6 +225,7 @@ pub fn frame_stage_line(turn: u64, t_ms: f64, busy_ms: f64, wait_ms: f64, d: &Fr
         d.display_list_ms,
         d.snapshot_ms,
         d.svg_ms,
+        d.paint_compare_ms,
         d.render_ms,
         d.acquire_ms,
         d.execute_ms,

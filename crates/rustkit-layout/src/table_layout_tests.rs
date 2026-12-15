@@ -419,11 +419,12 @@ fn border_spacing_sits_inside_the_tables_border_and_padding() {
 #[test]
 fn cell_padding_wraps_the_cells_content() {
     let mut c = cell(50.0, 20.0);
+    let style = &mut *c.style;
     for p in [
-        &mut c.style.padding_top,
-        &mut c.style.padding_right,
-        &mut c.style.padding_bottom,
-        &mut c.style.padding_left,
+        &mut style.padding_top,
+        &mut style.padding_right,
+        &mut style.padding_bottom,
+        &mut style.padding_left,
     ] {
         *p = Length::Px(5.0);
     }
@@ -819,11 +820,12 @@ fn a_wikipedia_shaped_infobox() {
     );
     t.style.font_size = Length::Px(14.0);
     t.style.width = Length::Em(22.0);
+    let style = &mut *t.style;
     for side in [
-        &mut t.style.border_top_width,
-        &mut t.style.border_right_width,
-        &mut t.style.border_bottom_width,
-        &mut t.style.border_left_width,
+        &mut style.border_top_width,
+        &mut style.border_right_width,
+        &mut style.border_bottom_width,
+        &mut style.border_left_width,
     ] {
         *side = Length::Px(1.0);
     }

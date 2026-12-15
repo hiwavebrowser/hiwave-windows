@@ -28,7 +28,7 @@ const BOXES: &str = "Array.prototype.map.call(document.querySelectorAll('[id]'),
 /// Shapes that do not match Chrome yet, each with its reason. A shape listed
 /// here that starts to match fails the test, so the list cannot go stale.
 ///
-/// The three below are bing's search box (a textarea that is `height: 100%`
+/// The two below are bing's search box (a textarea that is `height: 100%`
 /// and shares `grid-area: content`, a name no area has, with an `::after`).
 /// Their heights and rows match since the missing name resolves to the first
 /// implicit line; `percent-height-item-sharing-an-area-in-a-block` and
@@ -40,10 +40,6 @@ const BOXES: &str = "Array.prototype.map.call(document.querySelectorAll('[id]'),
 ///
 /// `bing-textarea-and-its-replica-in-a-row`: the grid and the textarea are
 /// 214 wide; Chromium has 200, the `min-width`.
-///
-/// `bing-textarea-and-its-replica-in-a-block`: the textarea's `width: 100%`
-/// counts as the whole 600 toward its column, so the empty first column is 0
-/// wide; in Chromium the columns are 200 and 400.
 ///
 /// google's logo block (two `height: 100%` items in one cell of a grid whose
 /// height is `calc(100% - 560px)`, in a column) is no gap any more:
@@ -104,7 +100,6 @@ const BOXES: &str = "Array.prototype.map.call(document.querySelectorAll('[id]'),
 const GAPS: &[&str] = &[
     "percent-height-item-sharing-an-area-in-a-row",
     "bing-textarea-and-its-replica-in-a-row",
-    "bing-textarea-and-its-replica-in-a-block",
     "auto-tracks-min-width-0-items-flex-1-beside-a-sibling",
     "auto-tracks-min-width-0-items-in-a-narrow-float",
     "auto-tracks-min-width-20px-items-flex-1-beside-a-sibling",

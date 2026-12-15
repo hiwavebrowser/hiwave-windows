@@ -247,6 +247,20 @@ impl EnumBasedValue {
         }
     }
 
+    /// HIWAVE PATCH (ic-hit): the object, borrowed (see `JsValue::as_object_ref`).
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn as_object_ref(&self) -> Option<crate::value::ObjectRef<'_>> {
+        match self {
+            // SAFETY: a bitwise copy of the handle `self` holds, never dropped through the view;
+            // the view borrows `self`, which keeps the object alive.
+            Self::Object(value) => Some(unsafe {
+                crate::value::ObjectRef::new(std::mem::ManuallyDrop::new(std::ptr::read(value)))
+            }),
+            _ => None,
+        }
+    }
+
     /// Returns the value as a boxed `[JsSymbol]`.
     #[must_use]
     #[inline]

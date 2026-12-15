@@ -255,7 +255,7 @@ impl Engine {
     /// that moved.
     pub(crate) fn repaint_selection(&mut self, id: EngineViewId) {
         if self.views.get(&id).is_some_and(|v| v.layout.is_some()) {
-            self.relist_after_element_scroll(id);
+            self.relist_after_element_scroll(id, crate::wgate::ListBuild::Selection);
             if let Err(e) = self.render(id) {
                 debug!(?id, error = %e, "render after a selection change failed");
             }
@@ -294,13 +294,20 @@ impl Engine {
     }
 
     /// The character of the focused text control's value nearest to a
-    /// VIEWPORT point: lines at `\n`, characters measured in the control's
-    /// font from the start of its content box.
+    /// VIEWPORT point: lines at `\n`, the point mapped onto the text as the
+    /// control's display command draws it, spacing and transform included
+    /// (`rustkit_renderer::text_control_run`, CARET-ONE-RUN and
+    /// TEXTINPUT-SPACING), and back to the value's characters. Without a painted command (no display list
+    /// yet), each character measured alone in the control's font from the
+    /// start of its content box.
     fn control_char_at(&self, id: EngineViewId, raw: usize, viewport_x: f32, viewport_y: f32) -> Option<usize> {
         let view = self.views.get(&id)?;
         let tree = view.layout.as_ref()?;
         let control = box_of_node(tree, raw)?;
         let value = view.lay.edit_states.borrow().get(&raw)?.value();
+        if let Some(at) = self.painted_control_char_at(id, control, &value, viewport_x, viewport_y) {
+            return Some(at);
+        }
         // A password field paints a bullet per character.
         let password = matches!(
             &control.box_type,
@@ -341,6 +348,48 @@ impl Engine {
             index += 1;
         }
         Some(before + index)
+    }
+
+    /// `control_char_at` from the control's painted command: the
+    /// `TextInput` whose frame is the control's border box, its text (a
+    /// password's bullets) measured as paint measures it.
+    fn painted_control_char_at(
+        &self,
+        id: EngineViewId,
+        control: &rustkit_layout::LayoutBox,
+        value: &str,
+        viewport_x: f32,
+        viewport_y: f32,
+    ) -> Option<usize> {
+        let view = self.views.get(&id)?;
+        let frame = control.dimensions.border_box();
+        let command = view.display_list.as_ref()?.commands.iter().find_map(|c| match c {
+            rustkit_layout::DisplayCommand::TextInput {
+                rect, value: drawn, font_size, text_color, border_width, font_family, font_weight, padding, kind, spacing, ..
+            } if *kind != rustkit_layout::TextControlKind::MenuList
+                && (rect.x - frame.x).abs() < 0.5
+                && (rect.y - frame.y).abs() < 0.5 =>
+            {
+                Some((*rect, drawn, *font_size, *text_color, *border_width, font_family, *font_weight, *padding, *spacing))
+            }
+            _ => None,
+        })?;
+        let (rect, drawn, font_size, color, border_width, family, weight, padding, spacing) = command;
+        if drawn.chars().count() != value.chars().count() {
+            return None;
+        }
+        let text_x = rustkit_renderer::text_control_origin_x(rect, border_width, padding);
+        let (_, starts, advances) =
+            rustkit_renderer::text_control_run(drawn, spacing, text_x, color, font_size, family, weight);
+        let (x, y) = (viewport_x + view.scroll_offset.0, viewport_y + view.scroll_offset.1);
+        let lines = drawn.split('\n').count();
+        let line = if lines > 1 {
+            let content = control.dimensions.content;
+            (((y - content.y) / (font_size * 1.2)).floor().max(0.0) as usize).min(lines - 1)
+        } else {
+            0
+        };
+        Some(rustkit_layout::forms::value_index_at(drawn, &starts, &advances, line, x - text_x))
     }
 
     /// The focused text control, and how many selections script has set,

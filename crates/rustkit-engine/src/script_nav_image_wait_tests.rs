@@ -55,8 +55,10 @@ fn a_page_that_stays_still_gets_the_image_its_script_added() {
     assert_eq!(asked, None);
 }
 
-/// A form the page's script submits may be one the embedder does not
-/// follow (only GET is wired), so the page may stay: it keeps its images.
+/// A form the page's script submits is not a request to leave (`navigation_requested` counts
+/// `location` navigations only), so the page keeps its images, GET or POST. A POST form is now
+/// handed to the embedder as a navigation (POST-NAVIGATION): until then it was dropped and
+/// `asked` was `None`.
 #[test]
 fn a_page_whose_script_submitted_a_form_still_gets_the_image() {
     let page = "<html><body><form id=f method=post action=/next><input name=q value=1></form>
@@ -65,7 +67,7 @@ fn a_page_whose_script_submitted_a_form_still_gets_the_image() {
 </body></html>";
     let (requests, asked) = load(follows(), page);
     assert_eq!(requests, 2, "the page and its image");
-    assert_eq!(asked, None, "a POST is not followed");
+    assert!(asked.as_deref().is_some_and(|url| url.ends_with("/next")), "the POST is handed over: {asked:?}");
 }
 
 /// A capture does not follow the page: it shows the page as it was, with

@@ -174,9 +174,12 @@ impl Engine {
                     font_family,
                     font_weight,
                     padding,
+                    text_color,
+                    spacing,
                     ..
                 } => Some(control_caret(
-                    *rect, value, *pos, *font_size, *border_width, *padding, font_family, *font_weight,
+                    *rect, value, *pos, *font_size, *border_width, *padding, font_family, *font_weight, *text_color,
+                    *spacing,
                 )),
                 _ => None,
             })
@@ -291,15 +294,15 @@ impl Engine {
 }
 
 /// Where the renderer draws a text control's caret (`draw_text_input`):
-/// after the measured width of the first `pos` characters of the caret's
-/// line, from the content edge, one line of text high. The line height is
-/// the font size times 1.2, the renderer's seat; close enough for an IME's
-/// candidate window, which is all this is for.
+/// after the drawn advances of the first `pos` characters of the caret's
+/// line (the command's value: a password's bullets), from where the text
+/// starts, one line of text high. The line height is the font size times
+/// 1.2, the renderer's seat; close enough for an IME's candidate window,
+/// which is all this is for.
 ///
-/// Best effort (#918 R1 nit 8): it measures the raw value, not a password
-/// field's bullets, and ignores the field's own horizontal or `<textarea>`
-/// scroll, `text-align` and page zoom, so the window can sit off the caret
-/// in those fields.
+/// Best effort (#918 R1 nit 8): it ignores the field's own horizontal or
+/// `<textarea>` scroll, `text-align` and page zoom, so the window can sit
+/// off the caret in those fields.
 #[allow(clippy::too_many_arguments)]
 fn control_caret(
     rect: rustkit_layout::Rect,
@@ -310,21 +313,24 @@ fn control_caret(
     padding: [f32; 4],
     font_family: &str,
     font_weight: u16,
+    color: rustkit_css::Color,
+    spacing: rustkit_layout::forms::TextInputSpacing,
 ) -> TextInputCaret {
-    let prefix: String = value.chars().take(pos).collect();
-    let line = prefix.matches('\n').count() as f32;
-    let on_line = prefix.rsplit('\n').next().unwrap_or("");
-    let width = rustkit_layout::measure_text_advanced(
-        on_line,
-        font_family,
-        font_size,
-        rustkit_css::FontWeight(font_weight),
-        rustkit_css::FontStyle::Normal,
-    )
-    .width;
+    // IME-CARET-ONE-RUN: the run paint draws (`text_control_run`: spacing,
+    // transform, paint's faces), from the x paint starts at, summed from
+    // the caret's line start to the caret, so the candidate window opens
+    // at the drawn caret.
+    let text_x = rustkit_renderer::text_control_origin_x(rect, border_width, padding);
+    let (_, starts, advances) =
+        rustkit_renderer::text_control_run(value, spacing, text_x, color, font_size, font_family, font_weight);
+    let pos = pos.min(starts.len() - 1);
+    let line_start = value.chars().take(pos).collect::<Vec<_>>().iter().rposition(|&c| c == '\n').map_or(0, |i| i + 1);
+    let line = value.chars().take(pos).filter(|&c| c == '\n').count() as f32;
+    let drawn = |i: usize| starts[i].min(advances.len());
+    let width: f32 = advances[drawn(line_start)..drawn(pos).max(drawn(line_start))].iter().sum();
     let height = font_size * 1.2;
     TextInputCaret {
-        x: rect.x + border_width + padding[3] + width,
+        x: text_x + width,
         y: rect.y + border_width + padding[0] + line * height,
         height,
     }

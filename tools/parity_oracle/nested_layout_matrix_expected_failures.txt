@@ -8,22 +8,11 @@
 # box, in document order, that differs on develop (the `#r` line box and the
 # `#s` baseline probe count only when nothing else differs).
 
-# intrinsic-width-keyword-unparsed: 36
+# intrinsic-width-keyword-unparsed: 25
 core--block--block--w-min-content--h-auto            intrinsic-width-keyword-unparsed
 core--block--flex-row--w-min-content--h-auto         intrinsic-width-keyword-unparsed
 core--block--flex-col--w-min-content--h-auto         intrinsic-width-keyword-unparsed
 core--block--grid--w-min-content--h-auto             intrinsic-width-keyword-unparsed
-core--block--grid--w-max-content--h-50pct            intrinsic-width-keyword-unparsed
-core--flex-col--block--w-min-content--h-auto         intrinsic-width-keyword-unparsed
-core--flex-col--block--w-max-content--h-50pct        intrinsic-width-keyword-unparsed
-core--flex-col--flex-row--w-min-content--h-auto      intrinsic-width-keyword-unparsed
-core--flex-col--flex-row--w-max-content--h-50pct     intrinsic-width-keyword-unparsed
-core--flex-col--flex-col--w-min-content--h-auto      intrinsic-width-keyword-unparsed
-core--flex-col--flex-col--w-max-content--h-50pct     intrinsic-width-keyword-unparsed
-core--flex-col--grid--w-min-content--h-auto          intrinsic-width-keyword-unparsed
-core--flex-col--grid--w-max-content--h-50pct         intrinsic-width-keyword-unparsed
-core--flex-col--inline-block--w-min-content--h-auto  intrinsic-width-keyword-unparsed
-core--flex-col--inline-block--w-max-content--h-50pct intrinsic-width-keyword-unparsed
 core--grid--block--w-min-content--h-auto             intrinsic-width-keyword-unparsed
 core--grid--block--w-max-content--h-50pct            intrinsic-width-keyword-unparsed
 core--grid--flex-row--w-min-content--h-auto          intrinsic-width-keyword-unparsed
@@ -52,43 +41,11 @@ margin-auto--flex-row--grid                  grid-item-of-flex-laid-out-as-block
 margin-auto--flex-col--grid                  grid-item-of-flex-laid-out-as-block
 gap--flex-row--grid                          grid-item-of-flex-laid-out-as-block
 
-# fit-content-width-of-column-flex-item-is-zero: 5
-core--flex-col--block--w-fit-content--h-120px            fit-content-width-of-column-flex-item-is-zero
-core--flex-col--flex-row--w-fit-content--h-120px         fit-content-width-of-column-flex-item-is-zero
-core--flex-col--flex-col--w-fit-content--h-120px         fit-content-width-of-column-flex-item-is-zero
-core--flex-col--grid--w-fit-content--h-120px             fit-content-width-of-column-flex-item-is-zero
-core--flex-col--inline-block--w-fit-content--h-120px     fit-content-width-of-column-flex-item-is-zero
-
 # inline-block-baseline-of-flex-or-grid-content: 27
-core--inline-block--flex-row--w-auto--h-auto         inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-row--w-200px--h-auto        inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-row--w-min-content--h-auto  inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-row--w-auto--h-50pct        inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-row--w-200px--h-50pct       inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-row--w-max-content--h-50pct inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-row--w-auto--h-120px        inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-row--w-200px--h-120px       inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-auto--h-auto         inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-50pct--h-auto        inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-200px--h-auto        inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-min-content--h-auto  inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-auto--h-50pct        inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-50pct--h-50pct       inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-200px--h-50pct       inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-max-content--h-50pct inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-auto--h-120px        inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-50pct--h-120px       inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-200px--h-120px       inline-block-baseline-of-flex-or-grid-content
 core--inline-block--grid--w-200px--h-auto            inline-block-baseline-of-flex-or-grid-content
 core--inline-block--grid--w-200px--h-120px           inline-block-baseline-of-flex-or-grid-content
-flex-wrap--inline-block--auto-width                  inline-block-baseline-of-flex-or-grid-content
-shrink-to-fit-flex--inline-block--grow               inline-block-baseline-of-flex-or-grid-content
-shrink-to-fit-flex--inline-block--wrap               inline-block-baseline-of-flex-or-grid-content
-shrink-to-fit-flex--inline-block--column             inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-row--w-fit-content--h-120px inline-block-baseline-of-flex-or-grid-content
-core--inline-block--flex-col--w-fit-content--h-120px inline-block-baseline-of-flex-or-grid-content
 
-# grid-max-content-width-no-grid-arm: 12
+# grid-max-content-width-no-grid-arm: 9
 core--inline-block--grid--w-auto--h-auto         grid-max-content-width-no-grid-arm
 core--inline-block--grid--w-50pct--h-auto        grid-max-content-width-no-grid-arm
 core--inline-block--grid--w-min-content--h-auto  grid-max-content-width-no-grid-arm
@@ -97,15 +54,9 @@ core--inline-block--grid--w-50pct--h-50pct       grid-max-content-width-no-grid-
 core--inline-block--grid--w-max-content--h-50pct grid-max-content-width-no-grid-arm
 core--inline-block--grid--w-auto--h-120px        grid-max-content-width-no-grid-arm
 core--inline-block--grid--w-50pct--h-120px       grid-max-content-width-no-grid-arm
-core--abspos--grid--w-auto--h-50pct              grid-max-content-width-no-grid-arm
-core--abspos--grid--w-50pct--h-50pct             grid-max-content-width-no-grid-arm
-core--abspos--grid--w-max-content--h-50pct       grid-max-content-width-no-grid-arm
 core--inline-block--grid--w-fit-content--h-120px grid-max-content-width-no-grid-arm
 
 # flex-item-min-width-is-its-own-width: 20
-core--inline-block--flex-row--w-50pct--h-auto  flex-item-min-width-is-its-own-width
-core--inline-block--flex-row--w-50pct--h-50pct flex-item-min-width-is-its-own-width
-core--inline-block--flex-row--w-50pct--h-120px flex-item-min-width-is-its-own-width
 
 # table-cell-percent-height: 16
 core--table-cell--block--w-auto--h-50pct               table-cell-percent-height
@@ -125,15 +76,11 @@ core--table-cell--inline-block--w-50pct--h-50pct       table-cell-percent-height
 core--table-cell--inline-block--w-200px--h-50pct       table-cell-percent-height
 core--table-cell--inline-block--w-max-content--h-50pct table-cell-percent-height
 
-# grid-auto-rows-not-stretched-to-non-px-height: 10
-core--block--grid--w-auto--h-50pct         grid-auto-rows-not-stretched-to-non-px-height
-core--block--grid--w-50pct--h-50pct        grid-auto-rows-not-stretched-to-non-px-height
-core--block--grid--w-200px--h-50pct        grid-auto-rows-not-stretched-to-non-px-height
+# grid-auto-rows-not-stretched-to-non-px-height: 6
 core--inline-block--grid--w-200px--h-50pct grid-auto-rows-not-stretched-to-non-px-height
 core--grid--grid--w-auto--h-auto           grid-auto-rows-not-stretched-to-non-px-height
 core--grid--grid--w-50pct--h-auto          grid-auto-rows-not-stretched-to-non-px-height
 core--grid--grid--w-200px--h-auto          grid-auto-rows-not-stretched-to-non-px-height
-core--abspos--grid--w-200px--h-50pct       grid-auto-rows-not-stretched-to-non-px-height
 grid-span--grid--auto-rows-auto            grid-auto-rows-not-stretched-to-non-px-height
 gap--grid--grid                            grid-auto-rows-not-stretched-to-non-px-height
 

@@ -6,10 +6,11 @@ fixtures from elsewhere in the macOS tree with include_bytes!/include_str!, for 
     include_bytes!("../../../websuite/js-ladder/01-mdn/32-image-gallery/images/pic4.jpg")
     include_str!("../../../../hiwave-app/src/ui/inspector_rustkit.html")
     include_str!(concat!("../../../fixtures/consent-overlay/", $name))
+    format!("{}/../../fixtures/media/mse/{dir}/{name}", env!("CARGO_MANIFEST_DIR"))   (read at run time)
 
 hiwave-windows does not carry all of those trees, and the ones it carries go stale. This
-script finds every literal include whose target leaves its crate (or, for the concat!
-form, every tracked file in that directory on the macOS commit) and writes it as a raw git
+script finds every literal include whose target leaves its crate (or, for the concat! and
+runtime format!() forms, every tracked file in that directory on the macOS commit) and writes it as a raw git
 blob (no line-ending conversion) from the macOS checkout when it is:
 
   - missing: always copied;
@@ -34,6 +35,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 INCLUDE_FILE = re.compile(r'include_(?:bytes|str)!\(\s*"([^"]+)"')
 # The file name is a macro argument, so the directory is the unit.
+# A runtime path: format!("{}/../../fixtures/media/mse/{dir}/{name}", env!("CARGO_MANIFEST_DIR")). The
+# directory is the literal part up to the first '{', resolved from the crate's own root.
+RUNTIME_DIR = re.compile(r'"\{\}/((?:\.\./)+[^"{}]*/)[^"/]*\{')
 INCLUDE_DIR = re.compile(r'include_(?:bytes|str)!\(\s*concat!\(\s*"([^"]+/)"')
 
 
@@ -61,6 +65,11 @@ def out_of_crate_targets() -> dict[str, Path]:
                     continue  # inside its own crate: copied with the crate
                 rel = target.relative_to(REPO.resolve()).as_posix()
                 out[rel + "/" if is_dir else rel] = src
+        for m in RUNTIME_DIR.finditer(text):
+            target = (crate_root / m.group(1)).resolve()
+            if target.is_relative_to(crate_root) or not target.is_relative_to(REPO.resolve()):
+                continue
+            out[target.relative_to(REPO.resolve()).as_posix() + "/"] = src
     return out
 
 

@@ -358,3 +358,56 @@ fn script_selection_mid_composition_leaves_the_composition_open() {
         assert_eq!(value(&mut engine, id, "i"), "abX", "{act}");
     }
 }
+
+// ---- IME-CARET-ONE-RUN: the candidate window's caret is the drawn caret ----
+
+/// The drawn caret's x in the focused field's last frame: the origin and
+/// the run paint draws (`text_control_run`), summed to the caret.
+fn drawn_caret_x(engine: &Engine, id: EngineViewId) -> f32 {
+    engine.views[&id]
+        .display_list
+        .as_ref()
+        .expect("a frame")
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            rustkit_layout::DisplayCommand::TextInput {
+                rect, value, font_size, text_color, border_width, font_family, font_weight, padding, spacing,
+                focused: true, caret_position: Some(pos), ..
+            } => {
+                let x = rustkit_renderer::text_control_origin_x(*rect, *border_width, *padding);
+                let (_, starts, advances) =
+                    rustkit_renderer::text_control_run(value, *spacing, x, *text_color, *font_size, font_family, *font_weight);
+                Some(x + advances[..starts[*pos]].iter().sum::<f32>())
+            }
+            _ => None,
+        })
+        .expect("a focused field with a caret")
+}
+
+/// The rect `firstRectForCharacterRange:` hands the macOS candidate window
+/// sits at the drawn caret, in a bold field, a letter-spaced one and an
+/// uppercased one where `ß` draws `SS`. It measured the raw value's prefix
+/// with layout's measure: no spacing, no transform, not paint's faces.
+#[test]
+fn the_ime_caret_is_the_drawn_caret() {
+    let mut wrong = Vec::new();
+    for (style, value, caret) in [
+        ("font: 700 16px Arial", "Wide bold WWW mmm text", 17usize),
+        ("font: 16px Arial; letter-spacing: 6px", "oooooooooo", 6),
+        ("font: 16px Arial; text-transform: uppercase", "straße straße", 5),
+    ] {
+        let mut engine = Engine::new_page(EngineConfig::default(), None, Arc::new(AtomicU64::new(0))).expect("engine");
+        let id = engine.create_page_view(Bounds::new(0, 0, 800, 600)).expect("page view");
+        let html = format!(r#"<html><body style="margin:0"><input id="i" value="{value}" style="{style}; width:500px"></body></html>"#);
+        engine.load_html(id, &html).expect("load_html");
+        js(&mut engine, id, &format!("var i = document.getElementById('i'); i.focus(); i.setSelectionRange({caret}, {caret}); 0"));
+        engine.render_view(id).expect("frame");
+        let ime = engine.text_input_state(id).expect("state").caret.expect("an IME caret").x;
+        let drawn = drawn_caret_x(&engine, id);
+        if (ime - drawn).abs() > 0.5 {
+            wrong.push(format!("{style}: IME caret x {ime:.2}, drawn caret x {drawn:.2}"));
+        }
+    }
+    assert!(wrong.is_empty(), "the candidate window is off the caret:\n{}", wrong.join("\n"));
+}

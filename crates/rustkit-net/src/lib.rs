@@ -26,11 +26,13 @@ use url::Url;
 
 pub mod cache;
 pub mod download;
+pub mod encoding;
 pub mod har;
 pub mod intercept;
 pub mod policy;
 pub mod security;
 
+pub use rustkit_http::CookieJar;
 pub use cache::{cache_eligibility, CacheConfig, CacheKey, CacheStats, CachedResponse, Ineligible, MemoryCache, parse_cache_control};
 pub use download::{Download, DownloadEvent, DownloadId, DownloadManager, DownloadState};
 pub use intercept::{BlockReason, InterceptAction, InterceptHandler, RequestInterceptor};
@@ -547,6 +549,22 @@ impl Response {
         String::from_utf8(bytes.to_vec()).map_err(|e| NetError::RequestFailed(e.to_string()))
     }
 
+    /// The body of an HTML document as text, decoded by the HTML encoding
+    /// sniffing algorithm ([`encoding::decode_html`]): BOM, the Content-Type
+    /// charset, a `<meta>` in the first 1024 bytes, then a default. Never
+    /// fails on bytes that are not UTF-8; malformed sequences become U+FFFD,
+    /// as in every browser. Returns the text and the encoding's name.
+    pub async fn html_text(self) -> Result<(String, &'static str), NetError> {
+        let content_type = self
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = self.bytes().await?;
+        let (text, enc) = encoding::decode_html(&bytes, content_type.as_deref());
+        Ok((text, enc.name()))
+    }
+
     /// Get the body as JSON.
     pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, NetError> {
         let bytes = self.bytes().await?;
@@ -594,6 +612,10 @@ pub struct LoaderConfig {
     pub cookies_enabled: bool,
     /// Optional replay proxy URL (test-only, for deterministic HAR replay).
     pub replay_proxy: Option<Url>,
+    /// A cookie jar shared with other loaders (MULTI-VIEW-TABS: every tab's
+    /// engine uses the app's one jar). `None`: the loader keeps a jar of its
+    /// own. Ignored with cookies disabled.
+    pub cookie_jar: Option<Arc<CookieJar>>,
 }
 
 impl Default for LoaderConfig {
@@ -605,6 +627,7 @@ impl Default for LoaderConfig {
             max_redirects: 10,
             cookies_enabled: true,
             replay_proxy: None,
+            cookie_jar: None,
         }
     }
 }
@@ -629,13 +652,16 @@ impl ResourceLoader {
         config: LoaderConfig,
         interceptor: Option<RequestInterceptor>,
     ) -> Result<Self, NetError> {
-        let client = HttpClient::builder()
+        let mut client = HttpClient::builder()
             .user_agent(&config.user_agent)
             .timeout(config.default_timeout)
             .redirect(true, config.max_redirects)
             .cookie_store(config.cookies_enabled)
             .build()
             .map_err(|e| NetError::RequestFailed(e.to_string()))?;
+        if let (true, Some(jar)) = (config.cookies_enabled, config.cookie_jar.as_ref()) {
+            client = client.with_cookies(Some(Arc::clone(jar)));
+        }
 
         if interceptor.is_some() {
             info!("ResourceLoader initialized with request interceptor and cache");
@@ -829,30 +855,8 @@ impl ResourceLoader {
             }
         }
 
-        // If replay_proxy is configured, rewrite outbound socket request to proxy on first entry
-        if let Some(ref proxy) = self.config.replay_proxy {
-            if !request.is_replay_proxied {
-                let mut req = request.clone();
-                req.is_replay_proxied = true;
-                let orig_url_str = req.url.to_string();
-                if let Ok(val) = HeaderValue::try_from(orig_url_str.as_str()) {
-                    req.headers.insert(HeaderName::from_static("x-original-url"), val);
-                }
-                if let Some(host) = req.url.host_str() {
-                    if let Ok(val) = HeaderValue::try_from(host) {
-                        req.headers.insert(HeaderName::from_static("host"), val);
-                    }
-                }
-                let mut proxy_target = proxy.clone();
-                proxy_target.set_path(req.url.path());
-                proxy_target.set_query(req.url.query());
-                req.url = proxy_target;
-                return Box::pin(self.fetch_with(req, client, false)).await;
-            }
-        }
-
         // Apply interception
-        if let Some(interceptor) = &self.interceptor {
+        if let Some(interceptor) = self.interceptor.as_ref().filter(|_| !request.is_replay_proxied) {
             let action = interceptor.read().await.intercept(&request).await;
             match action {
                 InterceptAction::Allow => {}
@@ -876,6 +880,77 @@ impl ResourceLoader {
             }
         }
         
+        // If replay_proxy is configured, send the request to the proxy on first entry. Redirects are
+        // followed here, hop by hop, each through the proxy with its own original URL: the HTTP client
+        // would follow a replayed 301's absolute `Location` straight to the real host, which the
+        // loopback-only address policy refuses (REPLAY-REDIRECT-ABSOLUTE).
+        if let Some(ref proxy) = self.config.replay_proxy {
+            if !request.is_replay_proxied {
+                let follow = client.follows_redirects();
+                let hop_client = client.clone().with_follow_redirects(false);
+                let mut current = request.clone();
+                let mut chain: Vec<(Url, StatusCode)> = Vec::new();
+                loop {
+                    let mut req = current.clone();
+                    req.is_replay_proxied = true;
+                    let orig_url_str = req.url.to_string();
+                    if let Ok(val) = HeaderValue::try_from(orig_url_str.as_str()) {
+                        req.headers.insert(HeaderName::from_static("x-original-url"), val);
+                    }
+                    if let Some(host) = req.url.host_str() {
+                        if let Ok(val) = HeaderValue::try_from(host) {
+                            req.headers.insert(HeaderName::from_static("host"), val);
+                        }
+                    }
+                    let mut proxy_target = proxy.clone();
+                    proxy_target.set_path(req.url.path());
+                    proxy_target.set_query(req.url.query());
+                    req.url = proxy_target;
+                    let mut response = Box::pin(self.fetch_with(req, if follow { &hop_client } else { client }, false)).await?;
+                    let next = if follow && response.status.is_redirection() && chain.len() < self.config.max_redirects {
+                        response
+                            .headers
+                            .get("location")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|loc| current.url.join(loc).ok())
+                    } else {
+                        None
+                    };
+                    match next {
+                        Some(next_url) => {
+                            // Each hop keeps the origin restriction (the WPT harness): before hops were
+                            // followed here, the address policy refused a foreign one (R1 on #1683).
+                            if let Some(interceptor) = &self.interceptor {
+                                if !interceptor.read().await.permits_origin(&next_url) {
+                                    return Err(NetError::Blocked(None));
+                                }
+                            }
+                            chain.push((current.url.clone(), response.status));
+                            // As the HTTP client does: a followed hop is a GET with fresh headers.
+                            current = Request::get(next_url);
+                            current.credentials = request.credentials;
+                            current.id = request.id;
+                        }
+                        None => {
+                            // The response answers the original URL, not the loopback one it travelled to: the
+                            // policy checks that follow (mixed content on module scripts, redirect chains) read it.
+                            response.url = current.url.clone();
+                            if !chain.is_empty() {
+                                response.redirect_chain = chain;
+                            }
+                            return Ok(response);
+                        }
+                    }
+                }
+            }
+        }
+
+        // An unsafe method (a form POST) to a URL makes the cached GET of that URL stale
+        // (RFC 9111 4.4): the page after a submit must not be the one from before it.
+        if !matches!(request.method, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE) {
+            self.cache.remove(&CacheKey::new(&request.url));
+        }
+
         // Check cache for GET requests
         let cache_key = if use_cache && request.method == Method::GET && self.cache.enabled() {
             let key = CacheKey::new(&request.url);
@@ -915,9 +990,10 @@ impl ResourceLoader {
         }
 
         // Referer, as the request's policy allows (never the raw referrer
-        // URL, and never a caller-set header that could say more). Redirects
-        // are safe: rustkit-http follows them with fresh headers, so this
-        // value never reaches a redirect target.
+        // URL, and never a caller-set header that could say more). A GET's redirect
+        // is followed with fresh headers; a request with a body (a form POST) carries
+        // this value along, shortened to the origin across origins (rustkit-http's
+        // `redirect_request`).
         headers.remove(HeaderName::from_static("referer"));
         if let Some(value) = request
             .referrer
@@ -1253,12 +1329,10 @@ mod tests {
     #[test]
     fn test_loader_config_default() {
         let config = LoaderConfig::default();
-        // The default is the honest per-platform HiWave UA (network lane);
-        // pin its invariants rather than one platform's exact string.
-        assert!(config.user_agent.starts_with("Mozilla/5.0 ("));
-        assert!(config.user_agent.contains("HiWave/1.0"));
-        assert!(config.user_agent.contains("RustKit/1.0"));
-        assert!(!config.user_agent.contains("Chrome"), "never Chrome's UA");
+        // The default is HiWave's one network identity (docs/NETWORK_IDENTITY.md).
+        assert_eq!(config.user_agent, rustkit_http::default_user_agent());
+        assert!(config.user_agent.contains(" HiWave/"));
+        assert!(!config.user_agent.contains("605.1.15"), "no Safari claim");
         assert!(config.cookies_enabled);
     }
 
@@ -1422,6 +1496,26 @@ mod data_url_tests {
         assert!(decode_data_url(&huge).is_err(), "over the cap");
     }
 
+    /// MULTI-VIEW-TABS: loaders given one jar keep and send cookies in it; a
+    /// loader given none keeps a jar of its own; with cookies off, no jar.
+    #[test]
+    fn loaders_given_one_jar_share_it() {
+        let jar = Arc::new(CookieJar::new());
+        let config = LoaderConfig { cookie_jar: Some(Arc::clone(&jar)), ..LoaderConfig::default() };
+        let a = ResourceLoader::new(config.clone()).unwrap();
+        let b = ResourceLoader::new(config).unwrap();
+        assert!(Arc::ptr_eq(&a.cookie_jar().unwrap(), &jar));
+        assert!(Arc::ptr_eq(&b.cookie_jar().unwrap(), &jar));
+        let url = Url::parse("https://example.test/").unwrap();
+        a.cookie_jar().unwrap().set(&url, "sid=1; Path=/", rustkit_http::CookieSource::Http);
+        assert!(b.cookie_jar().unwrap().header_for(&url, false).is_some_and(|h| h.contains("sid=1")));
+
+        let own = ResourceLoader::new(LoaderConfig::default()).unwrap();
+        assert!(!Arc::ptr_eq(&own.cookie_jar().unwrap(), &jar), "no jar given: a jar of its own");
+        let off = LoaderConfig { cookies_enabled: false, cookie_jar: Some(jar), ..LoaderConfig::default() };
+        assert!(ResourceLoader::new(off).unwrap().cookie_jar().is_none(), "cookies off: no jar");
+    }
+
     #[test]
     fn the_loader_answers_a_data_url_without_the_network() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -1503,6 +1597,88 @@ mod replay_proxy_tests {
         assert!(policy.permits(&loopback_match), "loopback with proxy port must be allowed");
         assert!(!policy.permits(&loopback_wrong_port), "loopback with different port must be denied");
         assert!(!policy.permits(&non_loopback), "non-loopback address must be denied");
+    }
+
+    /// A stand-in replay server on loopback: answers by the `x-original-url` header, as `tools/replay/server.py` does.
+    async fn stub_replay_proxy() -> (Url, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    let original = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("x-original-url: "))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    log.lock().unwrap().push(original.clone());
+                    let reply = if original == "http://a.test/" || original.ends_with("/redir") {
+                        "HTTP/1.1 301 Moved Permanently\r\nlocation: http://www.a.test/home\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_string()
+                    };
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(), seen)
+    }
+
+    /// REPLAY-REDIRECT-ABSOLUTE: a replayed 301 to an absolute host is followed back through the proxy.
+    #[tokio::test]
+    async fn a_replayed_redirect_to_an_absolute_host_goes_back_through_the_proxy() {
+        let (proxy, seen) = stub_replay_proxy().await;
+        let mut config = LoaderConfig::default();
+        config.replay_proxy = Some(proxy);
+        let loader = ResourceLoader::new(config).unwrap();
+        let response = loader.fetch(Request::get(Url::parse("http://a.test/").unwrap())).await.expect("the hop is replayed");
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.url.as_str(), "http://www.a.test/home");
+        assert_eq!(response.redirect_chain.len(), 1);
+        assert_eq!(*seen.lock().unwrap(), vec!["http://a.test/".to_string(), "http://www.a.test/home".to_string()]);
+    }
+
+    /// R1 on #1683: under an origin restriction (the WPT harness), a replayed redirect to another
+    /// origin is refused at the hop, as the address policy refused it before hops were followed here.
+    #[tokio::test]
+    async fn a_replayed_redirect_out_of_a_restricted_origin_is_blocked_at_the_hop() {
+        let (proxy, seen) = stub_replay_proxy().await;
+        let mut config = LoaderConfig::default();
+        config.replay_proxy = Some(proxy.clone());
+        let mut interceptor = RequestInterceptor::new();
+        // As --wpt: the page is the replay server's own origin, and a redirect leaves it.
+        let page = proxy.join("/redir").unwrap();
+        interceptor.restrict_origin(page.origin());
+        let loader = ResourceLoader::with_interceptor(config, Some(interceptor)).unwrap();
+        let hop = loader.fetch(Request::get(page.clone())).await;
+        assert!(matches!(hop, Err(NetError::Blocked(_))), "{hop:?}");
+        assert_eq!(*seen.lock().unwrap(), vec![page.to_string()], "the foreign hop never reaches the proxy");
+    }
+
+    /// REPLAY-SHIELD: the interceptor judges the original URL, not the loopback one it was rewritten to.
+    #[tokio::test]
+    async fn the_interceptor_still_blocks_by_original_url_under_replay() {
+        let (proxy, seen) = stub_replay_proxy().await;
+        let mut config = LoaderConfig::default();
+        config.replay_proxy = Some(proxy);
+        let mut interceptor = RequestInterceptor::new();
+        interceptor.block(crate::intercept::UrlPattern::prefix("http://tracker.test/"));
+        let loader = ResourceLoader::with_interceptor(config, Some(interceptor)).unwrap();
+        let blocked = loader.fetch(Request::get(Url::parse("http://tracker.test/t.js").unwrap())).await;
+        assert!(matches!(blocked, Err(NetError::Blocked(_))), "{blocked:?}");
+        assert!(seen.lock().unwrap().is_empty(), "a blocked request never reaches the proxy");
+        let allowed = loader.fetch(Request::get(Url::parse("http://fine.test/x").unwrap())).await.expect("allowed");
+        assert_eq!(allowed.status, StatusCode::OK);
+        assert_eq!(allowed.url.as_str(), "http://fine.test/x", "the response names the original URL, not the proxy");
     }
 }
 
@@ -1641,6 +1817,37 @@ mod partial_content_cache_tests {
             let again = loader.fetch(ranged(&url)).await.expect("ranged again");
             assert!(!again.from_cache, "a ranged answer was kept");
             assert_eq!(again.status, http::StatusCode::PARTIAL_CONTENT);
+        });
+    }
+}
+
+/// POST-NAVIGATION R2 (5): a successful unsafe request (POST) to a URL invalidates the cached GET
+/// of it (RFC 9111 4.4), so the page after a submit is not the one from before.
+#[cfg(test)]
+mod unsafe_method_invalidates_cache_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn a_post_drops_the_cached_get_of_its_url() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/page"))
+                .respond_with(ResponseTemplate::new(200).insert_header("cache-control", "max-age=600").set_body_string("before"))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST")).and(path("/page")).respond_with(ResponseTemplate::new(200).set_body_string("done")).mount(&server).await;
+            let loader = ResourceLoader::new(LoaderConfig::default()).unwrap();
+            let url = Url::parse(&format!("{}/page", server.uri())).unwrap();
+            let client = loader.client.clone();
+            loader.fetch_with(Request::get(url.clone()), &client, true).await.expect("first").text().await.unwrap();
+            assert!(loader.fetch_with(Request::get(url.clone()), &client, true).await.expect("second").from_cache, "the premise: a repeat GET is served from the cache");
+            let post = Request::post(url.clone(), bytes::Bytes::from_static(b"a=1"));
+            loader.fetch_with(post, &client, true).await.expect("post");
+            assert!(!loader.fetch_with(Request::get(url.clone()), &client, true).await.expect("after the post").from_cache, "the GET after a POST came from the cache");
         });
     }
 }

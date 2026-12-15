@@ -2,8 +2,10 @@
 // (count, order against DOMContentLoaded and the window's `load`), and
 // `complete`, `naturalWidth`, `naturalHeight`, `currentSrc` read at
 // DOMContentLoaded, at the window's `load`, inside the image's own handlers
-// and 7 s in (past the engine's 5 s timer horizon, which a load runs in
-// virtual time). The cases of the engine's `image_load_event_tests` (E54).
+// and 7 s in (past the engine's old 5 s timer horizon; a `--live-ms` run
+// has had none since TOPLEVEL-CLOCK-REAL, #1637, so the 7 s read is 7 s of
+// real time; logs from before it read 7 s of a load's virtual time). The
+// cases of the engine's `image_load_event_tests` (E54).
 //
 // Everything is served from a loopback server this script starts; each
 // page posts its own report back to it, so the same pages measure the
