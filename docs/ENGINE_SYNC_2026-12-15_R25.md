@@ -30,6 +30,10 @@ the newest). Windows base: develop `95b14145` (refresh #24 merged).
   `linear 0 fraction` and `linear 180 fraction` (301 pixels past the 1-level bar). Hardware rasterisers
   round differently by vendor, so Windows gets one level of slack in `diff()` and `past()` (`gpu_slack`).
   Upstream stays exact. All 16 gradient_bake tests pass (8 failed before).
+- **667**: the hosted runner's first run of this PR (head e8d84979) failed 8 tests: the 7 gradient ones
+  (patch 666 now covers the RTX numbers; the runner's WARP is the next run's evidence) and
+  `scroll_cost_tests::retained_scroll_matches_the_full_list_across_offsets_and_replacement`
+  ("indexed Text at 0 differs"; passes on the RTX). Skips on a software adapter, as 662.
 
 ## Gates (Windows 11, RTX 4090)
 
