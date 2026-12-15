@@ -205,26 +205,31 @@ fn check(label: &str) {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn the_init_segment_alone_paints_nothing() {
     check("init-only");
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn the_first_media_segment_paints_frame_0() {
     check("seg1");
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_seek_paints_the_frame_at_the_new_position() {
     check("seg1-2-seek-1.55");
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_frame_is_contained_in_a_wider_box() {
     check("seg1-contain");
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_frame_covers_a_wider_box() {
     check("seg1-2-seek-1.55-cover");
 }

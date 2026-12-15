@@ -402,6 +402,7 @@ fn a_video_gets_a_player_on_the_host_and_loses_it_with_its_resource() {
 /// reference to the player's frame slot, its last frame leaves the frame store, and no
 /// fetch for the resource stays in flight.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_document_that_goes_away_releases_its_players() {
     let host = FakeHost::new(OnLoad::Ready);
     let mut page = Page::open(

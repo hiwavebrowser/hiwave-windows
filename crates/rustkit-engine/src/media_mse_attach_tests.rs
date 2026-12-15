@@ -197,6 +197,7 @@ fn events(value: &serde_json::Value) -> Vec<String> {
 
 /// M-open: `loadstart`, then `sourceopen`; src and currentSrc are the object URL.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn attaching_opens_the_media_source() {
     let mut page = Page::open();
     let ours = page.case(
@@ -231,6 +232,7 @@ fn attaching_opens_the_media_source() {
 /// `loadeddata` lands is Chrome's decoder pipeline timing (see below), so the element's
 /// events are compared in their own order and the MediaSource's in theirs.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn appends_bring_the_metadata_then_the_data() {
     let mut page = Page::open();
     let ours = page.case(
@@ -285,6 +287,7 @@ fn appends_bring_the_metadata_then_the_data() {
 /// M-close: `load()` with no source detaches it: `abort`, `removesourcebuffer`,
 /// `sourceclose`, `emptied`, `timeupdate`.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_new_load_detaches_and_closes_it() {
     let mut page = Page::open();
     let ours = page.case(

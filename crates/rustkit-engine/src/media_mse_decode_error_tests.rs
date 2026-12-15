@@ -75,6 +75,7 @@ fn from_junk(value: &serde_json::Value) -> Vec<String> {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn junk_slice_data_is_a_decode_error_and_the_source_stays_open() {
     let want = chrome("decode_error");
     let mut page = Page::open();

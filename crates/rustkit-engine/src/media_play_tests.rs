@@ -362,6 +362,7 @@ fn kinds(events: &[String]) -> Vec<String> {
 /// P-events: play after `canplaythrough`, to the end: `play`, `playing`, `timeupdate`s,
 /// then `timeupdate`, `pause`, `ended` at the end, with the promise resolved.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn play_to_the_end_fires_chromes_events() {
     let mut page = Page::open(true);
     page.video("{preload:'auto', muted:true}");
@@ -388,6 +389,7 @@ fn play_to_the_end_fires_chromes_events() {
 /// pause() reads paused at once, fires `timeupdate` then `pause`, and holds the time;
 /// play() again resumes from it.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn pause_and_resume_fire_chromes_events() {
     let mut page = Page::open(true);
     page.video("{preload:'auto', muted:true}");
@@ -414,6 +416,7 @@ fn pause_and_resume_fire_chromes_events() {
 /// `loadstart`), `waiting` until the data is there, then `playing` before
 /// `canplaythrough`.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn play_before_data_waits_then_plays() {
     let mut page = Page::open(true);
     page.video("{preload:'none', muted:true}");
@@ -432,6 +435,7 @@ fn play_before_data_waits_then_plays() {
 /// HAVE_METADATA, then `timeupdate`, `seeked`, `canplay`, `canplaythrough`; the host is
 /// asked to seek to 0.55.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_paused_seek_fires_chromes_events() {
     let mut page = Page::open(true);
     page.video("{preload:'auto', muted:true}");
@@ -451,6 +455,7 @@ fn a_paused_seek_fires_chromes_events() {
 
 /// A seek while playing adds `waiting` after `seeking`, and `playing` after `canplay`.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_seek_while_playing_fires_chromes_events() {
     let mut page = Page::open(true);
     page.video("{preload:'auto', muted:true}");
@@ -469,6 +474,7 @@ fn a_seek_while_playing_fires_chromes_events() {
 
 /// `loop`: the end is a seek to 0 and playing goes on (no `pause`, no `ended`).
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn loop_seeks_to_the_start_and_plays_on() {
     let mut page = Page::open(true);
     page.video("{preload:'auto', muted:true, loop:''}");
@@ -500,6 +506,7 @@ fn loop_seeks_to_the_start_and_plays_on() {
 /// value fires nothing; an out-of-range volume throws IndexSizeError. The host gets the
 /// output volume (0 when muted) and the rate.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn volume_and_rate_fire_chromes_events() {
     let mut page = Page::open(true);
     page.video("{preload:'auto'}");
@@ -542,6 +549,7 @@ fn volume_and_rate_fire_chromes_events() {
 /// P-autoplay: `autoplay` on a muted element plays once the data is there, after
 /// `canplaythrough`.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn muted_autoplay_plays() {
     let mut page = Page::open(true);
     page.video("{preload:'auto', muted:true, autoplay:''}");
@@ -557,6 +565,7 @@ fn muted_autoplay_plays() {
 /// unmuted `play()` with no user activation rejects with NotAllowedError and fires
 /// nothing; after an activation it plays as Chrome does.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn unmuted_play_needs_a_user_activation() {
     let mut page = Page::open(true);
     page.video("{preload:'auto'}");
@@ -615,6 +624,7 @@ fn play_on_a_missing_source_rejects() {
 /// pause() right after play(), before any data: the promise is aborted (AbortError)
 /// and the load still runs to the end (play() asked for the data).
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn pause_aborts_a_pending_play() {
     let mut page = Page::open(true);
     page.video("{preload:'none', muted:true}");
@@ -630,6 +640,7 @@ fn pause_aborts_a_pending_play() {
 
 /// currentTime moves between events while playing (no `timeupdate` needed to read it).
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn current_time_moves_between_events() {
     let mut page = Page::open(true);
     page.video("{preload:'auto', muted:true}");
@@ -651,6 +662,7 @@ fn current_time_moves_between_events() {
 /// With no player host (the default until `media-avf` is on), play() rejects as before
 /// step 4 and nothing fires.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn without_a_host_play_rejects() {
     let mut page = Page::open(false);
     page.video("{preload:'auto', muted:true}");
@@ -669,6 +681,7 @@ fn without_a_host_play_rejects() {
 /// `ratechange`s and sets `playbackRate` back to `defaultPlaybackRate`: `abort`,
 /// `emptied`, `timeupdate`, `ratechange`, then the new load.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn playback_rate_limits_and_the_load_reset_are_chromes() {
     let mut page = Page::open(true);
     page.video("{preload:'auto'}");
@@ -786,6 +799,7 @@ fn removal_aborts_a_pending_play() {
 /// player, bytes and fetches (M1, media_host_tests / media_fetch_tests), so put back it
 /// loads again and seeks to its old position; those load events are left out.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_removed_and_reinserted_element_reads_its_state() {
     let mut page = Page::open(true);
     page.video("{preload:'auto', muted:true}");
@@ -832,6 +846,7 @@ fn a_removed_and_reinserted_element_reads_its_state() {
 /// (`seeking` already true at `durationchange`) before `loadeddata`. Turning
 /// `preload` from none to auto loads on, with no new `loadstart`.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn current_time_before_metadata_is_the_start_position() {
     let mut page = Page::open(true);
     page.video("{preload:'none'}");
@@ -861,6 +876,7 @@ fn current_time_before_metadata_is_the_start_position() {
 /// activation fires `volumechange`, then pauses it (`timeupdate`, `pause`); `muted`
 /// reads false. After an activation it plays on, as the receipt does.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn unmuting_without_activation_pauses() {
     let mut page = Page::open(true);
     page.video("{preload:'auto', muted:true}");
@@ -910,6 +926,7 @@ fn unmuting_without_activation_pauses() {
 /// (6) `timeupdate` comes every ~250 ms of wall time whatever the rate (Chrome 148:
 /// 3 in 900 ms at both 2x and 0.5x), not every 250 ms of media time.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn timeupdate_follows_the_wall_clock() {
     for (rate, key) in [(2.0, "rate2"), (0.5, "rate0.5")] {
         let mut page = Page::open(true);
@@ -938,6 +955,7 @@ fn timeupdate_follows_the_wall_clock() {
 /// policy, with no activation, play() is refused and the host never hears Play (headless
 /// Chrome does not enforce the policy, so only `muted` is Chrome's here).
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn the_muted_attribute_set_by_script_does_not_allow_autoplay() {
     let mut page = Page::open(true);
     page.run(
@@ -966,6 +984,7 @@ fn the_muted_attribute_set_by_script_does_not_allow_autoplay() {
 /// `muted_attr_parsed`); its output stays silent; a clone of a muted-attribute element is
 /// muted, and `defaultMuted = false` leaves `muted` alone.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn removing_the_muted_attribute_while_playing_keeps_it_muted() {
     let mut page = Page::open(true);
     page.run(
@@ -1013,6 +1032,7 @@ fn removing_the_muted_attribute_while_playing_keeps_it_muted() {
 /// #1766 R1 (2) nit: unmuting a playing element with no activation pauses it, and the
 /// host hears Pause before the audible volume, so no command leaves it audible.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn an_unmute_the_policy_refuses_pauses_before_the_volume() {
     let mut page = Page::open(true);
     page.video("{preload:'auto', muted:true}");
@@ -1039,6 +1059,7 @@ fn an_unmute_the_policy_refuses_pauses_before_the_volume() {
 /// #1766 R1 (2) nit: play() on a muted element never inserted loads and plays it, with
 /// Chrome 148's events (`detached_play`), not an AbortError.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_never_inserted_element_plays() {
     let mut page = Page::open(true);
     page.run(

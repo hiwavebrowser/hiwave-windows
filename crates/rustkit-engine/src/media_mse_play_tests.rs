@@ -146,6 +146,7 @@ const PLAY_THROUGH: &str = r#"
 "#;
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn it_plays_through_to_the_end_of_stream() {
     let want = chrome("play_through");
     let mut page = Page::open();
@@ -187,6 +188,7 @@ const PLAY_STARVE: &str = r#"
 "#;
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn it_waits_where_the_buffered_data_ends_and_plays_on_after_an_append() {
     let want = chrome("play_starve");
     let mut page = Page::open();
@@ -228,6 +230,7 @@ const PLAY_PAUSE_FRAME: &str = r#"
 "#;
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_paused_video_shows_the_frame_at_its_position() {
     let want = chrome("play_pause_frame");
     let chrome_t = want["t"].as_f64().unwrap();
@@ -270,6 +273,7 @@ const PLAY_SEEK: &str = r#"
 "#;
 
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_seek_while_playing_plays_on_from_the_target() {
     let want = chrome("play_seek");
     let mut page = Page::open();
@@ -333,6 +337,7 @@ const SEEK: &str = r#"
 /// an infinite duration clamped to the highest buffered end, so only the segment there
 /// completes it).
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: this drives playback or MSE through the media backend, and Windows has none yet (see 661/663)")]
 fn a_seek_completes_once_its_target_is_buffered() {
     let want = chrome("seek");
     let mut page = Page::open();
