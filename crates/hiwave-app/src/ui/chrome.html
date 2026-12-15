@@ -5888,6 +5888,18 @@
                 console.log('[Sidebar] Width set from backend:', clampedWidth);
             },
 
+            // Width and open state together (called from the backend on startup). Upstream
+            // hiwave-macos has it; refresh #25's chrome board fixture calls it.
+            setSidebarState: function(width, open) {
+                hiwaveChrome.setSidebarWidth(width);
+                if (open && !sidebarOpen) {
+                    sidebarOpen = true;
+                    sidebar.classList.remove('collapsed');
+                    syncSidebarLayout();
+                    console.log('[Sidebar] Opened from settings (default_open)');
+                }
+            },
+
             // Render tabs from backend state
             renderTabs: function(tabs) {
                 currentTabs = tabs;

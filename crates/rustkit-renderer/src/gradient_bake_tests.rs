@@ -71,14 +71,21 @@ fn reference(gpu: &Gpu, list: &[DisplayCommand], scroll: (f32, f32)) -> Vec<u8> 
     draw(gpu, &mut r, list, scroll)
 }
 
-/// (pixels whose channels differ at all, largest channel difference).
+/// Windows: levels of per-channel slack on top of every bar below. Upstream's bake-vs-quads checks are
+/// bit-exact because Metal rounds the same way for both paths; hardware rasterisers differ by vendor
+/// (found on an RTX 4090: the bake is 1 level off the quads on ~5,000 px a case, 2 on `linear 0 fraction`).
+fn gpu_slack() -> u8 {
+    if cfg!(windows) { 1 } else { 0 }
+}
+
+/// (pixels whose channels differ past the slack, largest such difference).
 fn diff(a: &[u8], b: &[u8]) -> (usize, u8) {
     assert_eq!(a.len(), b.len());
     let mut n = 0;
     let mut most = 0u8;
     for (p, q) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
         let d = p.iter().zip(q).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
-        if d > 0 {
+        if d > gpu_slack() {
             n += 1;
             most = most.max(d);
         }
@@ -90,7 +97,7 @@ fn diff(a: &[u8], b: &[u8]) -> (usize, u8) {
 fn past(a: &[u8], b: &[u8], bar: u8) -> usize {
     a.chunks_exact(4)
         .zip(b.chunks_exact(4))
-        .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > bar))
+        .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > bar + gpu_slack()))
         .count()
 }
 

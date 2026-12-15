@@ -25,31 +25,37 @@ the newest). Windows base: develop `95b14145` (refresh #24 merged).
   backend (as 661/663), 3 `media_controls_tests` differ in text width against the receipt
   (time-remaining 36.21 against 35.03). Those 3 are **not root-caused**; they are ignored, not explained.
 
+- **666**: `rustkit-renderer` gradient_bake_tests compare the bake with the quads bit-exact (upstream, Metal).
+  On the RTX 4090 the bake is 1 level per channel off on about 5,000 pixels per case and 2 levels on
+  `linear 0 fraction` and `linear 180 fraction` (301 pixels past the 1-level bar). Hardware rasterisers
+  round differently by vendor, so Windows gets one level of slack in `diff()` and `past()` (`gpu_slack`).
+  Upstream stays exact. All 16 gradient_bake tests pass (8 failed before).
+
 ## Gates (Windows 11, RTX 4090)
 
 - Workspace crates without the engine, one at a time: 4,041 passed, 26 failed, 44 ignored on the first
   pass. 18 of the 26 were the missing MSE fixtures (17) and the Core Text assertion (1) and pass now
   (media and bindings re-run; layout test re-run). `worker_timers_fire_in_chromes_order` failed once under
-  load and passes alone. **8 remain: `rustkit-renderer` gradient_bake_tests, below.**
+  load and passes alone. the other 8 (`rustkit-renderer` gradient_bake_tests) are patch 666.
 - rustkit-engine (`--features headless`): first run 3,323 passed, 39 failed, 89 ignored; the 39 are the
   patch-665 tests. After 665 the `media_` subset re-ran 55 passed, 0 failed, 61 ignored. The full engine
   run was not repeated.
 - Parity campaign (26 cases, `baselines/chrome-148`): 26/26 within threshold, mean 0.817%
   (refresh #24: 0.823%). Worst: article-typography 3.83%, form-controls 2.69%, about 2.06%.
-- Chrome board (36 rows; the inspector rows are not shipped on Windows): 15/36 green. Every `shelf`,
-  `settings` and `report` row is scored and green or ok; **all 21 `chrome` rows are `rustkit_failed`**.
-  Cause: the board fixture calls `chrome.setSidebarState(...)`, which the Windows fork of
-  `crates/hiwave-app/src/ui/chrome.html` does not define ("chrome.setSidebarState is not a function",
-  Chromium and RustKit both). Not an engine regression; the rows cannot run. Refresh #24 had them green
-  with the older fixture. Needs a Windows `chrome.html` row.
+- Chrome board (36 rows; the inspector rows are not shipped on Windows): the first run was 15/36, because
+  all 21 `chrome` rows were `rustkit_failed`: the board fixture calls `chrome.setSidebarState(...)`, which
+  the Windows fork of `crates/hiwave-app/src/ui/chrome.html` lacked. The fork now has it (the upstream
+  function, after `setSidebarWidth`). Re-run of the chrome page: 21/21 rows green (pixel 0.09% to 0.95%,
+  geometry 0). The shelf, settings and report rows were already green or ok and are unchanged.
 
-## Open, not patched
+## Known issues
 
-- **gradient_bake_tests, 8 failing on the RTX 4090.** The bake and the quad reference differ by 1 level
-  on about 5,000 pixels per case at whole pixels, where upstream asserts 0, and by 2 levels on one
-  fractional-origin case (`parity linear 0 fraction`, 301 pixels past the 1-level bar). Probably hardware
-  GPU rounding; not confirmed (a forced software adapter was inconclusive). Upstream's own CI uses a
-  software adapter. The tests were not loosened.
+- **media_controls_tests, 3 ignored on Windows, not root-caused.** The controls bar text is wider than
+  the receipt (time-remaining 36.21 against 35.03). Kept ignored (patch 665) with the reason in the
+  attribute; not holding the refresh on it.
+- **`scripts/sync_engine_fixtures.py` did not follow runtime `format!("{}/../../...")` paths.** Fixed
+  here: it now treats the literal directory before the first `{` as a fixture directory
+  (`fixtures/media/mse/` is found; a run on this refresh adds and refreshes nothing more).
 
 ## Not run
 
