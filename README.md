@@ -44,6 +44,10 @@ Modern browsers are designed to keep you browsing. More tabs, more tracking, mor
 
 Unlike browsers that wrap Chromium or WebKit, **HiWave runs on RustKit** — our own browser engine written from scratch in Rust. No Blink, no WebKit, no Gecko. Just under **83,000 lines** of original Rust code across **38 crates**, handling everything from HTML parsing to GPU compositing.
 
+> **Windows today:** the default build does not draw pages with RustKit yet. It uses Microsoft's
+> WebView2 (Chromium) for web pages and for the browser's own UI. The RustKit build on Windows is
+> `native-win32` (see [Run Modes](#run-modes)); it is experimental, and it is the one we intend to ship.
+
 Why build our own engine?
 - **Full control** — We can innovate on features other browsers can't touch
 - **Memory safety** — Rust prevents entire classes of security vulnerabilities
@@ -54,15 +58,13 @@ Why build our own engine?
 
 ## Engine Status — Windows
 
-*Measured on `master`, 2026-07-30. Numbers come from CI, not from hand-editing
-this file — see [How these numbers are produced](#how-these-numbers-are-produced).*
-
 | | |
 |---|---|
-| Build | **passing** (`cargo build --workspace`, 0 errors) |
-| Tests | **869 passing**, 0 failing, 5 ignored |
-| Rust source | ~82,900 lines across 38 crates |
-| Visual parity vs Chrome | **not measured on Windows** — see below |
+| Visual parity vs Chrome | **26 / 26** fixed test pages within threshold, mean difference **0.82%** (develop `52402dd5`, 2026-12-21, Chrome for Testing 148, measured on a Windows PC with a GPU) |
+| Real websites in the RustKit app | **not measured on Windows yet** |
+| Engine source | synced from hiwave-macos; each sync and its test results are in `docs/ENGINE_SYNC_*.md` |
+
+The parity number covers fixed test pages only. It says nothing about how a live site looks or works.
 
 ### What landed recently
 
@@ -85,10 +87,9 @@ line-diff copies:
 
 ### Known gaps — stated, not hidden
 
-- **No visual-parity number for Windows.** The parity harness needs a real GPU
-  adapter; run headless on a machine without one it reports a confident-looking
-  100% diff that measures the runner rather than the renderer. Rather than
-  publish that, this row stays empty until a GPU-capable runner exists.
+- **No visual-parity number from CI.** The parity harness needs a real GPU adapter, which the
+  hosted runner lacks, so the number above comes from a nightly run on a Windows PC.
+- **No audio or video playback in the RustKit build.** There is no Windows media backend yet.
 - **Gradients** use a Windows-local representation that differs from the macOS
   tree; unifying them is deferred until the renderer work so representation and
   consumer move together.
@@ -106,7 +107,7 @@ which builds the workspace, runs the full test suite, attributes results
 per crate, and flags any crate compiling green while executing **zero** tests.
 Each run on `master` appends a row to `metrics/history.csv` on the
 [`metrics-history`](https://github.com/hiwavebrowser/hiwave-windows/tree/metrics-history)
-branch, so the figures above are auditable rather than asserted.
+branch, so build and test figures are auditable rather than asserted.
 
 Deliberately **not** collected: the visual-parity diff, for the reason above. The
 metrics JSON records that omission explicitly instead of defaulting it to a
@@ -151,14 +152,8 @@ Power users rejoice. Everything is accessible via keyboard:
 
 ### Latest Release
 
-| Platform | Download |
-|----------|----------|
-| Windows (x64) | [hiwave-windows-x64.zip](#) |
-| macOS (Intel) | [hiwave-macos-intel.dmg](#) |
-| macOS (Apple Silicon) | [hiwave-macos-arm64.dmg](#) |
-| Linux (x64) | [hiwave-linux-x64.AppImage](#) |
-
-> **Note:** HiWave is currently in alpha. Expect some rough edges!
+There is no current Windows download yet; build from source below. The
+[releases page](https://github.com/hiwavebrowser/hiwave-windows/releases) has an early alpha from January 2026.
 
 ### Build from Source
 
@@ -169,70 +164,23 @@ Power users rejoice. Everything is accessible via keyboard:
 git clone https://github.com/hiwavebrowser/hiwave-windows.git
 cd hiwave-windows
 
-# Build with RustKit engine (default)
-cargo build --release -p hiwave-app
+# RustKit build (experimental)
+cargo run --release -p hiwave-app --no-default-features --features native-win32
 
-# Run
+# Default build (WebView2 draws the pages)
 cargo run --release -p hiwave-app
 ```
-
-> **Note:** RustKit is our custom Rust-native browser engine rendering all web content.
 
 ### Run Modes
 
-HiWave supports multiple rendering modes on Windows:
+| Mode | Command | What draws web pages | What draws the browser UI |
+|------|---------|----------------------|---------------------------|
+| **Native Win32** (experimental) | `.\scripts\run-native-win32.ps1` | RustKit | RustKit |
+| **Hybrid** (default for now) | `.\scripts\run-rustkit.ps1` | WebView2 | WebView2 |
+| **WebView2 fallback** | `.\scripts\run-webview2.ps1` | WebView2 | WebView2 |
 
-| Mode | Command | Description |
-|------|---------|-------------|
-| **RustKit Hybrid** (default) | `cargo run --release` or `.\scripts\run-rustkit.ps1` | RustKit for content, WebView2 for chrome UI |
-| **WebView2 Fallback** | `.\scripts\run-webview2.ps1` | System WebView2 for all rendering |
-| **Native Win32** (experimental) | `.\scripts\run-native-win32.ps1` | 100% RustKit (work in progress) |
-
-#### RustKit Hybrid Mode (Default) ⭐
-```powershell
-# Using convenience script
-.\scripts\run-rustkit.ps1
-
-# Or directly with cargo
-cargo run --release -p hiwave-app
-cargo run -p hiwave-app --no-default-features --features rustkit
-```
-
-Hybrid mode uses **RustKit for all web content**, WebView2 only for browser chrome:
-- ✅ **All websites rendered by RustKit** - Wikipedia, Twitter, YouTube, etc.
-- ✅ Engine-level ad/tracker blocking via Brave's adblock-rust
-- ✅ Memory-safe Rust rendering pipeline
-- 🎨 Browser chrome (tabs, address bar) uses WebView2 for stability
-- ⚡ Best balance of performance and compatibility
-
-**This is what the demo video shows!**
-
-#### WebView2 Fallback Mode
-```powershell
-.\scripts\run-webview2.ps1
-
-# Or directly with cargo
-cargo run -p hiwave-app --no-default-features --features webview-fallback
-```
-
-WebView2 fallback uses Microsoft Edge WebView2 for all rendering:
-- ✅ Maximum web compatibility
-- 🔍 Useful for debugging RustKit-specific issues
-- 🌐 Full Chromium rendering support
-
-#### Native Win32 Mode (Experimental)
-```powershell
-.\scripts\run-native-win32.ps1
-
-# Or directly with cargo
-cargo run -p hiwave-app --no-default-features --features native-win32
-```
-
-**Status:** Work in progress. This mode aims to use RustKit for everything (chrome UI + content):
-- 🚧 Currently being developed
-- 🚀 Will use 100% Rust rendering when complete
-- 🔧 No wry/tao/WebView2 dependencies
-- ⚡ Fastest startup and lowest memory when done
+The hybrid build links the RustKit crates but does not draw pages with them. The native build is the
+Windows product; the two WebView2 builds will be retired once it is ready.
 
 **Want to help?** See [NATIVE-WIN32-IMPLEMENTATION.md](NATIVE-WIN32-IMPLEMENTATION.md) for details.
 
