@@ -247,6 +247,7 @@ fn media_is_fetched_by_range() {
 /// own destination, `no-cors`, `Accept: */*` and an identity `Accept-Encoding`, so a byte
 /// range is a range of the resource itself.
 #[test]
+#[cfg_attr(windows, ignore = "Windows media backend row: MEDIA-AVF plays media through AVFoundation (macOS only); Windows has no backend yet")]
 fn media_fetches_carry_chrome_148s_media_metadata() {
     let server = serve_media(vec![
         (
