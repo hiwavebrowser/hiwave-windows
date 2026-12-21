@@ -74,6 +74,43 @@ def capture_args_for(html_path: str) -> List[str]:
     return []
 
 
+def expects_panel_edits(html_path: str) -> bool:
+    """Whether a registry case asks the capture to report scroll-panel edits (`expect_panel_edits`).
+
+    PANEL-COVERAGE: a page that scrolls an overflow panel only tests the engine's panel-edit path if
+    the engine took that path. A case that sets this is refused when the capture reports none.
+    """
+    for c in CASE_REGISTRY["cases"].values():
+        if c["html"] == html_path:
+            return bool(c.get("expect_panel_edits", False))
+    return False
+
+
+def panel_edits_problem(html_path: str, stdout: str) -> Optional[str]:
+    """The refusal for a case that expects panel edits and did not get any, else None.
+
+    Reads `panel_edits` from the capture's JSON result (the last line of its stdout that is an
+    object). Absent counts as not measured, which is a refusal too: a capture that did not say is not
+    one that took the path.
+    """
+    if not expects_panel_edits(html_path):
+        return None
+    edits = None
+    for line in reversed((stdout or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                edits = json.loads(line).get("panel_edits")
+            except ValueError:
+                edits = None
+            break
+    if not isinstance(edits, int) or isinstance(edits, bool):
+        return "PANEL: the capture did not report panel_edits, so the case did not test the panel-edit path"
+    if edits < 1:
+        return f"PANEL: panel_edits={edits}, expected at least 1: the page's scroll did not take the panel-edit path"
+    return None
+
+
 def _cases_for_scope(scope: str) -> List[Tuple[str, str, int, int]]:
     return [
         (cid, c["html"], c["width"], c["height"])
@@ -85,6 +122,7 @@ def _cases_for_scope(scope: str) -> List[Tuple[str, str, int, int]]:
 BUILTINS = _cases_for_scope("builtins")
 WEBSUITE = _cases_for_scope("websuite")
 MICRO_TESTS = _cases_for_scope("micro")
+COVERAGE = _cases_for_scope("coverage")
 
 # Iterations required before a stability verdict means anything — finish-line
 # condition 3, "stable across 3 iterations" (plan §2, §3.3).
@@ -105,13 +143,13 @@ VIEWPORTS = [
 
 # Thresholds by component type.
 #
-# T6 THRESHOLD COLLAPSE (Pete-locked, 2026-07-11, per the test-fidelity
+# T6 THRESHOLD COLLAPSE (owner-locked, 2026-07-11, per the test-fidelity
 # hardening plan): the sticky (25) and text (20) specials are GONE — both
 # were free-pass zones that absorbed real wrongness ("a page can be
 # visibly wrong and still pass"). Everything now caps at t15; categories
 # already tighter than 15 stay tight. Cases this flips to failing carry
 # known_fail in cases/registry.json (gate ceiling only) until actually
-# fixed. Per the hardening banlist: no threshold moves without Pete.
+# fixed. Per the hardening banlist: no threshold moves without the owner.
 THRESHOLDS = {
     "layout_structure": 5,
     "solid_backgrounds": 8,
@@ -132,6 +170,9 @@ GATE_SCOPE_CAPS = {
     "micro": 8.0,
     "websuite": 15.0,
     "holdout": 15.0,
+    # PANEL-COVERAGE: a page that exists to exercise one engine path. Scored by the pixel gate at the
+    # micro cap; not one of the 26 finish-line cases (NON_GATING_SCOPES in the two oracle gates).
+    "coverage": 8.0,
 }
 
 # Blank frame detection threshold (>99.9% background = blank)
@@ -261,6 +302,8 @@ def get_case_type(case_id: str) -> str:
         return "builtins"
     if any(c[0] == case_id for c in MICRO_TESTS):
         return "micro"
+    if any(c[0] == case_id for c in COVERAGE):
+        return "coverage"
     return "websuite"
 
 
@@ -273,6 +316,8 @@ def get_all_cases() -> Dict[str, Tuple[str, str, int, int, str]]:
         result[c[0]] = (c[0], c[1], c[2], c[3], "websuite")
     for c in MICRO_TESTS:
         result[c[0]] = (c[0], c[1], c[2], c[3], "micro")
+    for c in COVERAGE:
+        result[c[0]] = (c[0], c[1], c[2], c[3], "coverage")
     return result
 
 
@@ -476,6 +521,9 @@ def run_rustkit_capture(
         elapsed_ms = int((time.time() - start) * 1000)
         
         if result.returncode == 0 and frame_output.exists():
+            problem = panel_edits_problem(html_path, result.stdout)
+            if problem:
+                return {"success": False, "error": problem, "elapsed_ms": elapsed_ms}
             return {"success": True, "elapsed_ms": elapsed_ms}
         else:
             err = result.stderr[:300] if result.stderr else "No frame output"

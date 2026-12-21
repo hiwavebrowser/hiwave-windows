@@ -528,22 +528,25 @@ impl ByteCompiler<'_> {
             let func_span = function.linear_span();
             let spanned_source_text = SpannedSourceText::new(self.source_text(), func_span);
 
-            let code = FunctionCompiler::new(spanned_source_text)
+            let fc = FunctionCompiler::new(spanned_source_text)
                 .name(name.sym().to_js_string(self.interner()))
                 .generator(generator)
                 .r#async(r#async)
                 .strict(self.strict())
                 .in_with(self.in_with)
-                .source_path(self.source_path.clone())
-                .compile(
-                    parameters,
-                    body,
-                    self.variable_scope.clone(),
-                    self.lexical_scope.clone(),
-                    &scopes,
-                    contains_direct_eval,
-                    self.interner,
-                );
+                .script_strict(self.script_strict)
+                .source_path(self.source_path.clone());
+            // HIWAVE PATCH (lazy-reparse): a global function declaration can be a stub like any other function.
+            let code = self.compile_or_stub(
+                fc,
+                parameters,
+                body,
+                &scopes,
+                contains_direct_eval,
+                !generator && !r#async,
+                super::LazyShape::Function { named: false },
+            );
+            // END HIWAVE PATCH
 
             // Ensures global functions are printed when generating the global flowgraph.
             let name_index = self.get_or_insert_name(name.sym());

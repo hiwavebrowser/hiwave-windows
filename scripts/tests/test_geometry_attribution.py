@@ -34,6 +34,8 @@ from geometry_attribution import (  # noqa: E402
 import geometry_attribution  # noqa: E402
 import layout_oracle_gate  # noqa: E402
 
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
 
 def rect(x=0.0, y=0.0, width=10.0, height=10.0):
     return {"x": x, "y": y, "width": width, "height": height}
@@ -284,7 +286,8 @@ def test_the_holdout_scope_is_excluded_by_default():
         gating = run_attribution(Path(empty))
         with_holdout = run_attribution(Path(empty), include_non_gating=True)
     assert gating["summary"]["total_cases"] == 26
-    assert with_holdout["summary"]["total_cases"] == 35
+    # Every registry case: the 26 gating, the 9 holdout, and the coverage page (not in the 26).
+    assert with_holdout["summary"]["total_cases"] == len(json.load(open(REPO_ROOT / "cases" / "registry.json", encoding="utf-8"))["cases"])
 
 
 def test_an_unmeasured_case_reports_a_reason_rather_than_a_zero():

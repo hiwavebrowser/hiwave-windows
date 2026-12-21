@@ -7,10 +7,10 @@ an open row, not a verdict.
 
 Remove each hunk when Windows has a media backend / the controls width is root-caused.
 
-diff --git a/crates/rustkit-engine/src/media_controls_tests.rs b/crates/rustkit-engine/src/media_controls_tests.rs
+diff --git a/crates/rustkit-engine/src/tests/media_controls_tests.rs b/crates/rustkit-engine/src/tests/media_controls_tests.rs
 index c3b8cf3e..5b92ae1d 100644
---- a/crates/rustkit-engine/src/media_controls_tests.rs
-+++ b/crates/rustkit-engine/src/media_controls_tests.rs
+--- a/crates/rustkit-engine/src/tests/media_controls_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_controls_tests.rs
 @@ -200,12 +200,14 @@ fn an_empty_video_150_wide_drops_the_parts_chrome_drops() {
  
  /// The audio bar: a 300x54 rounded panel.
@@ -34,10 +34,10 @@ index c3b8cf3e..5b92ae1d 100644
  fn the_parts_chrome_keeps_at_each_width() {
      let receipt = receipt();
      let mut failures = Vec::new();
-diff --git a/crates/rustkit-engine/src/media_host_tests.rs b/crates/rustkit-engine/src/media_host_tests.rs
+diff --git a/crates/rustkit-engine/src/tests/media_host_tests.rs b/crates/rustkit-engine/src/tests/media_host_tests.rs
 index 66539885..9b97aafa 100644
---- a/crates/rustkit-engine/src/media_host_tests.rs
-+++ b/crates/rustkit-engine/src/media_host_tests.rs
+--- a/crates/rustkit-engine/src/tests/media_host_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_host_tests.rs
 @@ -402,6 +402,7 @@ fn a_video_gets_a_player_on_the_host_and_loses_it_with_its_resource() {
  /// reference to the player's frame slot, its last frame leaves the frame store, and no
  /// fetch for the resource stays in flight.
@@ -46,10 +46,10 @@ index 66539885..9b97aafa 100644
  fn a_document_that_goes_away_releases_its_players() {
      let host = FakeHost::new(OnLoad::Ready);
      let mut page = Page::open(
-diff --git a/crates/rustkit-engine/src/media_mse_attach_tests.rs b/crates/rustkit-engine/src/media_mse_attach_tests.rs
+diff --git a/crates/rustkit-engine/src/tests/media_mse_attach_tests.rs b/crates/rustkit-engine/src/tests/media_mse_attach_tests.rs
 index 17764966..96fb7b2e 100644
---- a/crates/rustkit-engine/src/media_mse_attach_tests.rs
-+++ b/crates/rustkit-engine/src/media_mse_attach_tests.rs
+--- a/crates/rustkit-engine/src/tests/media_mse_attach_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_mse_attach_tests.rs
 @@ -197,6 +197,7 @@ fn events(value: &serde_json::Value) -> Vec<String> {
  
  /// M-open: `loadstart`, then `sourceopen`; src and currentSrc are the object URL.
@@ -74,10 +74,10 @@ index 17764966..96fb7b2e 100644
  fn a_new_load_detaches_and_closes_it() {
      let mut page = Page::open();
      let ours = page.case(
-diff --git a/crates/rustkit-engine/src/media_mse_decode_error_tests.rs b/crates/rustkit-engine/src/media_mse_decode_error_tests.rs
+diff --git a/crates/rustkit-engine/src/tests/media_mse_decode_error_tests.rs b/crates/rustkit-engine/src/tests/media_mse_decode_error_tests.rs
 index e6ed6dc2..6033f80b 100644
---- a/crates/rustkit-engine/src/media_mse_decode_error_tests.rs
-+++ b/crates/rustkit-engine/src/media_mse_decode_error_tests.rs
+--- a/crates/rustkit-engine/src/tests/media_mse_decode_error_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_mse_decode_error_tests.rs
 @@ -75,6 +75,7 @@ fn from_junk(value: &serde_json::Value) -> Vec<String> {
  }
  
@@ -86,10 +86,10 @@ index e6ed6dc2..6033f80b 100644
  fn junk_slice_data_is_a_decode_error_and_the_source_stays_open() {
      let want = chrome("decode_error");
      let mut page = Page::open();
-diff --git a/crates/rustkit-engine/src/media_mse_frame_tests.rs b/crates/rustkit-engine/src/media_mse_frame_tests.rs
+diff --git a/crates/rustkit-engine/src/tests/media_mse_frame_tests.rs b/crates/rustkit-engine/src/tests/media_mse_frame_tests.rs
 index 83aa0f38..75aa5db4 100644
---- a/crates/rustkit-engine/src/media_mse_frame_tests.rs
-+++ b/crates/rustkit-engine/src/media_mse_frame_tests.rs
+--- a/crates/rustkit-engine/src/tests/media_mse_frame_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_mse_frame_tests.rs
 @@ -205,26 +205,31 @@ fn check(label: &str) {
  }
  
@@ -122,10 +122,10 @@ index 83aa0f38..75aa5db4 100644
  fn a_frame_covers_a_wider_box() {
      check("seg1-2-seek-1.55-cover");
  }
-diff --git a/crates/rustkit-engine/src/media_mse_play_tests.rs b/crates/rustkit-engine/src/media_mse_play_tests.rs
+diff --git a/crates/rustkit-engine/src/tests/media_mse_play_tests.rs b/crates/rustkit-engine/src/tests/media_mse_play_tests.rs
 index 7cf2624b..1f65e5a3 100644
---- a/crates/rustkit-engine/src/media_mse_play_tests.rs
-+++ b/crates/rustkit-engine/src/media_mse_play_tests.rs
+--- a/crates/rustkit-engine/src/tests/media_mse_play_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_mse_play_tests.rs
 @@ -146,6 +146,7 @@ const PLAY_THROUGH: &str = r#"
  "#;
  
@@ -166,10 +166,10 @@ index 7cf2624b..1f65e5a3 100644
  fn a_seek_completes_once_its_target_is_buffered() {
      let want = chrome("seek");
      let mut page = Page::open();
-diff --git a/crates/rustkit-engine/src/media_play_tests.rs b/crates/rustkit-engine/src/media_play_tests.rs
+diff --git a/crates/rustkit-engine/src/tests/media_play_tests.rs b/crates/rustkit-engine/src/tests/media_play_tests.rs
 index 548c1dfa..b5f22e7a 100644
---- a/crates/rustkit-engine/src/media_play_tests.rs
-+++ b/crates/rustkit-engine/src/media_play_tests.rs
+--- a/crates/rustkit-engine/src/tests/media_play_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_play_tests.rs
 @@ -362,6 +362,7 @@ fn kinds(events: &[String]) -> Vec<String> {
  /// P-events: play after `canplaythrough`, to the end: `play`, `playing`, `timeupdate`s,
  /// then `timeupdate`, `pause`, `ended` at the end, with the promise resolved.

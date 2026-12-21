@@ -30,6 +30,9 @@ pub(crate) enum JumpRecordAction {
     /// Places [`crate::vm::opcode::Opcode::PopEnvironment`] opcodes, `count` times.
     PopEnvironments { count: u32 },
 
+    /// HIWAVE PATCH (using-runtime): dispose `count` `using` stacks, innermost first.
+    DisposeScopes { count: u32 },
+
     /// Closes the an iterator.
     CloseIterator { r#async: bool },
 
@@ -110,6 +113,11 @@ impl JumpRecord {
                 JumpRecordAction::PopEnvironments { count } => {
                     for _ in 0..count {
                         compiler.bytecode.emit_pop_environment();
+                    }
+                }
+                JumpRecordAction::DisposeScopes { count } => {
+                    for _ in 0..count {
+                        compiler.bytecode.emit_dispose_scope();
                     }
                 }
                 JumpRecordAction::HandleFinally {
@@ -228,6 +236,8 @@ pub(crate) struct JumpControlInfo {
     pub(crate) flags: JumpControlInfoFlags,
     pub(crate) jumps: Vec<JumpRecord>,
     current_open_environments_count: u32,
+    // HIWAVE PATCH (using-runtime)
+    pub(crate) current_open_dispose_scopes: u32,
     pub(crate) finally_throw: Option<(u32, u32)>,
 }
 
@@ -266,6 +276,7 @@ impl JumpControlInfo {
             flags: JumpControlInfoFlags::default(),
             jumps: Vec::new(),
             current_open_environments_count,
+            current_open_dispose_scopes: 0,
             finally_throw: None,
         }
     }
@@ -392,6 +403,9 @@ impl ByteCompiler<'_> {
             info.flags |= last.flags & JumpControlInfoFlags::USE_EXPR;
         }
 
+        // HIWAVE PATCH (using-runtime)
+        info.current_open_dispose_scopes = self.current_open_dispose_scopes;
+
         self.jump_info.push(info);
     }
 
@@ -408,6 +422,7 @@ impl ByteCompiler<'_> {
             start: start_address,
             end: Self::DUMMY_ADDRESS,
             environment_count,
+            dispose_count: self.current_open_dispose_scopes, // HIWAVE PATCH (using-runtime)
             stop_finally: None, // HIWAVE PATCH (stop finally)
         });
 
@@ -649,5 +664,15 @@ impl ByteCompiler<'_> {
         }
 
         self.current_open_environments_count - current.current_open_environments_count
+    }
+
+    /// HIWAVE PATCH (using-runtime): disposal stacks opened since jump-info entry `index`.
+    pub(crate) fn jump_info_open_dispose_count(&self, index: usize) -> u32 {
+        let current = &self.jump_info[index];
+        if let Some(next) = self.jump_info.get(index + 1) {
+            return next.current_open_dispose_scopes - current.current_open_dispose_scopes;
+        }
+
+        self.current_open_dispose_scopes - current.current_open_dispose_scopes
     }
 }

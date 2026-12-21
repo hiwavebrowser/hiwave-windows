@@ -1,0 +1,14 @@
+{
+  "from_base64_basic": "72,101,108,108,111|72,101,108,108,111|72,101,108,108,111|",
+  "from_base64_alphabet": "251,255,191|SyntaxError|SyntaxError|251,255,191",
+  "from_base64_last_chunk": "SyntaxError|SyntaxError|72,101,108,108,111|72,101,108|72,101,108,108,111|SyntaxError|SyntaxError",
+  "from_base64_padding_errors": "SyntaxError|72|SyntaxError|SyntaxError|72|SyntaxError",
+  "from_base64_bad_arguments": "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError",
+  "from_hex": "202,254|202,254||SyntaxError|SyntaxError|SyntaxError|TypeError",
+  "to_base64_and_to_hex": "SGVsbG8=|+//+|-__-|SGU|SGU=||cafe0001||TypeError|TypeError",
+  "to_methods_reject_other_receivers": "TypeError|TypeError|TypeError|undefined|function|undefined",
+  "set_from_base64": "4,3:72,101,108,0|8,5:72,101,108,108,111,0,0,0|4,3:72,101,108|read,written|true",
+  "set_from_base64_errors": "SyntaxError:72,101,108,0,0,0|SyntaxError:72,101,108,0,0,0|4,3:72,101,108,0,0,0|TypeError|TypeError",
+  "set_from_hex": "4,2:202,254|4,2:202,254,0,0|SyntaxError:202,0,0,0|SyntaxError:0,0,0,0|TypeError",
+  "method_shapes": "1|1|0|0|1|1|toBase64|0|0|false"
+}

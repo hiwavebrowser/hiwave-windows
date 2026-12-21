@@ -73,11 +73,23 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-ENGINE_SOURCE = REPO_ROOT / "crates" / "rustkit-engine" / "src" / "lib.rs"
+ENGINE_SRC_DIR = REPO_ROOT / "crates" / "rustkit-engine" / "src"
+ENGINE_SOURCE = ENGINE_SRC_DIR / "lib.rs"
 LEDGER_PATH = REPO_ROOT / "cases" / "declaration_gaps.json"
+
+
+def read_engine_source() -> str:
+    """Read all top-level rustkit-engine production `.rs` files (ordered with `style_apply.rs` first when present)."""
+    files = sorted(ENGINE_SRC_DIR.glob("*.rs"))
+    # Prefer style_apply.rs first so `extract_fn_body` lands directly on the style dispatcher.
+    files.sort(key=lambda p: (0 if p.name == "style_apply.rs" else 1, p.name))
+    return "\n".join(p.read_text(encoding="utf-8") for p in files)
 REGISTRY_PATH = REPO_ROOT / "cases" / "registry.json"
 
 APPLY_FN = "fn apply_style_property"
+# The match moved into the weighted variant (#1902); the plain function is now a
+# thin wrapper. Read the weighted body when it exists.
+APPLY_FN_WEIGHTED = "fn apply_style_property_with_weight"
 
 # The spine: properties whose arms cannot plausibly be missing from a working
 # engine. If the extractor returns a set without these it has not read the
@@ -195,7 +207,9 @@ def handled_properties(source: str) -> Set[str]:
     "center") are excluded by requiring the arm to sit at the match's own
     indentation, which is 8 to 12 columns in this file.
     """
-    body = extract_fn_body(source, APPLY_FN)
+    body = extract_fn_body(
+        source, APPLY_FN_WEIGHTED if APPLY_FN_WEIGHTED in source else APPLY_FN
+    )
     arms = re.findall(r'\n\s{8,12}((?:"[A-Za-z-]+"\s*\|\s*)*"[A-Za-z-]+")\s*=>', body)
     props: Set[str] = set()
     for arm in arms:
@@ -248,13 +262,21 @@ def declarations_in_html(html: str) -> List[str]:
     return names
 
 
+def _non_gating_scopes() -> frozenset:
+    """The scopes outside the 26 finish-line cases: Gate A's own rule, read, not re-listed here."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from layout_oracle_gate import NON_GATING_SCOPES  # noqa: E402
+
+    return NON_GATING_SCOPES
+
+
 def load_registry(include_holdout: bool) -> List[Tuple[str, Dict[str, Any]]]:
     with open(REGISTRY_PATH, encoding="utf-8") as handle:
         cases = json.load(handle)["cases"]
     return [
         (case_id, case)
         for case_id, case in sorted(cases.items())
-        if include_holdout or case["scope"] != "holdout"
+        if include_holdout or case["scope"] not in _non_gating_scopes()
     ]
 
 
@@ -483,7 +505,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         report = run_census(
-            ENGINE_SOURCE.read_text(encoding="utf-8"),
+            read_engine_source(),
             load_registry(args.include_holdout),
             load_ledger(),
         )

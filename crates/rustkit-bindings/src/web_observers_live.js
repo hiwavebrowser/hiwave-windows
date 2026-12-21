@@ -59,8 +59,12 @@
             tick();
         }, 0);
     }
-    function track(o) { if (observers.indexOf(o) < 0) observers.push(o); }
+    // Moves whenever a target set does, so the tick that skips an unchanged page (`tick`) reads a
+    // new target once.
+    var targetsVersion = 0;
+    function track(o) { targetsVersion++; if (observers.indexOf(o) < 0) observers.push(o); }
     function untrackIfEmpty(o) {
+        targetsVersion++;
         if (!o._targets.length) { var i = observers.indexOf(o); if (i >= 0) observers.splice(i, 1); }
     }
 
@@ -259,8 +263,16 @@
     // (`__rk.pendingFrameRound`) and the next tick delivers it (#1361 R1).
     __rk.resizeHeld = function () { return resizeWait >= 0; };
     var ticking = false;
-    function tick() {
+    var lastKey = null, lastTargets = -1;
+    // `key` is what the engine says the tick reads (layout, scroll, sizes): the same key as the
+    // last tick's, the same targets and no resize held for a frame means the same readings, so
+    // none are taken (OBSERVER-TICK-SKIP). Without a key every tick reads.
+    function tick(key) {
         if (ticking) return 0;
+        if (typeof key === 'string' && key === lastKey && lastTargets === targetsVersion && resizeWait < 0) {
+            return observers.length;
+        }
+        var seen = targetsVersion;   // a callback that observes more is read by the next tick
         ticking = true;
         try {
             // A callback can observe more or change layout-independent state;
@@ -279,6 +291,8 @@
                 var entries = o._queue.splice(0, o._queue.length);
                 try { o._cb.call(o, entries, o); } catch (e) { report(e); }
             });
+            lastKey = typeof key === 'string' ? key : null;
+            lastTargets = seen;
         } finally {
             ticking = false;
         }

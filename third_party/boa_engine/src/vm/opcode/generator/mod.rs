@@ -137,10 +137,10 @@ impl AsyncGeneratorClose {
         // i. If result is a return completion, set result to NormalCompletion(result.[[Value]]).
         let return_value = context.vm.take_return_value();
 
+        // HIWAVE PATCH (using-runtime): taking the pending throw also clears its owning frame.
         let result = context
             .vm
-            .pending_exception
-            .take()
+            .take_pending_exception()
             .map_or(Ok(return_value), Err);
 
         drop(r#gen);

@@ -27,6 +27,7 @@ use crate::{
 };
 use boa_gc::{Finalize, Trace};
 
+mod base64;
 mod builtin;
 mod element;
 pub(crate) mod object;
@@ -52,7 +53,7 @@ impl<T: TypedArrayMarker> IntrinsicObject for T {
             .name(js_string!("get [Symbol.species]"))
             .build();
 
-        BuiltInBuilder::from_standard_constructor::<Self>(realm)
+        let builder = BuiltInBuilder::from_standard_constructor::<Self>(realm)
             .prototype(
                 realm
                     .intrinsics()
@@ -78,8 +79,20 @@ impl<T: TypedArrayMarker> IntrinsicObject for T {
                 js_string!("BYTES_PER_ELEMENT"),
                 size_of::<T::Element>(),
                 Attribute::READONLY | Attribute::NON_ENUMERABLE | Attribute::PERMANENT,
-            )
-            .build();
+            );
+        // HIWAVE PATCH (uint8array-base64): the six base64/hex methods exist on `Uint8Array` only.
+        let builder = if T::ERASED == TypedArrayKind::Uint8 {
+            builder
+                .static_method(base64::from_base64_static, js_string!("fromBase64"), 1)
+                .static_method(base64::from_hex_static, js_string!("fromHex"), 1)
+                .method(base64::set_from_base64, js_string!("setFromBase64"), 1)
+                .method(base64::set_from_hex, js_string!("setFromHex"), 1)
+                .method(base64::to_base64, js_string!("toBase64"), 0)
+                .method(base64::to_hex, js_string!("toHex"), 0)
+        } else {
+            builder
+        };
+        builder.build();
     }
 }
 
@@ -92,8 +105,17 @@ impl<T: TypedArrayMarker> BuiltInObject for T {
 
 impl<T: TypedArrayMarker> BuiltInConstructor for T {
     const CONSTRUCTOR_ARGUMENTS: usize = 3;
-    const PROTOTYPE_STORAGE_SLOTS: usize = 1;
-    const CONSTRUCTOR_STORAGE_SLOTS: usize = 3;
+    // HIWAVE PATCH (uint8array-base64): `Uint8Array` also holds four prototype and two static methods.
+    const PROTOTYPE_STORAGE_SLOTS: usize = if matches!(<Self as TypedArrayMarker>::ERASED, TypedArrayKind::Uint8) {
+        5
+    } else {
+        1
+    };
+    const CONSTRUCTOR_STORAGE_SLOTS: usize = if matches!(<Self as TypedArrayMarker>::ERASED, TypedArrayKind::Uint8) {
+        5
+    } else {
+        3
+    };
 
     const STANDARD_CONSTRUCTOR: fn(&StandardConstructors) -> &StandardConstructor =
         <Self as TypedArrayMarker>::ERASED.standard_constructor();

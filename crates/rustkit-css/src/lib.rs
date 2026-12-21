@@ -4031,6 +4031,20 @@ impl LayerStatement {
 /// before the rules placed directly in it; unlayered rules stay `UNLAYERED`.
 /// Returns whether any rule is layered.
 pub fn assign_layer_order(sheets: &mut [Stylesheet]) -> bool {
+    use std::borrow::Cow;
+
+    // The parser gives anonymous layers a U+0001-prefixed name unique per
+    // parse. A cached sheet can occur more than once in the document. Scope
+    // each anonymous segment to that occurrence, leaving named ancestors
+    // shared and the original names untouched for subsequent builds.
+    fn layer_key(name: &str, sheet: usize) -> Cow<'_, str> {
+        if name.contains('\u{1}') {
+            Cow::Owned(name.replace('\u{1}', &format!("\u{1}{sheet}:")))
+        } else {
+            Cow::Borrowed(name)
+        }
+    }
+
     #[derive(Default)]
     struct Node {
         children: Vec<(String, Node)>,
@@ -4074,31 +4088,34 @@ pub fn assign_layer_order(sheets: &mut [Stylesheet]) -> bool {
         return false;
     }
     let mut root = Node::default();
-    for sheet in sheets.iter() {
+    for (index, sheet) in sheets.iter().enumerate() {
         let mut statements = sheet.layer_statements.iter().peekable();
         for (i, rule) in sheet.rules.iter().enumerate() {
             while let Some(s) = statements.next_if(|s| s.position <= i) {
-                declare(&mut root, &s.name);
+                declare(&mut root, &layer_key(&s.name, index));
             }
             if let Some(layer) = &rule.layer {
-                declare(&mut root, layer);
+                declare(&mut root, &layer_key(layer, index));
             }
         }
         for s in statements {
-            declare(&mut root, &s.name);
+            declare(&mut root, &layer_key(&s.name, index));
         }
     }
     let mut ranks = std::collections::HashMap::new();
     rank(&root, "", &mut 0, &mut ranks);
     let mut layered = false;
-    for rule in sheets.iter_mut().flat_map(|s| s.rules.iter_mut()) {
-        rule.layer_order = match &rule.layer {
-            Some(layer) => {
-                layered = true;
-                ranks.get(layer.as_str()).copied().unwrap_or(UNLAYERED)
-            }
-            None => UNLAYERED,
-        };
+    for (index, sheet) in sheets.iter_mut().enumerate() {
+        for rule in &mut sheet.rules {
+            rule.layer_order = match &rule.layer {
+                Some(layer) => {
+                    layered = true;
+                    let key = layer_key(layer, index);
+                    ranks.get(key.as_ref()).copied().unwrap_or(UNLAYERED)
+                }
+                None => UNLAYERED,
+            };
+        }
     }
     layered
 }
@@ -5675,6 +5692,44 @@ mod tests {
     }
 
     #[test]
+    fn cached_sheets_repeat_anonymous_layers_but_share_named_layers() {
+        let middle = Stylesheet::parse("@layer b { .t { width: 222px } }").unwrap();
+        for (name, expected) in [("", [0, 1, 2]), ("a", [0, 1, 0])] {
+            let css = format!("@layer {name} {{ .t {{ width: 111px }} }}");
+            let cached = Stylesheet::parse(&css).unwrap();
+            let mut sheets = [cached.clone(), middle.clone(), cached];
+            assert!(assign_layer_order(&mut sheets));
+            assert_eq!(sheets.each_ref().map(|s| s.rules[0].layer_order), expected);
+        }
+    }
+
+    #[test]
+    fn cached_anonymous_sublayers_keep_their_own_statement_order() {
+        // A named parent is shared, but the second anonymous block and
+        // its descendants come after the intervening outer.middle layer.
+        let css = "@layer outer {
+            @layer {
+                @layer first, second;
+                @layer second { .t { color: red !important } }
+                @layer first { .t { color: blue !important } }
+            }
+            .u { color: green }
+        }";
+        let middle = "@layer outer.middle { .t { color: black !important } }";
+        let cached = Stylesheet::parse(css).unwrap();
+        let mut sheets = [cached.clone(), Stylesheet::parse(middle).unwrap(), cached];
+        let fresh = layer_orders(&[css, middle, css]);
+        assert!(assign_layer_order(&mut sheets));
+        let ranks = sheets.iter().flat_map(|s| &s.rules).map(|r| r.layer_order);
+        assert!(ranks.eq(fresh.iter().map(|(_, rank)| *rank)));
+        let [left, middle, right] = &sheets;
+        let pivot = middle.rules[0].layer_order;
+        assert!(left.rules[0].layer_order < pivot);
+        assert!(pivot < right.rules[1].layer_order);
+        assert_eq!(left.rules[2].layer_order, right.rules[2].layer_order);
+    }
+
+    #[test]
     fn display_takes_flow_root_list_item_and_two_value_syntax() {
         let cases: &[(&str, Option<Display>)] = &[
             ("flow-root", Some(Display::Block)),
@@ -6571,6 +6626,7 @@ mod settle_animation_opacity_tests {
             [Stylesheet {
                 keyframes: vec![KeyframesAst {
                     name: "x".into(),
+                    media: Vec::new(),
                     first,
                     last,
                     frames: Vec::new(),

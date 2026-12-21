@@ -84,7 +84,7 @@ CHROME_SKIPPED_TAGS = frozenset(
 
 # The holdout scope is canary-only until the 26-case gate set is green
 # (plan §3.6). It is discovered and scored, but never gates.
-NON_GATING_SCOPES = frozenset({"holdout"})
+NON_GATING_SCOPES = frozenset({"holdout", "coverage"})
 
 
 # ---------------------------------------------------------------------------

@@ -41,11 +41,10 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "parity.yml"
 # job -> why it needs macOS. Everything else a batch PR runs must be on Linux.
 MACOS_ON_BATCH_PR = {
     "f1-test-compile": "compiles the whole workspace, hiwave-app (tao/muda/AppKit) included",
-    "unit-suites": "rustkit-layout and rustkit-engine tests measure CoreText text",
-    "render-suites": "rustkit-renderer/rustkit-image/rustkit-viewhost need Metal (wgpu) and the macOS windowing",
-    "capture-suites": "parity-capture renders frames with CoreText fonts",
-    "pr-swarm": "pixel parity against Chrome on macOS fonts and rendering",
 }
+# TEST-CADENCE (2026-12-17): unit-suites, render-suites, capture-suites and pr-swarm left batch PRs; the batch gate
+# runs the same suites and campaign on the tree that lands. They still run on push to master/main, the schedule and
+# dispatch (on macOS: CoreText text, Metal/AppKit, parity-capture frames, pixel parity against Chrome).
 PR_SWARM_SHARDS = 2
 
 
@@ -90,7 +89,7 @@ def test_only_the_jobs_that_need_macos_run_on_it_for_a_batch_pr():
 
 # Routed jobs that never run on a pull request (2026-12-04: scheduled runs
 # moved to the self-hosted runner too). Not part of a batch PR's count.
-ROUTED_OFF_PR = ("nightly-swarm",)
+ROUTED_OFF_PR = ("nightly-swarm", "unit-suites", "render-suites", "capture-suites", "pr-swarm")
 
 
 def test_the_jobs_routed_to_the_self_hosted_runner_are_the_batch_pr_macos_jobs():
@@ -110,6 +109,7 @@ def test_the_jobs_routed_to_the_self_hosted_runner_are_the_batch_pr_macos_jobs()
 
 
 def test_the_pr_swarm_runs_in_two_shards_and_says_so_to_the_swarm():
+    # Still true for its dispatch runs.
     job = _jobs()["pr-swarm"]
     shards = job["strategy"]["matrix"]["shard"]
     assert shards == list(range(PR_SWARM_SHARDS)), f"pr-swarm matrix is {shards}, want {list(range(PR_SWARM_SHARDS))}"

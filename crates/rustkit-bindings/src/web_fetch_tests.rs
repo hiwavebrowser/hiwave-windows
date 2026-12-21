@@ -122,6 +122,36 @@ fn a_request_has_the_defaults_and_resolves_its_url() {
     assert_eq!(thrown(&b, "var q = new Request('/z', { method: 'POST', body: 'x' }); q.text(); new Request(q);"), "TypeError:TypeError");
 }
 
+/// FETCH-REFERRER-POLICY: the Request constructor resolves `referrer` as Chrome 148 does (a
+/// same-origin URL as given, another origin's as `about:client`, `""` as none), refuses an unknown
+/// `referrerPolicy`, and fetch() and sendBeacon hand both to the engine, which applies them.
+/// Run by `cargo test -p rustkit-bindings --lib web_fetch_tests`.
+#[test]
+fn a_fetch_hands_its_referrer_and_referrer_policy_to_the_engine() {
+    let b = bindings();
+    assert_eq!(
+        ev(&b, "[new Request('/x').referrer, new Request('/x', { referrer: '' }).referrer, \
+                 new Request('/x', { referrer: 'other?y=1' }).referrer, new Request('/x', { referrer: 'http://evil.test/' }).referrer, \
+                 new Request('/x', { referrer: 'about:client' }).referrer, new Request('/x', { referrerPolicy: 'origin' }).referrerPolicy].join(' ')"),
+        "about:client  http://site.test/dir/other?y=1 about:client about:client origin"
+    );
+    assert_eq!(thrown(&b, "new Request('/x', { referrerPolicy: 'bogus' });"), "TypeError:TypeError");
+    let sent = |script: &str| {
+        ev(&b, script);
+        let r = one_request(&b);
+        (r.referrer, r.referrer_policy)
+    };
+    assert_eq!(sent("fetch('/x'); 1"), (Some("about:client".into()), String::new()));
+    assert_eq!(sent("fetch('/x', { referrer: '', referrerPolicy: 'no-referrer' }); 1"), (Some(String::new()), "no-referrer".into()));
+    assert_eq!(
+        sent("fetch('/x', { referrer: 'other?y=1', referrerPolicy: 'unsafe-url' }); 1"),
+        (Some("http://site.test/dir/other?y=1".into()), "unsafe-url".into())
+    );
+    assert_eq!(sent("fetch('/x', { referrer: 'http://evil.test/' }); 1"), (Some("about:client".into()), String::new()));
+    assert_eq!(sent("fetch(new Request('/x', { referrerPolicy: 'same-origin' })); 1"), (Some("about:client".into()), "same-origin".into()));
+    assert_eq!(sent("navigator.sendBeacon('/b'); 1"), (Some("about:client".into()), String::new()));
+}
+
 #[test]
 fn a_response_has_the_defaults_and_reads_its_body_once() {
     let b = bindings();

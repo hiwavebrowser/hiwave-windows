@@ -57,6 +57,9 @@ struct SourceState {
     chunks: BTreeMap<u64, Bytes>,
     /// Spans AVFoundation asked for and that are not held: [start, end).
     wants: Vec<(u64, u64)>,
+    /// Spans taken for fetching that have not landed, by start: their end, at most a
+    /// [`CHUNK`] past the start (what the engine asks for).
+    in_flight: BTreeMap<u64, u64>,
     failed: bool,
     /// When each chunk (by start) was last added or read, as a count of those: what
     /// [`MediaSource::evict_to`] keeps.
@@ -90,6 +93,17 @@ impl MediaSource {
     /// (the engine refuses such a response before this; this is the store's own guard).
     pub fn add(&self, start: u64, bytes: Bytes) {
         let mut s = self.state.lock().unwrap();
+        // What landed is no longer in flight, kept or not (R2 6416793997 on #2058: an empty 206,
+        // or a response at a start already held, left its span counting against the budget):
+        // the span asked for at `start`, and any other the response covers (a server that
+        // ignores `Range` answers with the whole body from 0).
+        s.in_flight.remove(&start);
+        if let Some(end) = start.checked_add(bytes.len() as u64) {
+            let landed: Vec<u64> = s.in_flight.range(start..end).map(|(a, _)| *a).collect();
+            for a in landed {
+                s.in_flight.remove(&a);
+            }
+        }
         if bytes.is_empty()
             || s.chunks.contains_key(&start)
             || start.checked_add(bytes.len() as u64).is_none()
@@ -123,7 +137,9 @@ impl MediaSource {
 
     /// The fetch failed (refused, blocked, not found): every waiting request fails.
     pub fn fail(&self) {
-        self.state.lock().unwrap().failed = true;
+        let mut s = self.state.lock().unwrap();
+        s.failed = true;
+        s.in_flight.clear();
     }
 
     pub fn failed(&self) -> bool {
@@ -136,20 +152,37 @@ impl MediaSource {
     /// metadata, AVFoundation reads ahead far past what it needs, and only a seek (a span
     /// that starts where nothing is held, the `moov` atom at the end say) is still
     /// fetched past the budget. Playback (step 3) raises the budget.
+    ///
+    /// What is in flight counts as held (MEDIA-FETCH-CAP-FLAKE): a span that continues one
+    /// still being fetched is sequential, and the bytes asked for and not landed count against
+    /// the budget. So the read-ahead is bounded by bytes, never by how fast fetches return:
+    /// on a slow machine AVFoundation asks for more before the last chunk lands.
     pub fn take_wants(&self, sequential_budget: u64) -> Vec<(u64, u64)> {
         let mut s = self.state.lock().unwrap();
-        let held: u64 = s.chunks.values().map(|b| b.len() as u64).sum();
+        let mut ahead: u64 = s.chunks.values().map(|b| b.len() as u64).sum::<u64>()
+            + s.in_flight.iter().map(|(a, b)| b - a).sum::<u64>();
         let continues = |start: u64, s: &SourceState| {
             start > 0
-                && s.chunks
+                && (s
+                    .chunks
                     .range(..start)
                     .next_back()
                     .is_some_and(|(a, b)| a.saturating_add(b.len() as u64) == start)
+                    || s.in_flight.range(..start).next_back().is_some_and(|(_, end)| *end == start))
         };
-        let (now, later): (Vec<(u64, u64)>, Vec<(u64, u64)>) = std::mem::take(&mut s.wants)
-            .into_iter()
-            .partition(|(start, _)| held < sequential_budget || !continues(*start, &s));
-        s.wants = later;
+        let mut now = Vec::new();
+        for (start, end) in std::mem::take(&mut s.wants) {
+            if ahead < sequential_budget || !continues(start, &s) {
+                let to = end.min(start.saturating_add(CHUNK)).min(s.total.unwrap_or(u64::MAX));
+                if start < to {
+                    s.in_flight.insert(start, to);
+                    ahead += to - start;
+                }
+                now.push((start, end));
+            } else {
+                s.wants.push((start, end));
+            }
+        }
         now
     }
 
@@ -543,6 +576,49 @@ mod tests {
             }
         }
         (ProbeState::Pending, fetched, source)
+    }
+
+    /// MEDIA-FETCH-CAP-FLAKE (2026-12-18): AVFoundation reads on before a chunk it asked for
+    /// has landed. A span that continues one still being fetched is sequential too, and what
+    /// is in flight counts against the budget with what is held: the read-ahead is bounded by
+    /// bytes, not by how fast the fetches come back (a slow machine read a third 1 MB chunk
+    /// past the engine test's 3 MB cap, and gate 256 went RED).
+    #[test]
+    fn a_span_continuing_one_in_flight_counts_against_the_budget() {
+        let source = MediaSource::new();
+        source.want(0, 10 * CHUNK);
+        assert_eq!(source.take_wants(CHUNK), vec![(0, 10 * CHUNK)]);
+        // Before chunk 0 lands, AVFoundation asks for what follows it.
+        source.want(CHUNK, 10 * CHUNK);
+        assert_eq!(source.take_wants(CHUNK), vec![], "chunk 0 in flight is the whole budget");
+        source.add(0, Bytes::from(vec![0u8; CHUNK as usize]));
+        assert_eq!(source.take_wants(CHUNK), vec![], "chunk 0 held is the whole budget");
+        // A seek is still fetched past the budget.
+        source.want(9 * CHUNK, 10 * CHUNK);
+        assert_eq!(source.take_wants(CHUNK), vec![(9 * CHUNK, 10 * CHUNK)]);
+        // With room in the budget, the waiting span goes, and counts once it is taken.
+        assert_eq!(source.take_wants(3 * CHUNK), vec![(CHUNK, 10 * CHUNK)]);
+        source.want(2 * CHUNK, 10 * CHUNK);
+        assert_eq!(source.take_wants(3 * CHUNK), vec![], "chunk 0 held and chunks 1 and 9 in flight");
+    }
+
+    /// R2 6416793997 on #2058: a response that is not kept still lands. An empty 206, or one
+    /// at a start already held, must not leave its span in flight, or it counts against the
+    /// budget for good.
+    #[test]
+    fn a_response_that_is_not_kept_is_no_longer_in_flight() {
+        let source = MediaSource::new();
+        source.want(0, 10 * CHUNK);
+        assert_eq!(source.take_wants(CHUNK), vec![(0, 10 * CHUNK)]);
+        source.add(0, Bytes::new());
+        assert!(source.state.lock().unwrap().in_flight.is_empty(), "an empty 206 left its span in flight");
+
+        let source = MediaSource::new();
+        source.add(0, Bytes::from(vec![0u8; 100]));
+        source.want(0, 10 * CHUNK);
+        assert_eq!(source.take_wants(CHUNK), vec![(0, 10 * CHUNK)]);
+        source.add(0, Bytes::from(vec![0u8; CHUNK as usize]));
+        assert!(source.state.lock().unwrap().in_flight.is_empty(), "a response at a held start left its span in flight");
     }
 
     /// Chrome 148 (media_load_cft148.json): duration 2, 64x48, and an audio track.

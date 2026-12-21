@@ -917,7 +917,7 @@ impl Renderer {
                 });
                 self.texture_cache.textures.insert(
                     key.to_string(),
-                    CachedTexture { texture, view, bind_group, width: w, height: h, premultiplied: true },
+                    CachedTexture { texture, view, bind_group, width: w, height: h, premultiplied: true, repeat_groups: Default::default() },
                 );
                 cg.canvases.insert(key.to_string(), bytes);
             }

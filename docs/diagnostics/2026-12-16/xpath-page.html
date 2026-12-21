@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><head><title>XP</title></head><body id="b" class="main page">
+<div id="root" data-x="1" hx-on:click="go()" title="t">
+  <ul id="list"><li class="a first" id="l1">one</li><li class="b" id="l2">two <b id="bold">bold</b> end</li><li class="a" id="l3">three</li><li id="l4">4</li></ul>
+  <p id="p1" lang="en-US">Hello <i>wor</i>ld</p>
+  <!-- a comment -->
+  <p id="p2" data-y="2">  spaced   text  </p>
+  <span id="s1">10</span><span id="s2">20</span><span id="s3">x</span>
+  <a id="link" href="/z" hx-on-load="x">link</a>
+</div>
+<script>
+var T = {ANY_TYPE:0,NUMBER_TYPE:1,STRING_TYPE:2,BOOLEAN_TYPE:3,UNORDERED_NODE_ITERATOR_TYPE:4,ORDERED_NODE_ITERATOR_TYPE:5,UNORDERED_NODE_SNAPSHOT_TYPE:6,ORDERED_NODE_SNAPSHOT_TYPE:7,ANY_UNORDERED_NODE_TYPE:8,FIRST_ORDERED_NODE_TYPE:9};
+function label(n) { if (!n) return 'null'; if (n.nodeType === 1) return n.localName + (n.id ? '#' + n.id : ''); if (n.nodeType === 2) return '@' + n.name + '=' + n.value; if (n.nodeType === 3) return 'text(' + JSON.stringify(n.data.slice(0, 12)) + ')'; if (n.nodeType === 8) return 'comment'; if (n.nodeType === 9) return 'document'; return 'node' + n.nodeType; }
+function X(expr, type, ctx) {
+  try {
+    var c = ctx ? document.querySelector(ctx) : document;
+    var r = document.evaluate(expr, c, null, T[type || 'ANY_TYPE'], null);
+    var out = ['rt' + r.resultType];
+    switch (r.resultType) {
+      case 1: out.push(String(r.numberValue)); break;
+      case 2: out.push(JSON.stringify(r.stringValue)); break;
+      case 3: out.push(String(r.booleanValue)); break;
+      case 4: case 5: var n, l = []; while ((n = r.iterateNext())) l.push(label(n)); out.push(l.join(',')); break;
+      case 6: case 7: var l2 = []; for (var i = 0; i < r.snapshotLength; i++) l2.push(label(r.snapshotItem(i))); out.push(r.snapshotLength + ':' + l2.join(',')); break;
+      case 8: case 9: out.push(label(r.singleNodeValue)); break;
+    }
+    return out.join('|');
+  } catch (e) { return 'THREW ' + e.name; }
+}
+</script></body></html>

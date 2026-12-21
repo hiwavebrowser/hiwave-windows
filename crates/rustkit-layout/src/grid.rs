@@ -3529,9 +3529,38 @@ fn layout_grid_pass(
                             grandchild.length_to_px(l, grid_item_height).max(0.0)
                         }
                         rustkit_css::Length::Px(h) => *h,
+                        // For auto height, the height its children gave it.
+                        // An `aspect-ratio` gives it from the width just set
+                        // instead: the height the box came in with is from
+                        // its first pass, at another width (a 2/1 block in a
+                        // 200px column was 640 tall at 1280 wide; Chrome
+                        // 100). Content taller than the ratio still wins
+                        // (`min-height: auto`, css-sizing-4 §5.2).
                         rustkit_css::Length::Auto => {
-                            // For auto height, use the existing computed height from children
-                            grandchild.dimensions.content.height
+                            let d = &grandchild.dimensions;
+                            let ratio_height = crate::aspect_ratio_content_height(
+                                &grandchild.style,
+                                d.content.width,
+                                d.padding.left + d.padding.right + d.border.left + d.border_with_gutter().right,
+                                d.padding.top + d.padding.bottom + d.border.top + d.border_with_gutter().bottom,
+                            );
+                            // A definite `max-height` still caps the ratio
+                            // height, and the content height (R1 6304106596):
+                            // 2/1 with `max-height: 50px` in a 200px column is
+                            // 50 tall in Chrome 148.
+                            let cap = match definite_len(grandchild, &grandchild.style.max_height) {
+                                Some(max_h) if grandchild.style.box_sizing == BoxSizing::BorderBox => {
+                                    (max_h - (d.padding.top + d.padding.bottom + d.border.top + d.border_with_gutter().bottom))
+                                        .max(0.0)
+                                }
+                                Some(max_h) => max_h,
+                                None => f32::INFINITY,
+                            };
+                            match ratio_height {
+                                Some(h) if grandchild.children.is_empty() => h.min(cap),
+                                Some(h) => h.max(d.content.height).min(cap),
+                                None => d.content.height,
+                            }
                         }
                         _ => grandchild.dimensions.content.height
                     };

@@ -28,6 +28,73 @@ fn set_native(b: &DomBindings, native: bool) {
         .unwrap();
 }
 
+#[test]
+fn inline_custom_property_names_keep_their_case_on_read_write_and_removal() {
+    let b = bound();
+    for native in [false, true] {
+        set_native(&b, native);
+        let got = ev(
+            &b,
+            r#"(function () {
+                var s = document.getElementById('t').style;
+                s.cssText = '--A:55px;--a:32px;COLOR:red';
+                var out = [s.item(0), s.item(1), s.getPropertyValue('--A'), s.getPropertyValue('--a'), s.color];
+                s.setProperty('--A','81px','important');
+                out.push(s.getPropertyPriority('--A'), s.getPropertyPriority('--a'), s.getPropertyValue('--A'),
+                         s.getPropertyValue('--a'), s.removeProperty('--A'), s.getPropertyValue('--A'),
+                         s.removeProperty('--a'));
+                return out.join('|');
+            })()"#,
+        );
+        assert_eq!(got, "--A|--a|55px|32px|red|important||81px|32px|81px||32px", "native={native}");
+    }
+}
+
+#[test]
+fn a_case_distinct_custom_property_change_is_not_just_a_width_change() {
+    assert!(!crate::dom::inline_size_change(
+        Some("--A:20px;--a:10px;width:10px"),
+        Some("--A:60px;--a:10px;width:30px"),
+    ));
+}
+
+#[test]
+fn computed_custom_properties_use_published_values_even_when_declared_inline() {
+    use std::collections::HashMap;
+    let b = DomBindings::new(JsRuntime::new().unwrap()).unwrap();
+    let doc = Rc::new(
+        Document::parse_html(
+            "<div id=t style='--forced:inherit;--alias:var(--A);--loop:var(--loop)'>\
+             <div id=child style='--A:initial'></div></div>",
+        )
+        .unwrap(),
+    );
+    b.set_document(doc.clone()).unwrap();
+    let t = doc.get_element_by_id("t").unwrap().id.raw();
+    let child = doc.get_element_by_id("child").unwrap().id.raw();
+    b.set_geometry(HashMap::from([(t, BoxGeometry::default()), (child, BoxGeometry::default())]));
+    b.set_computed_styles(HashMap::from([
+        (t, "display\tblock\ncustom\t\ncustom\t--A\t55px\ncustom\t--forced\t89px\ncustom\t--alias\t55px".to_owned()),
+        (child, "display\tblock\ncustom\t".to_owned()),
+    ]));
+    assert_eq!(
+        ev(
+            &b,
+            "var el=document.getElementById('t'), c=getComputedStyle(el); \
+             [c.getPropertyValue('--forced'), c.getPropertyValue('--alias'), c.getPropertyValue('--loop'), \
+              getComputedStyle(el.firstElementChild).getPropertyValue('--A'), el.style.getPropertyValue('--alias')].join('|')"
+        ),
+        "89px|55px|||var(--A)"
+    );
+    assert_eq!(
+        ev(&b, "Array.from(c).filter(function(n){return n.indexOf('--')===0}).sort().join('|')"),
+        "--A|--alias|--forced"
+    );
+    // A retained computed declaration sees the next published custom set.
+    b.set_computed_styles(HashMap::from([(t, "display\tblock\ncustom\t\ncustom\t--forced\t91px".to_owned())]));
+    assert_eq!(ev(&b, "c.getPropertyValue('--forced')"), "91px");
+}
+
 /// Starting attribute texts (`None`: no attribute).
 const STARTS: &[Option<&str>] = &[
     None,

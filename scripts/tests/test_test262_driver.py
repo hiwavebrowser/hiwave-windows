@@ -20,6 +20,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import textwrap
 import unittest
 from pathlib import Path
@@ -38,6 +39,9 @@ FAKE_RUNNER = textwrap.dedent(
     listing = open(args[args.index("--list") + 1]).read().split()
     for path in listing:
         print("START\\t" + path, flush=True)
+        if "hang" in path:  # a test the engine never finishes and never interrupts: no output, no growth
+            while True:
+                time.sleep(1)
         if "grow" in path:
             hold = []
             for _ in range(30):  # 30 x 50 MB = 1.5 GB at most
@@ -94,6 +98,21 @@ class DriverTests(unittest.TestCase):
             results = self.run_files()
         self.check_stopped(results)
         self.assertIn("memory", results[("test/a_grow.js", "sloppy")][1])
+
+    def test_a_test_that_never_ends_is_stopped_when_the_output_stalls(self):
+        # A hang the engine cannot interrupt (a loop that never reaches an interrupt check) used to wait out
+        # the chunk's whole deadline: tests x 2 x timeout x 2 + 60 s, hours for a big chunk. The runner
+        # prints START before each test, so a runner that prints nothing for the stall limit is stopped
+        # and the test it started is recorded as not passing; the chunk goes on after it.
+        (self.suite / "test" / "a_hang.js").write_text("/*---\ndescription: x\n---*/\n", encoding="utf-8")
+        began = time.monotonic()
+        with mock.patch.object(test262, "STALL_GRACE_S", 1.0):
+            results = test262.run_chunk(self.runner, ["test/a_hang.js", "test/b_ok.js"], 1000, 200, suite=self.suite)
+        took = time.monotonic() - began
+        self.assertLess(took, 30, "stopped by the chunk deadline (about a minute), not the stall limit")
+        self.assertEqual(results[("test/a_hang.js", "sloppy")][0], "CRASH")
+        self.assertIn("stall", results[("test/a_hang.js", "sloppy")][1])
+        self.assertEqual(results[("test/b_ok.js", "sloppy")][0], "PASS")
 
     def test_the_resident_size_of_a_running_process_is_read(self):
         # #1362: the watchdog holds the cap by the runner's resident size. Windows has neither

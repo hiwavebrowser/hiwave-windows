@@ -85,6 +85,8 @@ mod shadow_blur;
 mod frame_stats;
 mod glyph_grid;
 mod gradient_bake;
+mod image_repeat;
+use image_repeat::Sampling;
 #[cfg(test)]
 use gradient_bake::{GRADIENT_BAKE_BUDGET_TEXELS, GRADIENT_COARSE_TEXELS};
 #[cfg(test)]
@@ -95,6 +97,8 @@ mod rounded_clip_stretch_tests;
 mod scroll_cost_tests;
 #[cfg(test)]
 mod image_update_tests;
+#[cfg(test)]
+mod image_repeat_frame_tests;
 #[cfg(test)]
 mod layer_cost_tests;
 #[cfg(test)]
@@ -268,6 +272,7 @@ pub struct CachedTexture {
     /// The texels are premultiplied by alpha (a canvas bitmap), so a quad
     /// filters them premultiplied and unpremultiplies after (blit.wgsl).
     pub premultiplied: bool,
+    repeat_groups: std::sync::OnceLock<Box<image_repeat::Repeats<wgpu::BindGroup>>>,
 }
 
 /// The vertex colour's red channel that marks a quad's texture as
@@ -330,6 +335,7 @@ pub(crate) fn downscale_rgba_to_fit(width: u32, height: u32, data: &[u8], limit:
 pub struct TextureCache {
     textures: HashMap<String, CachedTexture>,
     sampler: wgpu::Sampler,
+    repeat_samplers: image_repeat::Repeats<wgpu::Sampler>,
     /// Nearest filtering, for baked gradients (SCROLL-LAG-2 A2b): a texel is one CPU strip or
     /// cell and must land on exactly the pixels that strip or cell covered, not blend into its
     /// neighbours as images do.
@@ -363,6 +369,7 @@ impl TextureCache {
         Self {
             textures: HashMap::new(),
             sampler,
+            repeat_samplers: Default::default(),
             nearest_sampler,
             bind_group_layout,
         }
@@ -404,7 +411,7 @@ impl TextureCache {
             });
             self.textures.insert(
                 key.to_string(),
-                CachedTexture { texture, view, bind_group, width, height, premultiplied: false },
+                CachedTexture { texture, view, bind_group, width, height, premultiplied: false, repeat_groups: Default::default() },
             );
         }
         queue.write_texture(
@@ -510,6 +517,7 @@ impl TextureCache {
                 width,
                 height,
                 premultiplied: false,
+                repeat_groups: Default::default(),
             });
         }
 
@@ -633,7 +641,7 @@ pub struct Renderer {
     // own texture (per-URL runs, drawn between colors and text).
     image_vertices: Vec<TextureVertex>,
     image_indices: Vec<u32>,
-    image_runs: Vec<(String, u32)>,
+    image_runs: Vec<(String, Sampling, u32)>,
     /// Blurred box shadow meshes by shape (`shadow_mesh`).
     shadow_meshes: shadow_blur::MeshCache,
     /// The glyph-key size each text draw takes (`glyph::SizeHistory`).
@@ -658,7 +666,8 @@ pub struct Renderer {
     /// `window_sticky` outside the open `PushViewportFixed` run.
     window_sticky_outside_fixed: (f32, f32),
     /// Address and length of the last list `execute` drew, so a test can
-    /// tell the list it handed over was drawn in place and not copied.
+    /// tell the list it handed over was drawn in place and not copied. For a panel edit the
+    /// address is its replacement's and the length the edited list's, what was presented.
     last_list: (usize, usize),
     scroll_index: ScrollIndex,
     /// Counters of the frame being drawn (see `FrameStats`).
@@ -1590,7 +1599,11 @@ impl Renderer {
                 let rebuilt = !indexed && self.scroll_index.tracks(base);
                 let skipped = commands.len() - parts.iter().map(|p| p.len()).sum::<usize>();
                 parts.push(overlay);
-                return self.execute_parts(&base.commands, &parts, skipped, rebuilt, target);
+                let drawn = self.execute_parts(&base.commands, &parts, skipped, rebuilt, target);
+                // What was presented is the edit: its replacement and the whole list's length, not
+                // the base list it was drawn around.
+                self.last_list = (replacement.as_ptr() as usize, commands.len());
+                return drawn;
             }
         }
         // Pay nothing on an initial draw at the top. When scrolling back
@@ -6645,6 +6658,10 @@ impl Renderer {
     /// Append a quad to the image batch, extending the current run when the
     /// previous quad used the same texture so consecutive tiles stay one draw.
     fn push_image_quad(&mut self, url: &str, corners: [TextureVertex; 4]) {
+        self.push_sampled_quad(url, Sampling::Clamp, corners);
+    }
+
+    fn push_sampled_quad(&mut self, url: &str, sampling: Sampling, corners: [TextureVertex; 4]) {
         let base = self.image_vertices.len() as u32;
         self.image_vertices.extend_from_slice(&corners);
         self.image_indices.extend_from_slice(&[
@@ -6653,8 +6670,8 @@ impl Renderer {
         ]);
 
         match self.image_runs.last_mut() {
-            Some((last_url, count)) if last_url == url => *count += 6,
-            _ => self.image_runs.push((url.to_string(), 6)),
+            Some((last_url, mode, count)) if *mode == sampling && last_url == url => *count += 6,
+            _ => self.image_runs.push((url.to_string(), sampling, 6)),
         }
     }
 
@@ -6668,29 +6685,7 @@ impl Renderer {
         offset: (f32, f32),
         repeat: &BackgroundRepeat,
     ) {
-        // Get the texture to retrieve image dimensions
-        let (image_width, image_height) = if let Some(cached) = self.texture_cache.get(url) {
-            (cached.width as f32, cached.height as f32)
-        } else {
-            // Image not loaded yet, skip
-            return;
-        };
-
-        if image_width == 0.0 || image_height == 0.0 {
-            return;
-        }
-
-        for (draw_rect, tex) in background_tile_quads(
-            container,
-            size,
-            position,
-            offset,
-            *repeat,
-            image_width,
-            image_height,
-        ) {
-            self.draw_background_image_tile(url, draw_rect, tex, [1.0, 1.0, 1.0, 1.0]);
-        }
+        self.draw_image_pattern(url, container, size, position, offset, *repeat, [1.0; 4]);
     }
 
     /// Paint `color` through the alpha of the mask image at `url`, tiled in
@@ -6712,49 +6707,53 @@ impl Renderer {
         repeat: BackgroundRepeat,
     ) {
         let key = mask_texture_key(url);
-        let (image_width, image_height) = match self.texture_cache.get(&key) {
-            Some(cached) => (cached.width as f32, cached.height as f32),
-            // Not loaded (or not decodable): nothing paints, as Chrome
-            // paints nothing through a mask image that has not loaded.
-            None => return,
-        };
-        if image_width == 0.0 || image_height == 0.0 {
-            return;
-        }
         let tint = [
             color.r as f32 / 255.0,
             color.g as f32 / 255.0,
             color.b as f32 / 255.0,
             color.a,
         ];
-        for (draw_rect, tex) in background_tile_quads(
-            container,
-            size,
-            position,
-            offset,
-            repeat,
-            image_width,
-            image_height,
-        ) {
-            self.draw_background_image_tile(&key, draw_rect, tex, tint);
+        self.draw_image_pattern(&key, container, size, position, offset, repeat, tint);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_image_pattern(
+        &mut self,
+        url: &str,
+        container: Rect,
+        size: &BackgroundSize,
+        position: (f32, f32),
+        offset: (f32, f32),
+        repeat: BackgroundRepeat,
+        tint: [f32; 4],
+    ) {
+        let Some(cached) = self.texture_cache.get(url) else { return };
+        let natural = (cached.width as f32, cached.height as f32);
+        if repeat == BackgroundRepeat::Space {
+            for (rect, uv) in background_tile_quads(container, size, position, offset, repeat, natural.0, natural.1) {
+                self.draw_background_image_tile(url, rect, uv, tint, Sampling::Clamp);
+            }
+        } else if let Some((rect, uv, sampling)) = image_repeat::quad(container, size, position, offset, repeat, natural) {
+            self.draw_background_image_tile(url, rect, uv, tint, sampling);
         }
     }
 
     /// Draw one tile of a background (or mask) image, already cut to its
     /// container: `draw_rect` with texture coordinates `tex`, every texel
     /// multiplied by `tint`.
-    fn draw_background_image_tile(&mut self, url: &str, draw_rect: Rect, tex: [f32; 4], tint: [f32; 4]) {
-        if !self.texture_cache.contains(url) {
-            return;
-        }
-
+    fn draw_background_image_tile(
+        &mut self, url: &str, draw_rect: Rect, tex: [f32; 4], tint: [f32; 4], sampling: Sampling,
+    ) {
         // Then the overflow clip on top of the container clip.
         for ([[x0, y0], [x1, y1], [x2, y2], [x3, y3]], [tex_left, tex_top, tex_right, tex_bottom], coverage) in
             self.textured_pieces(draw_rect, tex)
         {
+            let [tex_left, tex_top, tex_right, tex_bottom] =
+                image_repeat::rebase([tex_left, tex_top, tex_right, tex_bottom], sampling);
             let color = [tint[0], tint[1], tint[2], tint[3] * coverage];
-            self.push_image_quad(
+            self.push_sampled_quad(
                 url,
+                sampling,
                 [
                     TextureVertex {
                         position: [x0, y0],
@@ -7135,13 +7134,13 @@ impl Renderer {
         if !self.fits_one_buffer(&self.image_vertices, &self.image_indices) {
             // Past the buffer limit: each run in as many draws as it takes.
             let mut start = 0usize;
-            for (url, count) in &self.image_runs {
+            for (url, sampling, count) in &self.image_runs {
                 let end = start + *count as usize;
-                if let Some(cached) = self.texture_cache.get(url) {
+                if let Some(group) = self.texture_cache.image_binding(&self.device, url, *sampling) {
                     self.split_draws(
                         draws,
                         DrawKind::Image,
-                        Some(&cached.bind_group),
+                        Some(group),
                         &self.image_vertices,
                         &self.image_indices,
                         start..end.min(self.image_indices.len()),
@@ -7156,11 +7155,11 @@ impl Renderer {
         let index_buffer = self.arena_push(bytemuck::cast_slice(&self.image_indices));
 
         let mut start = 0u32;
-        for (url, count) in &self.image_runs {
-            if let Some(cached) = self.texture_cache.get(url) {
+        for (url, sampling, count) in &self.image_runs {
+            if let Some(group) = self.texture_cache.image_binding(&self.device, url, *sampling) {
                 draws.push(Draw {
                     kind: DrawKind::Image,
-                    group: Some(cached.bind_group.clone()),
+                    group: Some(group.clone()),
                     vertices: vertex_buffer.clone(),
                     indices: index_buffer.clone(),
                     range: start..start + count,

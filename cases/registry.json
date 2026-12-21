@@ -147,6 +147,18 @@
       "height": 1200,
       "scope": "micro"
     },
+    "panel-scroll": {
+      "html": "websuite/micro/panel-scroll/index.html",
+      "width": 800,
+      "height": 600,
+      "scope": "coverage",
+      "capture_args": [
+        "--run-inline-scripts",
+        "--live-ms",
+        "400"
+      ],
+      "expect_panel_edits": true
+    },
     "images-intrinsic": {
       "html": "websuite/micro/images-intrinsic/index.html",
       "width": 800,

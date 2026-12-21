@@ -1,4 +1,4 @@
-//! P4 work counters (perf-measurement track, Pete 2026-12-02): counts of the work the engine did on
+//! P4 work counters (perf-measurement track, owner 2026-12-02): counts of the work the engine did on
 //! one thread, the same on every run of the same input on any machine, so a per-batch gate can
 //! compare work instead of wall-clock time. Numbers only, never page content.
 //!

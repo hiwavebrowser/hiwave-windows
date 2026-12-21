@@ -13,7 +13,7 @@
 //!
 //! cargo run --release -p rustkit-js --example jsbench -- --iterations 10 [--work-counters] [--data input.js] a.js b.js ...
 
-use rustkit_js::{bytecode_ops, gc_work, GcWork, JsRuntime};
+use rustkit_js::{bytecode_ops, gc_work, vm_stats_ic_misses, vm_stats_opcodes, work_units, GcWork, JsRuntime};
 use std::time::Instant;
 
 fn main() {
@@ -118,26 +118,73 @@ fn run() {
 }
 
 /// The interpreter's and the collector's counts on this thread (zero with the counters off).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Work {
     ops: u64,
+    calls: u64,
+    opcodes: std::collections::BTreeMap<&'static str, u64>,
+    ic_by_site: std::collections::BTreeMap<&'static str, u64>,
     gc: GcWork,
 }
 
 impl Work {
     fn read() -> Self {
-        Self { ops: bytecode_ops().unwrap_or(0), gc: gc_work().unwrap_or_default() }
+        let opcodes = vm_stats_opcodes()
+            .map(|list| list.into_iter().collect())
+            .unwrap_or_default();
+        let ic_by_site = vm_stats_ic_misses()
+            .map(|list| list.into_iter().collect())
+            .unwrap_or_default();
+        Self {
+            ops: bytecode_ops().unwrap_or(0),
+            calls: work_units(),
+            opcodes,
+            ic_by_site,
+            gc: gc_work().unwrap_or_default(),
+        }
     }
 
     fn since(&self, before: &Self) -> Self {
-        Self { ops: self.ops.wrapping_sub(before.ops), gc: self.gc.since(&before.gc) }
+        let mut opcodes = std::collections::BTreeMap::new();
+        for (&name, &count) in &self.opcodes {
+            let prev = before.opcodes.get(name).copied().unwrap_or(0);
+            let delta = count.wrapping_sub(prev);
+            if delta > 0 {
+                opcodes.insert(name, delta);
+            }
+        }
+        let mut ic_by_site = std::collections::BTreeMap::new();
+        for (&site, &count) in &self.ic_by_site {
+            let prev = before.ic_by_site.get(site).copied().unwrap_or(0);
+            let delta = count.wrapping_sub(prev);
+            if delta > 0 {
+                ic_by_site.insert(site, delta);
+            }
+        }
+        Self {
+            ops: self.ops.wrapping_sub(before.ops),
+            calls: self.calls.wrapping_sub(before.calls),
+            opcodes,
+            ic_by_site,
+            gc: self.gc.since(&before.gc),
+        }
     }
 
-    /// The names parity-capture's `work_counters` uses for the same counts.
+    /// The names parity-capture's `work_counters` uses for the same counts, plus per-opcode and IC counts.
     fn json(&self) -> String {
+        let ic_misses: u64 = self.ic_by_site.values().sum();
+        let ic_site_ops: u64 = self
+            .ic_by_site
+            .keys()
+            .map(|site| self.opcodes.get(site).copied().unwrap_or(0))
+            .sum();
+        let ic_hits = ic_site_ops.saturating_sub(ic_misses);
+        let opcodes_json = map_to_json(&self.opcodes);
+        let ic_site_json = map_to_json(&self.ic_by_site);
         format!(
-            "{{\"bytecode_ops\":{},\"gc_allocations\":{},\"gc_allocated_bytes\":{},\"gc_collections\":{},\"gc_survivor_bytes\":{},\"gc_peak_survivor_bytes\":{}}}",
+            "{{\"bytecode_ops\":{},\"calls\":{},\"opcodes\":{opcodes_json},\"ic_hits\":{ic_hits},\"ic_misses\":{ic_misses},\"ic_by_site\":{ic_site_json},\"gc_allocations\":{},\"gc_allocated_bytes\":{},\"gc_collections\":{},\"gc_survivor_bytes\":{},\"gc_peak_survivor_bytes\":{}}}",
             self.ops,
+            self.calls,
             self.gc.allocations,
             self.gc.allocated_bytes,
             self.gc.collections,
@@ -145,4 +192,19 @@ impl Work {
             self.gc.peak_survivor_bytes
         )
     }
+}
+
+fn map_to_json(map: &std::collections::BTreeMap<&'static str, u64>) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v)) in map.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(k);
+        out.push_str("\":");
+        out.push_str(&v.to_string());
+    }
+    out.push('}');
+    out
 }

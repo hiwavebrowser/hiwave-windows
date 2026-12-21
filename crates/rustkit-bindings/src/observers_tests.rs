@@ -244,3 +244,107 @@ fn a_first_entry_on_a_clean_page_still_comes_from_the_timer() {
     b.run_timers(100, 10).unwrap();
     assert_eq!(ev(&b, "log.join()"), "a:true");
 }
+
+// OBSERVER-TICK-SKIP: the tick after a flush reads every target's rectangle and computed size; with
+// nothing it reads changed it must read nothing. Run by `cargo test -p rustkit-bindings --lib observers_tests`.
+const COUNT_READS: &str = "var reads = 0; var rect0 = Element.prototype.getBoundingClientRect; \
+    Element.prototype.getBoundingClientRect = function () { reads++; return rect0.apply(this, arguments); }; \
+    var cs0 = window.getComputedStyle; window.getComputedStyle = function () { reads++; return cs0.apply(this, arguments); };";
+
+fn watching() -> (DomBindings, Rc<Document>) {
+    let (b, doc) = bound();
+    place(&b, &doc, &[("a", boxed(0.0, 100.0, 200.0, 100.0)), ("b", boxed(0.0, 1500.0, 200.0, 100.0))]);
+    sized(&b, &doc, "a", "100px", "50px");
+    b.evaluate(
+        "var io = new IntersectionObserver(function (es) { es.forEach(function (e) { log.push('i' + e.target.id + e.isIntersecting); }); });\
+         var ro = new ResizeObserver(function (es) { es.forEach(function (e) { log.push('r' + e.target.id + e.contentRect.width); }); });\
+         ['a', 'b'].forEach(function (n) { io.observe(document.getElementById(n)); ro.observe(document.getElementById(n)); });",
+    )
+    .unwrap();
+    b.run_timers(100, 10).unwrap();
+    b.tick_observers();
+    b.evaluate(COUNT_READS).unwrap();
+    (b, doc)
+}
+
+#[test]
+fn an_idle_tick_reads_nothing() {
+    let (b, _doc) = watching();
+    for _ in 0..5 {
+        assert_eq!(b.tick_observers(), 2);
+    }
+    assert_eq!(ev(&b, "reads"), "0", "nothing changed since the last tick");
+}
+
+#[test]
+fn a_new_layout_a_scroll_a_resize_and_an_observe_each_still_report() {
+    let (b, doc) = watching();
+    let before = ev(&b, "log.length");
+    // A new layout moves `b` into view.
+    place(&b, &doc, &[("a", boxed(0.0, 100.0, 200.0, 100.0)), ("b", boxed(0.0, 300.0, 200.0, 100.0))]);
+    b.tick_observers();
+    assert_eq!(ev(&b, &format!("log.slice({before}).join()")), "ibtrue");
+    // The viewport shrinks past `b`.
+    b.set_dimensions(1000.0, 250.0).unwrap();
+    b.tick_observers();
+    assert!(ev(&b, "log.join()").ends_with("ibfalse"), "{}", ev(&b, "log.join()"));
+    // A scroll takes `a` out.
+    b.set_scroll_state((0.0, 400.0), (0.0, 2200.0));
+    b.tick_observers();
+    assert!(ev(&b, "log.join()").contains("iafalse"), "{}", ev(&b, "log.join()"));
+    // A new size on `a`.
+    sized(&b, &doc, "a", "120px", "50px");
+    b.tick_observers();
+    assert!(ev(&b, "log.join()").ends_with("ra120"), "{}", ev(&b, "log.join()"));
+    // A target observed later reports once, with no layout between.
+    b.evaluate("io.observe(document.getElementById('c'));").unwrap();
+    place(&b, &doc, &[("c", boxed(0.0, 400.0, 10.0, 10.0))]);
+    b.run_timers(100, 10).unwrap();
+    assert!(ev(&b, "log.join()").ends_with("icfalse") || ev(&b, "log.join()").ends_with("ictrue"));
+}
+
+#[test]
+fn a_scroller_that_is_not_the_viewport_wakes_the_tick() {
+    let (b, doc) = watching();
+    let scrolls: SharedElementScrolls = Default::default();
+    b.share_element_scrolls(scrolls.clone());
+    b.tick_observers();
+    b.evaluate("reads = 0;").unwrap();
+    b.tick_observers();
+    assert_eq!(ev(&b, "reads"), "0");
+    {
+        let mut s = scrolls.borrow_mut();
+        s.offsets.insert(doc.get_element_by_id("a").unwrap().id.raw(), (0.0, 30.0));
+        s.generation += 1;
+    }
+    b.tick_observers();
+    assert_ne!(ev(&b, "reads"), "0", "an element scrolled: the targets are read again");
+}
+
+#[test]
+fn a_forced_layout_publish_wakes_the_skipped_tick_without_the_end_of_task_republish() {
+    let (b, doc) = watching();
+    let a = doc.get_element_by_id("a").unwrap().id.raw();
+    // The forced layout moves `a` out of the viewport; nothing else publishes after it.
+    b.set_forced_layout(Some(Rc::new(move |_writes| {
+        Some(ForcedGeometry {
+            source: Box::new(move || {
+                let mut boxes = HashMap::new();
+                boxes.insert(a, boxed(0.0, 5000.0, 200.0, 100.0));
+                (boxes, HashMap::new())
+            }),
+            offset_size: None,
+            hit_tester: None,
+            text_rects: None,
+            computed_lines: None,
+            max_scroll: (0.0, 0.0),
+            framed: false,
+        })
+    })));
+    let before = ev(&b, "log.length");
+    b.evaluate("document.getElementById('a').setAttribute('data-x', '1'); document.getElementById('a').offsetWidth;")
+        .unwrap();
+    b.tick_observers();
+    let got = ev(&b, &format!("log.slice({before}).join()"));
+    assert!(got.starts_with("iafalse"), "a left the viewport (the forced layout has no box for the rest): {got}");
+}

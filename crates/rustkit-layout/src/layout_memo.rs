@@ -118,35 +118,21 @@ pub fn memo_totals() -> MemoCounters {
     }
 }
 
-fn env_mode() -> MemoMode {
-    static MODE: std::sync::OnceLock<MemoMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("RUSTKIT_LAYOUT_MEMO").as_deref() {
-        Ok("off") => MemoMode::Off,
-        Ok("verify") => MemoMode::Verify,
-        _ => MemoMode::On,
-    })
-}
-
-fn env_min() -> usize {
-    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| std::env::var("RUSTKIT_LAYOUT_MEMO_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
-}
-
 pub fn memo_mode() -> MemoMode {
-    MODE_OVERRIDE.with(|m| m.get()).unwrap_or_else(env_mode)
+    MODE_OVERRIDE.with(|m| m.get()).unwrap_or(MemoMode::On)
 }
 
 /// The smallest subtree, in descendant boxes, that is memoised.
 pub fn memo_min_subtree() -> usize {
-    MIN_OVERRIDE.with(|m| m.get()).unwrap_or_else(env_min)
+    MIN_OVERRIDE.with(|m| m.get()).unwrap_or(1)
 }
 
-/// Set this thread's memo mode, overriding `RUSTKIT_LAYOUT_MEMO` (`None` restores the variable).
+/// Set this thread's memo mode (`None` restores the default `MemoMode::On`).
 pub fn set_memo_mode(mode: Option<MemoMode>) {
     MODE_OVERRIDE.with(|m| m.set(mode));
 }
 
-/// Set this thread's smallest memoised subtree, overriding `RUSTKIT_LAYOUT_MEMO_MIN`.
+/// Set this thread's smallest memoised subtree (`None` restores the default `1`).
 pub fn set_memo_min_subtree(min: Option<usize>) {
     MIN_OVERRIDE.with(|m| m.set(min));
 }

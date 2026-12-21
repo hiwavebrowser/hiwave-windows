@@ -34,6 +34,17 @@ pub struct NetRequest {
     /// for it, and it is not cancelled when the document goes away.
     #[serde(default)]
     pub beacon: bool,
+    /// fetch()'s `referrer`: `about:client` (the page), `""` (none) or a URL of the page's own
+    /// origin, as the Request constructor resolved it. `None` (XHR) is the page.
+    #[serde(default)]
+    pub referrer: Option<String>,
+    /// fetch()'s `referrerPolicy`; `""` (the default, and XHR) takes the page's.
+    #[serde(default)]
+    pub referrer_policy: String,
+    /// The document's `<meta name=referrer>` policy when the request was made (the last valid
+    /// one), `""` when none: a meta that script inserted applies at once, as in Chrome.
+    #[serde(default)]
+    pub document_referrer_policy: String,
 }
 
 /// The outcome of one request, as the engine hands it back.

@@ -100,6 +100,17 @@ impl VarUses {
     fn add(&mut self, name: &str, bits: u8) {
         *self.reads.entry(name.to_string()).or_default() |= bits;
     }
+
+    /// VAR-USES-PER-SHEET: add `later`'s uses (those of the sheets after these), as noting them
+    /// after these would: read bits are a union, and each name's fed properties follow in order.
+    pub(crate) fn append(&mut self, later: &VarUses) {
+        for (name, bits) in &later.reads {
+            *self.reads.entry(name.clone()).or_default() |= bits;
+        }
+        for (name, fed) in &later.feeds {
+            self.feeds.entry(name.clone()).or_default().extend(fed.iter().cloned());
+        }
+    }
 }
 
 /// What a write of the custom property `name` reads across `sources`, following the custom

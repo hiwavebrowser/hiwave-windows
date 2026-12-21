@@ -7,8 +7,36 @@ impl ByteCompiler<'_> {
     /// Compiles a [`ModuleItemList`].
     #[inline]
     pub fn compile_module_item_list(&mut self, list: &ModuleItemList) {
+        // HIWAVE PATCH (using-runtime): a module may declare `using` at the top level.
+        let dispose = list.items().iter().any(|item| {
+            matches!(
+                item,
+                ModuleItem::StatementListItem(boa_ast::StatementListItem::Declaration(decl))
+                    if matches!(
+                        decl.as_ref(),
+                        boa_ast::Declaration::Lexical(
+                            boa_ast::declaration::LexicalDeclaration::Using(_)
+                        )
+                    )
+            ) || matches!(
+                item,
+                ModuleItem::ExportDeclaration(export)
+                    if matches!(
+                        export.as_ref(),
+                        ExportDeclaration::Declaration(boa_ast::Declaration::Lexical(
+                            boa_ast::declaration::LexicalDeclaration::Using(_)
+                        ))
+                    )
+            )
+        });
+        if dispose {
+            self.push_dispose_scope();
+        }
         for node in list.items() {
             self.compile_module_item(node);
+        }
+        if dispose {
+            self.pop_dispose_scope();
         }
     }
 

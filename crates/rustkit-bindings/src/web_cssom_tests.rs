@@ -35,6 +35,22 @@ fn ev(bindings: &DomBindings, script: &str) -> String {
 }
 
 #[test]
+fn just_listing_parser_sheets_does_not_dirty_layout() {
+    let bindings = bound();
+    let doc = Rc::new(Document::parse_html("<style></style><link rel=stylesheet href=/later.css>").unwrap());
+    bindings.set_document(doc.clone()).unwrap();
+    bindings.take_dirty();
+    let mut sheets = rustkit_dom::ParserSheets::default();
+    sheets.record(doc.get_elements_by_tag_name("link")[0].id, 1);
+    bindings.with_parser_sheets(&doc, &Rc::new(sheets), 0, || {
+        assert_eq!(ev(&bindings, "document.styleSheets.length"), "1");
+    });
+    assert_eq!(ev(&bindings, "document.styleSheets.length"), "2");
+    assert_eq!(bindings.take_dirty(), DomDirty::Clean);
+    assert_eq!(bindings.take_forced_layouts(), 0);
+}
+
+#[test]
 fn document_style_sheets_lists_style_and_stylesheet_links_in_order() {
     let b = bound();
     assert_eq!(

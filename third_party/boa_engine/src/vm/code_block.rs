@@ -149,6 +149,8 @@ pub(crate) struct Handler {
     pub(crate) start: Address,
     pub(crate) end: Address,
     pub(crate) environment_count: u32,
+    // HIWAVE PATCH (using-runtime): disposal stacks open when this handler was pushed.
+    pub(crate) dispose_count: u32,
     // HIWAVE PATCH (stop finally): the `finally` a stop unwinding through
     // this handler's range runs (`Vm::stop_finally`). `None` for a `catch`
     // without `finally` and for the engine's own handlers.
@@ -291,6 +293,10 @@ pub struct CodeBlock {
     // Used for identifying anonymous functions in compiled output and call frames.
     pub(crate) debug_id: u64,
 
+    /// HIWAVE PATCH (lazy-reparse): set on a stub: what it needs to compile its function, and that function once it
+    /// has been called. One pointer for every code block.
+    pub(crate) lazy: Option<Gc<crate::bytecompiler::LazyFunction>>,
+
     /// HIWAVE PATCH (regex-literal-cache): the compiled record of each regex literal evaluated in
     /// this code block (see `RegExp::from_literal`).
     #[unsafe_ignore_trace]
@@ -345,6 +351,7 @@ impl CodeBlock {
             global_fns: Box::default(),
             global_vars: Box::default(),
             debug_id: CodeBlock::get_next_codeblock_id(),
+            lazy: None,
             regexp_literals: Default::default(),
             #[cfg(feature = "trace")]
             traced: Cell::new(false),
@@ -521,6 +528,8 @@ impl CodeBlock {
     /// Returns an empty `String` if no operands are present.
     pub(crate) fn instruction_operands(&self, instruction: &Instruction) -> String {
         match instruction {
+            // HIWAVE PATCH (using-runtime)
+            Instruction::AddDisposableResource { src } => format!("src:{src}"),
             Instruction::SetRegisterFromAccumulator { dst }
             | Instruction::PopIntoRegister { dst }
             | Instruction::StoreZero { dst }
@@ -1014,6 +1023,8 @@ impl CodeBlock {
             | Instruction::AsyncGeneratorClose
             | Instruction::CreatePromiseCapability
             | Instruction::PopEnvironment
+            | Instruction::PushDisposeScope
+            | Instruction::DisposeScope
             | Instruction::IncrementLoopIteration
             | Instruction::IteratorNext
             | Instruction::SuperCallDerived
@@ -1023,10 +1034,7 @@ impl CodeBlock {
             | Instruction::PopPrivateEnvironment
             | Instruction::Generator
             | Instruction::AsyncGenerator => String::new(),
-            Instruction::Reserved2
-            | Instruction::Reserved3
-            | Instruction::Reserved4
-            | Instruction::Reserved5
+            Instruction::Reserved5
             | Instruction::Reserved6
             | Instruction::Reserved7
             | Instruction::Reserved8

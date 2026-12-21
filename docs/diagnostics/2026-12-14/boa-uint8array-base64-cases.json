@@ -1,0 +1,50 @@
+{
+ "from_base64_basic": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return [T(()=>A(Uint8Array.fromBase64('SGVsbG8='))), T(()=>A(Uint8Array.fromBase64('SGVsbG8'))), T(()=>A(Uint8Array.fromBase64(' SGVs\\n bG8= '))), T(()=>A(Uint8Array.fromBase64('')))].join('|')"
+ },
+ "from_base64_alphabet": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return [T(()=>A(Uint8Array.fromBase64('-_-_',{alphabet:'base64url'}))), T(()=>A(Uint8Array.fromBase64('-_-_'))), T(()=>A(Uint8Array.fromBase64('+/+/',{alphabet:'base64url'}))), T(()=>A(Uint8Array.fromBase64('+/+/',{alphabet:'base64'})))].join('|')"
+ },
+ "from_base64_last_chunk": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return [T(()=>A(Uint8Array.fromBase64('SGVsbG8',{lastChunkHandling:'strict'}))), T(()=>A(Uint8Array.fromBase64('SGVsbG9=',{lastChunkHandling:'strict'}))), T(()=>A(Uint8Array.fromBase64('SGVsbG9=',{lastChunkHandling:'loose'}))), T(()=>A(Uint8Array.fromBase64('SGVsbG8',{lastChunkHandling:'stop-before-partial'}))), T(()=>A(Uint8Array.fromBase64('SGVsbG8=',{lastChunkHandling:'stop-before-partial'}))), T(()=>A(Uint8Array.fromBase64('SGVsb',{lastChunkHandling:'loose'}))), T(()=>A(Uint8Array.fromBase64('SGVsb')))].join('|')"
+ },
+ "from_base64_padding_errors": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return [T(()=>A(Uint8Array.fromBase64('SGVsbG8=='))), T(()=>A(Uint8Array.fromBase64('SG=='))), T(()=>A(Uint8Array.fromBase64('S==='))), T(()=>A(Uint8Array.fromBase64('SGVs='))), T(()=>A(Uint8Array.fromBase64('SG= ='))), T(()=>A(Uint8Array.fromBase64('SGVs bG8=x')))].join('|')"
+ },
+ "from_base64_bad_arguments": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return [T(()=>Uint8Array.fromBase64(1)), T(()=>Uint8Array.fromBase64('AA',1)), T(()=>Uint8Array.fromBase64('AA',{alphabet:'x'})), T(()=>Uint8Array.fromBase64('AA',{alphabet:new String('base64')})), T(()=>Uint8Array.fromBase64('AA',{lastChunkHandling:'x'})), T(()=>A(Uint8Array.fromBase64('AA',null)))].join('|')"
+ },
+ "from_hex": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return [T(()=>A(Uint8Array.fromHex('cafe'))), T(()=>A(Uint8Array.fromHex('CAFE'))), T(()=>A(Uint8Array.fromHex(''))), T(()=>Uint8Array.fromHex('abc')), T(()=>Uint8Array.fromHex('zz')), T(()=>Uint8Array.fromHex(' ca')), T(()=>Uint8Array.fromHex(12))].join('|')"
+ },
+ "to_base64_and_to_hex": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return [T(()=>new Uint8Array([72,101,108,108,111]).toBase64()), T(()=>new Uint8Array([251,255,254]).toBase64()), T(()=>new Uint8Array([251,255,254]).toBase64({alphabet:'base64url'})), T(()=>new Uint8Array([72,101]).toBase64({omitPadding:true})), T(()=>new Uint8Array([72,101]).toBase64({omitPadding:false})), T(()=>new Uint8Array(0).toBase64()), T(()=>new Uint8Array([202,254,0,1]).toHex()), T(()=>new Uint8Array(0).toHex()), T(()=>new Uint8Array(1).toBase64({alphabet:'x'})), T(()=>new Uint8Array(1).toBase64(1))].join('|')"
+ },
+ "to_methods_reject_other_receivers": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return [T(()=>Uint8Array.prototype.toBase64.call(new Uint16Array(1))), T(()=>Uint8Array.prototype.toHex.call({})), T(()=>Uint8Array.prototype.toHex.call(new Uint8ClampedArray(1))), T(()=>typeof Uint16Array.prototype.toHex), T(()=>typeof Uint8Array.fromHex), T(()=>typeof Uint16Array.fromBase64)].join('|')"
+ },
+ "set_from_base64": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return (function(){ var t=new Uint8Array(4), r=t.setFromBase64('SGVsbG8='); var u=new Uint8Array(8), q=u.setFromBase64('SGVsbG8='); var w=new Uint8Array(3), z=w.setFromBase64('SGVsbG8='); return [r.read+','+r.written+':'+A(t), q.read+','+q.written+':'+A(u), z.read+','+z.written+':'+A(w), Object.keys(r).join(), Object.getPrototypeOf(r)===Object.prototype].join('|'); })()"
+ },
+ "set_from_base64_errors": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return (function(){ var t=new Uint8Array(6), e1=T(()=>t.setFromBase64('SGVs!!')); var u=new Uint8Array(6), e2=T(()=>u.setFromBase64('SGVsbG',{lastChunkHandling:'strict'})); var v=new Uint8Array(6), r=v.setFromBase64('SGVsbG',{lastChunkHandling:'stop-before-partial'}); return [e1+':'+A(t), e2+':'+A(u), r.read+','+r.written+':'+A(v), T(()=>t.setFromBase64(1)), T(()=>Uint8Array.prototype.setFromBase64.call(new Uint16Array(2),'AA'))].join('|'); })()"
+ },
+ "set_from_hex": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return (function(){ var t=new Uint8Array(2), r=t.setFromHex('cafebabe'); var u=new Uint8Array(4), q=u.setFromHex('cafe'); var w=new Uint8Array(4), e=T(()=>w.setFromHex('caZZ')); var x=new Uint8Array(4), e2=T(()=>x.setFromHex('cab')); return [r.read+','+r.written+':'+A(t), q.read+','+q.written+':'+A(u), e+':'+A(w), e2+':'+A(x), T(()=>t.setFromHex(1))].join('|'); })()"
+ },
+ "method_shapes": {
+  "setup": "",
+  "read": "function T(f){ try { return String(f()); } catch (e) { return e.name; } } function A(u){ return Array.from(u).join(); } return [Uint8Array.fromBase64.length, Uint8Array.fromHex.length, Uint8Array.prototype.toBase64.length, Uint8Array.prototype.toHex.length, Uint8Array.prototype.setFromBase64.length, Uint8Array.prototype.setFromHex.length, Uint8Array.prototype.toBase64.name, Object.keys(Uint8Array.prototype).length, Object.keys(Uint8Array).length, Object.getOwnPropertyDescriptor(Uint8Array.prototype,'toHex').enumerable].join('|')"
+ }
+}

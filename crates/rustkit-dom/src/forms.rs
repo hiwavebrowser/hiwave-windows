@@ -1627,9 +1627,9 @@ impl FormState {
     fn encode_url(entries: &[FormDataEntry]) -> Vec<u8> {
         let mut out = url::form_urlencoded::Serializer::new(String::new());
         for e in entries {
-            if let FormDataValue::String(v) = &e.value {
-                out.append_pair(&Self::crlf(&e.name), &Self::crlf(v));
-            }
+            // A file goes by its file name in a urlencoded body (HTML "convert to a list of name-value pairs").
+            let (FormDataValue::String(v) | FormDataValue::File { name: v, .. }) = &e.value;
+            out.append_pair(&Self::crlf(&e.name), &Self::crlf(v));
         }
         out.finish().into_bytes()
     }
@@ -1648,11 +1648,8 @@ impl FormState {
         let parts: Vec<String> = entries
             .iter()
             .filter_map(|e| {
-                if let FormDataValue::String(v) = &e.value {
-                    Some(format!("{}={}\r\n", e.name, v))
-                } else {
-                    None
-                }
+                let (FormDataValue::String(v) | FormDataValue::File { name: v, .. }) = &e.value;
+                Some(format!("{}={}\r\n", e.name, v))
             })
             .collect();
         parts.concat().into_bytes()

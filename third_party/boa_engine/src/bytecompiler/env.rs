@@ -51,4 +51,30 @@ impl ByteCompiler<'_> {
     pub(crate) fn pop_scope(&mut self) {
         self.current_open_environments_count -= 1;
     }
+
+    /// HIWAVE PATCH (using-runtime)
+    pub(crate) fn push_dispose_scope(&mut self) {
+        self.current_open_dispose_scopes += 1;
+        self.bytecode.emit_push_dispose_scope();
+    }
+
+    /// HIWAVE PATCH (using-runtime)
+    pub(crate) fn pop_dispose_scope(&mut self) {
+        self.current_open_dispose_scopes -= 1;
+        self.bytecode.emit_dispose_scope();
+    }
+
+    /// HIWAVE PATCH (using-runtime): a statement list declares `using` directly.
+    pub(crate) fn statement_list_has_sync_using(list: &boa_ast::StatementList) -> bool {
+        list.statements().iter().any(|item| {
+            matches!(
+                item,
+                boa_ast::StatementListItem::Declaration(decl)
+                    if matches!(
+                        decl.as_ref(),
+                        boa_ast::Declaration::Lexical(boa_ast::declaration::LexicalDeclaration::Using(_))
+                    )
+            )
+        })
+    }
 }

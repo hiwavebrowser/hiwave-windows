@@ -973,20 +973,74 @@ impl RegExp {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-escaperegexppattern
-    fn escape_pattern(src: &JsString, _flags: &JsString) -> JsValue {
+    ///
+    /// HIWAVE PATCH (regexp-slash-escape): `/` and line terminators are escaped only
+    /// when `"/" + source + "/" + flags` would otherwise parse as a different literal.
+    /// An identity-escaped `/` stays `\/`. A `/` inside a character class stays `/`
+    /// unless the `v` flag is set. A backslash followed by a line terminator becomes
+    /// the same escape as the terminator alone, so the source still parses.
+    fn escape_pattern(src: &JsString, flags: &JsString) -> JsValue {
         if src.is_empty() {
             js_string!("(?:)").into()
         } else {
             let mut s = Vec::with_capacity(src.len());
             let mut buf = [0; 2];
+            let unicode_sets = flags.contains(b'v');
+            let mut escaped = false;
+            let mut in_class = false;
             for c in src.code_points() {
+                if escaped {
+                    escaped = false;
+                    if matches!(
+                        c,
+                        CodePoint::Unicode('/' | '\n' | '\r' | '\u{2028}' | '\u{2029}')
+                    ) {
+                        // The pattern already has `\`; drop it and write the canonical escape.
+                        s.pop();
+                        match c {
+                            CodePoint::Unicode('/') => s.extend_from_slice(utf16!(r"\/")),
+                            CodePoint::Unicode('\n') => s.extend_from_slice(utf16!(r"\n")),
+                            CodePoint::Unicode('\r') => s.extend_from_slice(utf16!(r"\r")),
+                            CodePoint::Unicode('\u{2028}') => {
+                                s.extend_from_slice(utf16!(r"\u2028"));
+                            }
+                            CodePoint::Unicode('\u{2029}') => {
+                                s.extend_from_slice(utf16!(r"\u2029"));
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        match c {
+                            CodePoint::Unicode(ch) => {
+                                s.extend_from_slice(ch.encode_utf16(&mut buf));
+                            }
+                            CodePoint::UnpairedSurrogate(surr) => s.push(surr),
+                        }
+                    }
+                    continue;
+                }
                 match c {
+                    CodePoint::Unicode('\\') => {
+                        s.push(u16::from(b'\\'));
+                        escaped = true;
+                    }
+                    CodePoint::Unicode('[') if !unicode_sets => {
+                        in_class = true;
+                        s.push(u16::from(b'['));
+                    }
+                    CodePoint::Unicode(']') if !unicode_sets => {
+                        in_class = false;
+                        s.push(u16::from(b']'));
+                    }
+                    CodePoint::Unicode('/') if in_class && !unicode_sets => {
+                        s.push(u16::from(b'/'));
+                    }
                     CodePoint::Unicode('/') => s.extend_from_slice(utf16!(r"\/")),
                     CodePoint::Unicode('\n') => s.extend_from_slice(utf16!(r"\n")),
                     CodePoint::Unicode('\r') => s.extend_from_slice(utf16!(r"\r")),
                     CodePoint::Unicode('\u{2028}') => s.extend_from_slice(utf16!(r"\u2028")),
                     CodePoint::Unicode('\u{2029}') => s.extend_from_slice(utf16!(r"\u2029")),
-                    CodePoint::Unicode(c) => s.extend_from_slice(c.encode_utf16(&mut buf)),
+                    CodePoint::Unicode(ch) => s.extend_from_slice(ch.encode_utf16(&mut buf)),
                     CodePoint::UnpairedSurrogate(surr) => s.push(surr),
                 }
             }
