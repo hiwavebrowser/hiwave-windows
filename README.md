@@ -60,7 +60,7 @@ Why build our own engine?
 
 | | |
 |---|---|
-| Visual parity vs Chrome | **26 / 26** fixed test pages within threshold, mean difference **0.82%** (develop `52402dd5`, 2026-12-21, Chrome for Testing 148, measured on a Windows PC with a GPU) |
+| Visual parity vs Chrome | **26 / 26** fixed test pages within threshold, mean difference **0.82%** (develop `52402dd5`, 2026-12-21, Chrome for Testing 148, measured on a Windows PC with a GPU, `scripts/parity_swarm.py` run `nightly-20261221-0330`) |
 | Real websites in the RustKit app | **not measured on Windows yet** |
 | Engine source | synced from hiwave-macos; each sync and its test results are in `docs/ENGINE_SYNC_*.md` |
 
