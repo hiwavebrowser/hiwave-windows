@@ -1,0 +1,1440 @@
+{
+  "timestamp": "2026-12-21T20:55:10.521Z",
+  "viewport": {
+    "width": 800,
+    "height": 600
+  },
+  "elementCount": 55,
+  "elements": [
+    {
+      "selector": "html > body",
+      "tag": "body",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 0,
+        "y": 0,
+        "width": 800,
+        "height": 600,
+        "top": 0,
+        "right": 800,
+        "bottom": 600,
+        "left": 0
+      },
+      "client": {
+        "width": 800,
+        "height": 600
+      },
+      "scroll": {
+        "width": 800,
+        "height": 600,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > h1",
+      "tag": "h1",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 0,
+        "y": 0,
+        "width": 800,
+        "height": 65,
+        "top": 0,
+        "right": 800,
+        "bottom": 65,
+        "left": 0
+      },
+      "client": {
+        "width": 800,
+        "height": 65
+      },
+      "scroll": {
+        "width": 800,
+        "height": 65,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > p.note",
+      "tag": "p",
+      "id": null,
+      "className": "note",
+      "rect": {
+        "x": 0,
+        "y": 65,
+        "width": 800,
+        "height": 37,
+        "top": 65,
+        "right": 800,
+        "bottom": 102,
+        "left": 0
+      },
+      "client": {
+        "width": 800,
+        "height": 37
+      },
+      "scroll": {
+        "width": 800,
+        "height": 37,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "#panel",
+      "tag": "div",
+      "id": "panel",
+      "className": null,
+      "rect": {
+        "x": 40,
+        "y": 102,
+        "width": 420,
+        "height": 260,
+        "top": 102,
+        "right": 460,
+        "bottom": 362,
+        "left": 40
+      },
+      "client": {
+        "width": 416,
+        "height": 256
+      },
+      "scroll": {
+        "width": 416,
+        "height": 900,
+        "top": 45,
+        "left": 0
+      }
+    },
+    {
+      "selector": "#content",
+      "tag": "div",
+      "id": "content",
+      "className": null,
+      "rect": {
+        "x": 42,
+        "y": 59,
+        "width": 416,
+        "height": 900,
+        "top": 59,
+        "right": 458,
+        "bottom": 959,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 900
+      },
+      "scroll": {
+        "width": 416,
+        "height": 900,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(1)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 59,
+        "width": 416,
+        "height": 36,
+        "top": 59,
+        "right": 458,
+        "bottom": 95,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(1) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 68,
+        "width": 16.6875,
+        "height": 17,
+        "top": 68,
+        "right": 74.6875,
+        "bottom": 85,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(2)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 95,
+        "width": 416,
+        "height": 36,
+        "top": 95,
+        "right": 458,
+        "bottom": 131,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(2) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 104,
+        "width": 16.6875,
+        "height": 17,
+        "top": 104,
+        "right": 74.6875,
+        "bottom": 121,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(3)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 131,
+        "width": 416,
+        "height": 36,
+        "top": 131,
+        "right": 458,
+        "bottom": 167,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(3) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 140,
+        "width": 16.6875,
+        "height": 17,
+        "top": 140,
+        "right": 74.6875,
+        "bottom": 157,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(4)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 167,
+        "width": 416,
+        "height": 36,
+        "top": 167,
+        "right": 458,
+        "bottom": 203,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(4) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 176,
+        "width": 16.6875,
+        "height": 17,
+        "top": 176,
+        "right": 74.6875,
+        "bottom": 193,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(5)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 203,
+        "width": 416,
+        "height": 36,
+        "top": 203,
+        "right": 458,
+        "bottom": 239,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(5) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 212,
+        "width": 16.6875,
+        "height": 17,
+        "top": 212,
+        "right": 74.6875,
+        "bottom": 229,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(6)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 239,
+        "width": 416,
+        "height": 36,
+        "top": 239,
+        "right": 458,
+        "bottom": 275,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(6) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 248,
+        "width": 16.6875,
+        "height": 17,
+        "top": 248,
+        "right": 74.6875,
+        "bottom": 265,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(7)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 275,
+        "width": 416,
+        "height": 36,
+        "top": 275,
+        "right": 458,
+        "bottom": 311,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(7) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 284,
+        "width": 16.6875,
+        "height": 17,
+        "top": 284,
+        "right": 74.6875,
+        "bottom": 301,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(8)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 311,
+        "width": 416,
+        "height": 36,
+        "top": 311,
+        "right": 458,
+        "bottom": 347,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(8) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 320,
+        "width": 16.6875,
+        "height": 17,
+        "top": 320,
+        "right": 74.6875,
+        "bottom": 337,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(9)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 347,
+        "width": 416,
+        "height": 36,
+        "top": 347,
+        "right": 458,
+        "bottom": 383,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(9) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 356,
+        "width": 16.6875,
+        "height": 17,
+        "top": 356,
+        "right": 74.6875,
+        "bottom": 373,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(10)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 383,
+        "width": 416,
+        "height": 36,
+        "top": 383,
+        "right": 458,
+        "bottom": 419,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(10) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 392,
+        "width": 16.6875,
+        "height": 17,
+        "top": 392,
+        "right": 74.6875,
+        "bottom": 409,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(11)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 419,
+        "width": 416,
+        "height": 36,
+        "top": 419,
+        "right": 458,
+        "bottom": 455,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(11) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 428,
+        "width": 15.859375,
+        "height": 17,
+        "top": 428,
+        "right": 73.859375,
+        "bottom": 445,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(12)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 455,
+        "width": 416,
+        "height": 36,
+        "top": 455,
+        "right": 458,
+        "bottom": 491,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(12) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 464,
+        "width": 16.6875,
+        "height": 17,
+        "top": 464,
+        "right": 74.6875,
+        "bottom": 481,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(13)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 491,
+        "width": 416,
+        "height": 36,
+        "top": 491,
+        "right": 458,
+        "bottom": 527,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(13) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 500,
+        "width": 16.6875,
+        "height": 17,
+        "top": 500,
+        "right": 74.6875,
+        "bottom": 517,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(14)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 527,
+        "width": 416,
+        "height": 36,
+        "top": 527,
+        "right": 458,
+        "bottom": 563,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(14) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 536,
+        "width": 16.6875,
+        "height": 17,
+        "top": 536,
+        "right": 74.6875,
+        "bottom": 553,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(15)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 563,
+        "width": 416,
+        "height": 36,
+        "top": 563,
+        "right": 458,
+        "bottom": 599,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(15) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 572,
+        "width": 16.6875,
+        "height": 17,
+        "top": 572,
+        "right": 74.6875,
+        "bottom": 589,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(16)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 599,
+        "width": 416,
+        "height": 36,
+        "top": 599,
+        "right": 458,
+        "bottom": 635,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(16) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 608,
+        "width": 16.6875,
+        "height": 17,
+        "top": 608,
+        "right": 74.6875,
+        "bottom": 625,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(17)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 635,
+        "width": 416,
+        "height": 36,
+        "top": 635,
+        "right": 458,
+        "bottom": 671,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(17) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 644,
+        "width": 16.6875,
+        "height": 17,
+        "top": 644,
+        "right": 74.6875,
+        "bottom": 661,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(18)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 671,
+        "width": 416,
+        "height": 36,
+        "top": 671,
+        "right": 458,
+        "bottom": 707,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(18) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 680,
+        "width": 16.6875,
+        "height": 17,
+        "top": 680,
+        "right": 74.6875,
+        "bottom": 697,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(19)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 707,
+        "width": 416,
+        "height": 36,
+        "top": 707,
+        "right": 458,
+        "bottom": 743,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(19) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 716,
+        "width": 16.6875,
+        "height": 17,
+        "top": 716,
+        "right": 74.6875,
+        "bottom": 733,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(20)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 743,
+        "width": 416,
+        "height": 36,
+        "top": 743,
+        "right": 458,
+        "bottom": 779,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(20) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 752,
+        "width": 16.6875,
+        "height": 17,
+        "top": 752,
+        "right": 74.6875,
+        "bottom": 769,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(21)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 779,
+        "width": 416,
+        "height": 36,
+        "top": 779,
+        "right": 458,
+        "bottom": 815,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(21) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 788,
+        "width": 16.6875,
+        "height": 17,
+        "top": 788,
+        "right": 74.6875,
+        "bottom": 805,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(22)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 815,
+        "width": 416,
+        "height": 36,
+        "top": 815,
+        "right": 458,
+        "bottom": 851,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(22) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 824,
+        "width": 16.6875,
+        "height": 17,
+        "top": 824,
+        "right": 74.6875,
+        "bottom": 841,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(23)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 851,
+        "width": 416,
+        "height": 36,
+        "top": 851,
+        "right": 458,
+        "bottom": 887,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(23) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 860,
+        "width": 16.6875,
+        "height": 17,
+        "top": 860,
+        "right": 74.6875,
+        "bottom": 877,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(24)",
+      "tag": "div",
+      "id": null,
+      "className": "row",
+      "rect": {
+        "x": 42,
+        "y": 887,
+        "width": 416,
+        "height": 36,
+        "top": 887,
+        "right": 458,
+        "bottom": 923,
+        "left": 42
+      },
+      "client": {
+        "width": 416,
+        "height": 35
+      },
+      "scroll": {
+        "width": 416,
+        "height": 36,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "body > div:nth-of-type(1) > div > div.row:nth-of-type(24) > b",
+      "tag": "b",
+      "id": null,
+      "className": null,
+      "rect": {
+        "x": 58,
+        "y": 896,
+        "width": 16.6875,
+        "height": 17,
+        "top": 896,
+        "right": 74.6875,
+        "bottom": 913,
+        "left": 58
+      },
+      "client": {
+        "width": 0,
+        "height": 0
+      },
+      "scroll": {
+        "width": 0,
+        "height": 0,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "#state",
+      "tag": "div",
+      "id": "state",
+      "className": null,
+      "rect": {
+        "x": 40,
+        "y": 376,
+        "width": 720,
+        "height": 21,
+        "top": 376,
+        "right": 760,
+        "bottom": 397,
+        "left": 40
+      },
+      "client": {
+        "width": 720,
+        "height": 21
+      },
+      "scroll": {
+        "width": 720,
+        "height": 21,
+        "top": 0,
+        "left": 0
+      }
+    },
+    {
+      "selector": "#after",
+      "tag": "div",
+      "id": "after",
+      "className": null,
+      "rect": {
+        "x": 40,
+        "y": 415,
+        "width": 420,
+        "height": 70,
+        "top": 415,
+        "right": 460,
+        "bottom": 485,
+        "left": 40
+      },
+      "client": {
+        "width": 420,
+        "height": 70
+      },
+      "scroll": {
+        "width": 420,
+        "height": 70,
+        "top": 0,
+        "left": 0
+      }
+    }
+  ]
+}
