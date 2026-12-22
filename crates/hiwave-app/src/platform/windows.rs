@@ -11,6 +11,7 @@ use super::{
     PlatformManager, PlatformResult, WebViewEngine,
 };
 use muda::Menu;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tao::window::Window;
@@ -66,6 +67,36 @@ impl Default for WindowsPlatform {
     }
 }
 
+/// Open `what` (an address or a file) with the program Windows has for it.
+fn shell_open(what: &OsStr) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            window: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> isize;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    let wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain([0]).collect() };
+    if what.encode_wide().any(|unit| unit == 0) {
+        return Err("it contains a NUL".into());
+    }
+    let (operation, file) = (wide(OsStr::new("open")), wide(what));
+    // SAFETY: both strings end in NUL and live past the call; the null pointers are allowed.
+    let code = unsafe {
+        let null = std::ptr::null();
+        ShellExecuteW(std::ptr::null_mut(), operation.as_ptr(), file.as_ptr(), null, null, SW_SHOWNORMAL)
+    };
+    // Over 32 is success; the rest are error codes.
+    if code > 32 { Ok(()) } else { Err(format!("ShellExecute error {code}")) }
+}
+
 impl PlatformManager for WindowsPlatform {
     fn initialize_menu(&self, window: &Window, menu: &Menu) -> PlatformResult<()> {
         // Initialize menu for the window's HWND
@@ -87,14 +118,7 @@ impl PlatformManager for WindowsPlatform {
     fn open_external(&self, url: &str) -> PlatformResult<()> {
         debug!("Opening external URL: {}", url);
 
-        // Use 'cmd /C start' to open URLs on Windows
-        // The empty "" after start is the window title (required for URLs with special chars)
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map_err(|e| PlatformError::OpenExternalFailed(format!("{}: {}", url, e)))?;
-
-        Ok(())
+        shell_open(OsStr::new(url)).map_err(|e| PlatformError::OpenExternalFailed(format!("{}: {}", url, e)))
     }
 
     fn open_file(&self, path: &Path) -> PlatformResult<()> {
@@ -104,17 +128,7 @@ impl PlatformManager for WindowsPlatform {
 
         debug!("Opening file: {:?}", path);
 
-        // Convert path to string, handling potential Unicode issues
-        let path_str = path.to_str().ok_or_else(|| {
-            PlatformError::OpenFileFailed("Path contains invalid Unicode".to_string())
-        })?;
-
-        Command::new("cmd")
-            .args(["/C", "start", "", path_str])
-            .spawn()
-            .map_err(|e| PlatformError::OpenFileFailed(format!("{:?}: {}", path, e)))?;
-
-        Ok(())
+        shell_open(path.as_os_str()).map_err(|e| PlatformError::OpenFileFailed(format!("{:?}: {}", path, e)))
     }
 
     fn show_in_folder(&self, path: &Path) -> PlatformResult<()> {
