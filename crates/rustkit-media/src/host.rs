@@ -6,7 +6,7 @@
 //! contract between that host and the engine, with no AVFoundation in it:
 //!
 //! - [`MediaBackend`]: the engine sends commands and drains each player's snapshots at
-//!   its frame ticks. The real one is `avf_host::AvfHost` (feature `media-avf`); the
+//!   its frame ticks. The real one is `avf_host::AvfHost` (on macOS); the
 //!   engine's tests use a scripted fake.
 //! - [`VideoFrames`]: a player's frame slot. The host attaches a [`FramePuller`] (the
 //!   `AVPlayerItemVideoOutput`, which is `Send + Sync`) when it creates the player, and

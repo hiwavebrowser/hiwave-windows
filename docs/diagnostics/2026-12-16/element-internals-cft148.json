@@ -1,0 +1,185 @@
+{
+ "chrome": "Chrome/148.0.7778.216",
+ "cases": [
+  {
+   "name": "ctor",
+   "src": "typeof ElementInternals + '|' + typeof CustomStateSet",
+   "value": "function|function"
+  },
+  {
+   "name": "protoNames",
+   "src": "Object.getOwnPropertyNames(ElementInternals.prototype).sort().join()",
+   "value": "ariaActiveDescendantElement,ariaAtomic,ariaAutoComplete,ariaBrailleLabel,ariaBrailleRoleDescription,ariaBusy,ariaChecked,ariaColCount,ariaColIndex,ariaColIndexText,ariaColSpan,ariaControlsElements,ariaCurrent,ariaDescribedByElements,ariaDescription,ariaDetailsElements,ariaDisabled,ariaErrorMessageElements,ariaExpanded,ariaFlowToElements,ariaHasPopup,ariaHidden,ariaInvalid,ariaKeyShortcuts,ariaLabel,ariaLabelledByElements,ariaLevel,ariaLive,ariaModal,ariaMultiLine,ariaMultiSelectable,ariaOrientation,ariaPlaceholder,ariaPosInSet,ariaPressed,ariaReadOnly,ariaRelevant,ariaRequired,ariaRoleDescription,ariaRowCount,ariaRowIndex,ariaRowIndexText,ariaRowSpan,ariaSelected,ariaSetSize,ariaSort,ariaValueMax,ariaValueMin,ariaValueNow,ariaValueText,checkValidity,constructor,form,labels,reportValidity,role,setFormValue,setValidity,shadowRoot,states,validationMessage,validity,willValidate"
+  },
+  {
+   "name": "stateNames",
+   "src": "Object.getOwnPropertyNames(CustomStateSet.prototype).sort().join()",
+   "value": "add,clear,constructor,delete,entries,forEach,has,keys,size,values"
+  },
+  {
+   "name": "ctorCall",
+   "src": "(function(){try{new ElementInternals()}catch(e){return e.name+':'+e.message}})()",
+   "value": "TypeError:Failed to construct 'ElementInternals': Illegal constructor"
+  },
+  {
+   "name": "basic",
+   "src": "(function(){customElements.define('x-a',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var a=document.createElement('x-a');var i=a.i;return [Object.prototype.toString.call(i),i.form,i.shadowRoot,i.labels&&i.labels.length,i.willValidate,i.validity&&i.validity.valid,i.validationMessage===''].join('|')})()",
+   "value": "[object ElementInternals]|||0|true|true|true"
+  },
+  {
+   "name": "twice",
+   "src": "(function(){customElements.define('x-b',class extends HTMLElement{});var a=document.createElement('x-b');a.attachInternals();try{a.attachInternals()}catch(e){return e.name+':'+e.message}})()",
+   "value": "NotSupportedError:Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached."
+  },
+  {
+   "name": "plain",
+   "src": "(function(){var d=document.createElement('div');try{d.attachInternals()}catch(e){return e.name+':'+e.message}return 'ok'})()",
+   "value": "NotSupportedError:Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements."
+  },
+  {
+   "name": "undefinedCE",
+   "src": "(function(){var d=document.createElement('x-undef');try{d.attachInternals()}catch(e){return e.name+':'+e.message}return 'ok'})()",
+   "value": "NotSupportedError:Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements."
+  },
+  {
+   "name": "ariaReflect",
+   "src": "(function(){customElements.define('x-c',class extends HTMLElement{});var a=document.createElement('x-c');var i=a.attachInternals();i.ariaLabel='hi';i.role='button';return [i.ariaLabel,i.role,a.getAttribute('aria-label'),a.getAttribute('role'),a.ariaLabel,i.ariaDisabled].join('|')})()",
+   "value": "hi|button||||"
+  },
+  {
+   "name": "states",
+   "src": "(function(){customElements.define('x-d',class extends HTMLElement{});var a=document.createElement('x-d');var i=a.attachInternals();i.states.add('checked');i.states.add('foo');document.body.appendChild(a);var r=[i.states.size,i.states.has('checked'),[...i.states].join()];i.states.delete('checked');r.push(i.states.has('checked'));return r.join('|')})()",
+   "value": "2|true|checked,foo|false"
+  },
+  {
+   "name": "formAssoc",
+   "src": "(function(){customElements.define('x-e',class extends HTMLElement{static formAssociated=true});var a=document.createElement('x-e');var i=a.attachInternals();var f=document.getElementById('f');f.appendChild(a);return [i.form===f,i.willValidate,a.form===f,typeof a.form].join('|')})()",
+   "value": "true|true|false|undefined"
+  },
+  {
+   "name": "notFormAssoc",
+   "src": "(function(){customElements.define('x-f',class extends HTMLElement{});var a=document.createElement('x-f');var i=a.attachInternals();var r=[];['form','labels','willValidate','validity','validationMessage'].forEach(function(k){try{i[k];r.push(k+':ok')}catch(e){r.push(k+':'+e.name+':'+e.message)}});try{i.checkValidity()}catch(e){r.push('cv:'+e.name)}return r.join('|')+'|'+('form' in a)})()",
+   "value": "form:NotSupportedError:Failed to read the 'form' property from 'ElementInternals': The target element is not a form-associated custom element.|labels:NotSupportedError:Failed to read the 'labels' property from 'ElementInternals': The target element is not a form-associated custom element.|willValidate:NotSupportedError:Failed to read the 'willValidate' property from 'ElementInternals': The target element is not a form-associated custom element.|validity:NotSupportedError:Failed to read the 'validity' property from 'ElementInternals': The target element is not a form-associated custom element.|validationMessage:NotSupportedError:Failed to read the 'validationMessage' property from 'ElementInternals': The target element is not a form-associated custom element.|cv:NotSupportedError|false"
+  },
+  {
+   "name": "setFormValue",
+   "src": "(function(){customElements.define('x-g',class extends HTMLElement{static formAssociated=true});var a=document.createElement('x-g');a.setAttribute('name','n');var i=a.attachInternals();var f=document.getElementById('f');f.appendChild(a);i.setFormValue('v1');return new URLSearchParams(new FormData(f)).toString()})()",
+   "value": "n=v1"
+  },
+  {
+   "name": "setFormValueNotAssoc",
+   "src": "(function(){customElements.define('x-h',class extends HTMLElement{});var a=document.createElement('x-h');var i=a.attachInternals();try{i.setFormValue('v')}catch(e){return e.name+':'+e.message}})()",
+   "value": "NotSupportedError:Failed to execute 'setFormValue' on 'ElementInternals': The target element is not a form-associated custom element."
+  },
+  {
+   "name": "setValidity",
+   "src": "(function(){customElements.define('x-i',class extends HTMLElement{static formAssociated=true});var a=document.createElement('x-i');var i=a.attachInternals();var f=document.getElementById('f');f.appendChild(a);i.setValidity({valueMissing:true},'need');return [i.validity.valid,i.validity.valueMissing,i.validationMessage,i.checkValidity(),f.checkValidity(),i.willValidate].join('|')})()",
+   "value": "false|true|need|false|false|true"
+  },
+  {
+   "name": "shadowRoot",
+   "src": "(function(){customElements.define('x-j',class extends HTMLElement{});var a=document.createElement('x-j');var i=a.attachInternals();var before=i.shadowRoot;var s=a.attachShadow({mode:'closed'});return [before, i.shadowRoot===s, a.shadowRoot].join('|')})()",
+   "value": "|true|"
+  },
+  {
+   "name": "upgradeInternals",
+   "src": "(function(){var a=document.createElement('x-k');var r;try{a.attachInternals()}catch(e){r=e.name}customElements.define('x-k',class extends HTMLElement{});return r+'|'+typeof a.attachInternals})()",
+   "value": "NotSupportedError|function"
+  },
+  {
+   "name": "disabledFA",
+   "src": "(function(){var log=[];customElements.define('x-l',class extends HTMLElement{static formAssociated=true;formDisabledCallback(d){log.push('d'+d)}formAssociatedCallback(f){log.push('a'+(f&&f.id))}});var a=document.createElement('x-l');var f=document.getElementById('f');f.appendChild(a);a.setAttribute('disabled','');return log.join()})()",
+   "value": "af,dtrue"
+  },
+  {
+   "name": "disabledInternals",
+   "src": "(function(){customElements.define('x-m',class extends HTMLElement{static disabledFeatures=['internals']});var a=document.createElement('x-m');try{a.attachInternals();return 'ok'}catch(e){return e.name+':'+e.message}})()",
+   "value": "NotSupportedError:Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals is disabled by disabledFeature static field."
+  },
+  {
+   "name": "upgradeAssoc",
+   "src": "(function(){var log=[];var f=document.createElement('form');f.id='f2';f.innerHTML='<x-n id=n1></x-n>';document.body.appendChild(f);customElements.define('x-n',class extends HTMLElement{static formAssociated=true;formAssociatedCallback(fm){log.push('a'+(fm&&fm.id))}});return log.join()})()",
+   "value": "af2"
+  },
+  {
+   "name": "entryOrder",
+   "src": "(function(){customElements.define('x-o',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var f=document.createElement('form');f.innerHTML='<input name=a value=1><x-o name=b></x-o><input name=c value=3>';document.body.appendChild(f);f.querySelector('x-o').i.setFormValue('B');return Array.from(new FormData(f)).map(function(e){return e.join('=')}).join(';')})()",
+   "value": "a=1;b=B;c=3"
+  },
+  {
+   "name": "noNameFormDataValue",
+   "src": "(function(){customElements.define('x-p',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var f=document.createElement('form');f.innerHTML='<x-p></x-p><x-p name=q></x-p>';document.body.appendChild(f);var xs=f.querySelectorAll('x-p');var d=new FormData();d.append('k','v');xs[0].i.setFormValue(d);xs[1].i.setFormValue('s');return Array.from(new FormData(f)).map(function(e){return e.join('=')}).join(';')})()",
+   "value": "k=v;q=s"
+  },
+  {
+   "name": "formValueClone",
+   "src": "(function(){customElements.define('x-q',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var f=document.createElement('form');f.innerHTML='<x-q name=z></x-q>';document.body.appendChild(f);var d=new FormData();d.append('k','v');f.firstChild.i.setFormValue(d);d.append('late','1');return Array.from(new FormData(f)).map(function(e){return e.join('=')}).join(';')})()",
+   "value": "k=v"
+  },
+  {
+   "name": "patchedProto",
+   "src": "(function(){customElements.define('x-r',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var f=document.createElement('form');f.innerHTML='<x-r name=r></x-r>';document.body.appendChild(f);var grabbed=0;var orig=ElementInternals.prototype.checkValidity;ElementInternals.prototype.checkValidity=function(){grabbed++;return true};var res=f.checkValidity();ElementInternals.prototype.checkValidity=orig;return grabbed+'|'+res})()",
+   "value": "0|true"
+  },
+  {
+   "name": "invalidTrusted",
+   "src": "(function(){customElements.define('x-s',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var f=document.createElement('form');f.innerHTML='<x-s name=s></x-s>';document.body.appendChild(f);var x=f.firstChild;var t=[];x.addEventListener('invalid',function(e){t.push(e.isTrusted+'|'+e.cancelable+'|'+e.bubbles)});x.i.setValidity({customError:true},'bad');var r=f.checkValidity();return r+'|'+t.join()})()",
+   "value": "false|true|true|false"
+  },
+  {
+   "name": "entryOrderSubmitter",
+   "src": "(function(){customElements.define('x-u',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var f=document.createElement('form');f.innerHTML='<input name=a value=1><button name=go value=pressed type=submit>go</button><x-u name=b></x-u><input name=c value=3><input type=submit name=other value=o>';document.body.appendChild(f);f.querySelector('x-u').i.setFormValue('B');return Array.from(new FormData(f,f.querySelector('button'))).map(function(e){return e.join('=')}).join(';')+'|'+Array.from(new FormData(f)).map(function(e){return e.join('=')}).join(';')})()",
+   "value": "a=1;go=pressed;b=B;c=3|a=1;b=B;c=3"
+  },
+  {
+   "name": "entryOrderMixed",
+   "src": "(function(){customElements.define('x-t',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var f=document.createElement('form');f.innerHTML='<input name=a value=1 dirname=a.dir><fieldset disabled><input name=dis value=x></fieldset><x-t name=b></x-t><select name=s><option value=o1 selected disabled>1</option><option value=o2>2</option></select><textarea name=t dirname=t.dir>tx</textarea><input type=checkbox name=ck><input type=checkbox name=ck2 checked><select name=m multiple><option value=m1 selected>1</option><option value=m2 selected>2</option></select><x-t name=e></x-t><input name=z value=9>';document.body.appendChild(f);var xs=f.querySelectorAll('x-t');xs[0].i.setFormValue('B');xs[1].i.setFormValue('E');return Array.from(new FormData(f)).map(function(e){return e.join('=')}).join(';')})()",
+   "value": "a=1;a.dir=ltr;b=B;t=tx;t.dir=ltr;ck2=on;m=m1;m=m2;e=E;z=9"
+  },
+  {
+   "name": "forgedSetFormValue",
+   "src": "(function(){customElements.define('x-u1',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var a=document.createElement('x-u1');try{ElementInternals.prototype.setFormValue.call(a.i.validity,'forged');return 'no throw'}catch(e){return e.name+':'+e.message}})()",
+   "value": "TypeError:Illegal invocation"
+  },
+  {
+   "name": "forgedSetValidity",
+   "src": "(function(){customElements.define('x-u2',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var a=document.createElement('x-u2');try{ElementInternals.prototype.setValidity.call(a.i.validity,{customError:true},'m');return 'no throw'}catch(e){return e.name+':'+e.message}})()",
+   "value": "TypeError:Illegal invocation"
+  },
+  {
+   "name": "forgedStates",
+   "src": "(function(){customElements.define('x-u3',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var a=document.createElement('x-u3');try{Object.getOwnPropertyDescriptor(ElementInternals.prototype,'states').get.call(a.i.validity);return 'no throw'}catch(e){return e.name+':'+e.message}})()",
+   "value": "TypeError:Illegal invocation"
+  },
+  {
+   "name": "forgedAria",
+   "src": "(function(){customElements.define('x-u4',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var a=document.createElement('x-u4');try{Object.getOwnPropertyDescriptor(ElementInternals.prototype,'ariaLabel').set.call(a.i.validity,'x');return 'no throw'}catch(e){return e.name+':'+e.message}})()",
+   "value": "TypeError:Illegal invocation"
+  },
+  {
+   "name": "forgedValidityGetter",
+   "src": "(function(){customElements.define('x-u5',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var a=document.createElement('x-u5');try{Object.getOwnPropertyDescriptor(ValidityState.prototype,'valid').get.call(a.i);return 'no throw'}catch(e){return e.name+':'+e.message}})()",
+   "value": "TypeError:Illegal invocation"
+  },
+  {
+   "name": "forgedForm",
+   "src": "(function(){customElements.define('x-u6',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var a=document.createElement('x-u6');try{Object.getOwnPropertyDescriptor(ElementInternals.prototype,'form').get.call(a.i.validity);return 'no throw'}catch(e){return e.name+':'+e.message}})()",
+   "value": "TypeError:Illegal invocation"
+  },
+  {
+   "name": "anchorInShadow",
+   "src": "(function(){customElements.define('x-u7',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals();this.s=this.attachShadow({mode:'open'});this.s.innerHTML='<input id=in>'}});var a=document.createElement('x-u7');try{a.i.setValidity({customError:true},'m',a.s.getElementById('in'));return 'ok:'+a.i.validity.customError}catch(e){return e.name+':'+e.message}})()",
+   "value": "ok:true"
+  },
+  {
+   "name": "anchorOutside",
+   "src": "(function(){customElements.define('x-u8',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var a=document.createElement('x-u8');var o=document.createElement('input');try{a.i.setValidity({customError:true},'m',o);return 'ok'}catch(e){return e.name+':'+e.message}})()",
+   "value": "NotFoundError:Failed to execute 'setValidity' on 'ElementInternals': The Element argument should be a shadow-including inclusive descendant of the target element."
+  },
+  {
+   "name": "anchorSelf",
+   "src": "(function(){customElements.define('x-u9',class extends HTMLElement{static formAssociated=true;constructor(){super();this.i=this.attachInternals()}});var a=document.createElement('x-u9');try{a.i.setValidity({customError:true},'m',a);return 'ok'}catch(e){return e.name+':'+e.message}})()",
+   "value": "ok"
+  }
+ ]
+}

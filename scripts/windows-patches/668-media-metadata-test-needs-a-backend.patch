@@ -1,0 +1,18 @@
+Windows: media_fetch_tests::media_fetches_carry_chrome_148s_media_metadata (new upstream, MEDIA-DEST)
+needs a media backend to fetch the file ("/v.mp4 was not fetched"; found by refresh #26). Ignored on
+Windows like the other tests in this file (661).
+
+Remove with 661 when Windows has a media backend.
+
+diff --git a/crates/rustkit-engine/src/tests/media_fetch_tests.rs b/crates/rustkit-engine/src/tests/media_fetch_tests.rs
+index 17ce831c..bab171b1 100644
+--- a/crates/rustkit-engine/src/tests/media_fetch_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_fetch_tests.rs
+@@ -247,6 +247,7 @@ fn media_is_fetched_by_range() {
+ /// own destination, `no-cors`, `Accept: */*` and an identity `Accept-Encoding`, so a byte
+ /// range is a range of the resource itself.
+ #[test]
++#[cfg_attr(windows, ignore = "Windows media backend row: MEDIA-AVF plays media through AVFoundation (macOS only); Windows has no backend yet")]
+ fn media_fetches_carry_chrome_148s_media_metadata() {
+     let server = serve_media(vec![
+         (

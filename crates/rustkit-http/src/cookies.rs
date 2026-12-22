@@ -209,6 +209,22 @@ impl CookieJar {
         notify(observer, changes);
     }
 
+    /// Forget every cookie (clearing browsing data). The owner is told to
+    /// drop each persistent one, under the lock as [`Self::set`] does, so
+    /// none comes back on the next launch (R1 6302569261 on #1843).
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let observer = self.observer.lock().unwrap_or_else(|e| e.into_inner());
+        let observer = observer.0.as_ref();
+        let changes = if observer.is_some() {
+            guard.0.iter().filter(|c| c.persistent()).map(|c| CookieChange::Remove(c.key())).collect()
+        } else {
+            Vec::new()
+        };
+        guard.0.clear();
+        notify(observer, changes);
+    }
+
     /// The `Cookie` header for a request to `url`, or `None` with nothing
     /// to send. `for_script` leaves out `HttpOnly` ones (`document.cookie`).
     pub fn header_for(&self, url: &Url, for_script: bool) -> Option<String> {
@@ -497,6 +513,19 @@ mod tests {
             jar.header_for(&url("https://example.com/shop/x"), false).as_deref(),
             Some("a=1")
         );
+    }
+
+    /// CLEAR-DATA-COOKIES. Suite: `cargo test -p rustkit-http --lib`.
+    #[test]
+    fn clear_forgets_every_cookie() {
+        let jar = CookieJar::new();
+        let u = url("https://example.com/");
+        jar.set(&u, "a=1", CookieSource::Http);
+        jar.set(&u, "h=1; HttpOnly", CookieSource::Http);
+        jar.clear();
+        assert_eq!(jar.header_for(&u, false), None);
+        jar.set(&u, "b=2", CookieSource::Http);
+        assert_eq!(jar.header_for(&u, false).as_deref(), Some("b=2"), "the jar still takes new ones");
     }
 
     /// MULTI-VIEW-TABS: every tab's engine shares one jar, so a panic on one

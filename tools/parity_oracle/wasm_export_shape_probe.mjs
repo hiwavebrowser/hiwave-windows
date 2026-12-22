@@ -1,4 +1,4 @@
-import { chromium } from '/home/petec/repos/hiwave-linux-3way2/tools/parity_oracle/node_modules/playwright/index.mjs';
+import { chromium } from './node_modules/playwright/index.mjs';
 const b = await chromium.launch({ executablePath: process.env.PARITY_CHROME_PATH, headless: true });
 const p = await b.newPage();
 const v = await p.evaluate(() => {

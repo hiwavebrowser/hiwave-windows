@@ -177,7 +177,11 @@ impl CodeBlock {
                     );
                     graph.add_edge(previous_pc, pc, None, Color::None, EdgeStyle::Line);
                 }
-                Instruction::PopEnvironment => {
+                // HIWAVE PATCH (using-runtime): disposal opcodes have no register operands.
+                Instruction::PopEnvironment
+                | Instruction::PushDisposeScope
+                | Instruction::DisposeScope
+                | Instruction::AddDisposableResource { .. } => {
                     graph.add_node(previous_pc, NodeShape::None, label.into(), Color::None);
                     graph.add_edge(previous_pc, pc, None, Color::None, EdgeStyle::Line);
                 }
@@ -376,10 +380,7 @@ impl CodeBlock {
                 Instruction::Return | Instruction::ReturnRegister { .. } => {
                     graph.add_node(previous_pc, NodeShape::Diamond, label.into(), Color::Red);
                 }
-                Instruction::Reserved2
-                | Instruction::Reserved3
-                | Instruction::Reserved4
-                | Instruction::Reserved5
+                Instruction::Reserved5
                 | Instruction::Reserved6
                 | Instruction::Reserved7
                 | Instruction::Reserved8

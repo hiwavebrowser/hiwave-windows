@@ -50,6 +50,24 @@ def git(*args, cwd):
                         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t.invalid"})
 
 
+def landed_repo(path, batches):
+    """A repo whose develop has one first-parent batch merge per number, as GitHub writes them."""
+    path.mkdir(parents=True)
+    git("init", "-q", "-b", "develop", cwd=path)
+    (path / "f").write_text("0\n", encoding="utf-8")
+    git("add", "f", cwd=path)
+    git("commit", "-q", "-m", "init", cwd=path)
+    for n in batches:
+        n = str(n)   # a recut batch is batch/NNNc
+        git("checkout", "-q", "-b", "batch/" + n, cwd=path)
+        (path / "f").write_text(n + "\n", encoding="utf-8")
+        git("commit", "-q", "-am", "work " + n, cwd=path)
+        git("checkout", "-q", "develop", cwd=path)
+        git("merge", "-q", "--no-ff", "-m", "Merge pull request #%d from org/batch/%s" % (len(n) + 1000, n),
+            "batch/" + n, cwd=path)
+    return path
+
+
 class Fixture:
     def __init__(self, d):
         self.home = Path(d) / "home"
@@ -139,13 +157,16 @@ class Fixture:
         (self.queue / "lanes" / "running" / "r1-x.cmd").write_text("ls runs/batch300/bins\n", encoding="utf-8")
         (self.queue / "done").mkdir()
         (self.queue / "done" / "a-gate100.cmd").write_text("python3 scripts/gate/gate.py run batch100\n", encoding="utf-8")
+        # What landed is read from develop's batch merges (R2 6397057983: never from bank/ names).
+        self.repo = landed_repo(self.home / "repo", [101, 102])
 
     def env(self, **extra):
         e = {**os.environ, "HOME": str(self.home), "DISK_SWEEP_WORKTREES": str(self.wt),
              "DISK_SWEEP_GROK": str(self.grok), "DISK_SWEEP_C2X": str(self.c2x),
              "HIWAVE_GATE_STORE": str(self.store), "DISK_SWEEP_QUEUES": str(self.queue),
              "DISK_SWEEP_LOG": str(self.log), "DISK_SWEEP_FLOOR_GB": "0",
-             "DISK_SWEEP_ALERT_CMD": "true"}
+             "DISK_SWEEP_ALERT_CMD": "true", "DISK_SWEEP_REPO": str(self.repo),
+             "DISK_SWEEP_DEVELOP_REF": "develop"}
         e.update(extra)
         return e
 
@@ -204,11 +225,92 @@ class DiskSweep(unittest.TestCase):
             self.assertFalse((fx.run_old / sub).exists(), sub)
             self.assertTrue((fx.run_live / sub).exists(), "the running gate's batch is never touched: " + sub)
             self.assertTrue((fx.run_lane / sub).exists(), "a running lane job's batch is never touched: " + sub)
-            self.assertTrue((fx.run_new / sub).exists(), "a run under 7 days old stays: " + sub)
+            self.assertTrue((fx.run_new / sub).exists(), "a run written today stays: " + sub)
         for keep in ("logs", "state.json", "times.txt", "batch.toml", "results.json"):
             self.assertTrue((fx.run_old / keep).exists(), keep)
         # Every deletion is logged with its size.
         self.assertRegex(log, r"DELETE .*target .*KB .*old-task/target")
+
+    def make_runs(self, names, days=3):
+        made = {}
+        for name in names:
+            r = self.fx.store / "runs" / name
+            for sub in ("bins", "ab", "logs"):
+                (r / sub).mkdir(parents=True)
+                (r / sub / "f").write_bytes(b"y" * 4096)
+            age(r, days * DAY)
+            made[name] = r
+        return made
+
+    def landed_check(self, bank_names):
+        """KEEP-RULES 2026-12-17: runs/ heavy subdirs go after 2 days idle, not 7. Landed = a batch merge on
+        develop. The runs of the two newest landed batches, and of any batch past the newest landed one, stay
+        whole. bank/ is never read for this and never touched."""
+        fx = self.fx
+        fx.repo = landed_repo(fx.home / "repo-b", [239, 240, 241, 242])
+        bank = fx.store / "bank"
+        bank.mkdir(exist_ok=True)
+        for name in bank_names:
+            (bank / name).mkdir()
+            (bank / name / "results.json").write_text("{}", encoding="utf-8")
+        made = self.make_runs(["batch240", "batch241", "batch242", "batch242-try1", "batch243", "batch239-try1",
+                               "pr-run"])
+        r = sweep(fx)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        gone = lambda n: not (made[n] / "bins").exists() and not (made[n] / "ab").exists()  # noqa: E731
+        whole = lambda n: (made[n] / "bins").exists() and (made[n] / "ab").exists()  # noqa: E731
+        self.assertTrue(gone("batch240"), "landed, idle 3 days, not one of the two newest landed")
+        self.assertTrue(gone("batch239-try1"), "a try of a batch that landed long ago, idle 3 days")
+        self.assertTrue(gone("pr-run"), "a run not named batchNNN: the 2-day rule alone")
+        for n in ("batch241", "batch242", "batch242-try1"):
+            self.assertTrue(whole(n), n + " belongs to one of the two newest landed batches")
+        self.assertTrue(whole("batch243"), "not landed yet (past the newest batch merge on develop)")
+        for n in made:
+            self.assertTrue((made[n] / "logs" / "f").exists(), "logs always stay: " + n)
+        for n in bank_names:
+            self.assertTrue((bank / n / "results.json").exists(), "bank/ is never touched: " + n)
+
+    def test_runs_keep_2_days_but_the_last_two_landed_and_unlanded_batches_stay(self):
+        self.landed_check(["batch238", "batch240", "batch241", "batch242"])
+
+    def test_eval_entries_in_the_bank_do_not_move_what_counts_as_landed(self):
+        """R2 6397057983 probe 1: bank/batch9893 and batch9895 are eval entries, not landed batches."""
+        self.landed_check(["batch241", "batch242", "batch9893", "batch9895", "notes"])
+
+    def test_a_recut_batch_merge_counts_as_landed(self):
+        """R2 6397800238 should-fix: batch/242c (a recut) landed 242; 243 is past it, 240 is not one of the newest two."""
+        fx = self.fx
+        fx.repo = landed_repo(fx.home / "repo-c", [240, 241, "242c"])
+        made = self.make_runs(["batch240", "batch242", "batch243"])
+        r = sweep(fx)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((made["batch240"] / "bins").exists())
+        self.assertTrue((made["batch242"] / "bins").exists())
+        self.assertTrue((made["batch243"] / "bins").exists())
+        self.assertIn("landed batches kept whole: 241 242", fx.log.read_text(encoding="utf-8"))
+
+    def test_an_empty_bank_does_not_turn_the_protections_off(self):
+        """R2 6397057983 probe 2."""
+        self.landed_check([])
+
+    def test_when_landed_batches_cannot_be_read_no_run_is_touched(self):
+        """Fail closed: no repo, or a develop with no batch merge, and the runs step deletes nothing."""
+        fx = self.fx
+        made = self.make_runs(["batch241", "batch243", "pr-run"], days=9)
+        for repo in (fx.home / "no-such-repo", landed_repo(fx.home / "repo-empty", [])):
+            fx.repo = repo
+            r = sweep(fx)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for n in made:
+                self.assertTrue((made[n] / "bins").exists(), "%s with %s" % (n, repo.name))
+            self.assertTrue((fx.run_old / "bins").exists())
+            self.assertIn("SKIP gate store runs", fx.log.read_text(encoding="utf-8"))
+
+    def test_the_run_idle_age_is_a_setting(self):
+        fx = self.fx
+        r = sweep(fx, DISK_SWEEP_RUN_IDLE_MIN="20160")   # 14 days: batch100 (8 days idle) stays
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue((fx.run_old / "bins").exists())
 
     def test_worktree_report_labels_and_symlinks(self):
         fx = self.fx

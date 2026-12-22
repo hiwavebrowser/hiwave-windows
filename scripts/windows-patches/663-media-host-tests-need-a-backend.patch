@@ -6,10 +6,10 @@ media fetch and load tests (the Windows media backend row).
 
 Remove when Windows has a media backend.
 
-diff --git a/crates/rustkit-engine/src/media_host_tests.rs b/crates/rustkit-engine/src/media_host_tests.rs
+diff --git a/crates/rustkit-engine/src/tests/media_host_tests.rs b/crates/rustkit-engine/src/tests/media_host_tests.rs
 index 0b5c8d9b..2d310c1c 100644
---- a/crates/rustkit-engine/src/media_host_tests.rs
-+++ b/crates/rustkit-engine/src/media_host_tests.rs
+--- a/crates/rustkit-engine/src/tests/media_host_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_host_tests.rs
 @@ -339,6 +339,7 @@ fn rgb(value: &serde_json::Value) -> [u8; 3] {
  /// a new player, and the old one is destroyed; so is the player of an element that
  /// leaves the document.

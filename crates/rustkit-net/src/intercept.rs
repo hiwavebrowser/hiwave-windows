@@ -272,7 +272,9 @@ mod tests {
             referrer: None,
             referrer_policy: Default::default(),
             destination: crate::RequestDestination::Other,
+            mode: None,
             is_replay_proxied: false,
+            user_activation: false,
         }
     }
 

@@ -1,7 +1,7 @@
 /**
  * realsite_launch.mjs - launch options for the real-site board's Chrome oracle.
  *
- * Headless by default. Headed (Pete, A1, 2026-09-26) is opt-in: the
+ * Headless by default. Headed (owner, A1, 2026-09-26) is opt-in: the
  * HeadlessChrome identity gets some oracle pages blocked (x "Access denied",
  * carvana Cloudflare), and Chrome identifying as itself is not evasion: no
  * webdriver change, no spoofing, no challenge solving.

@@ -220,7 +220,8 @@
                 var loc = {
                     href: u.href, origin: u.origin, protocol: u.protocol, host: u.host, hostname: u.hostname,
                     port: u.port, pathname: u.pathname, search: u.search, hash: u.hash,
-                    ua: g.navigator ? String(g.navigator.userAgent) : ''
+                    ua: g.navigator ? String(g.navigator.userAgent) : '',
+                    langs: g.navigator && g.navigator.languages ? Array.prototype.slice.call(g.navigator.languages).map(String) : []
                 };
                 var id = spawn(source, name, jsonStringify(loc));
                 if (!id) { failLoad(self, st); return; }

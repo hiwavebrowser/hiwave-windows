@@ -40,8 +40,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 TEXT = REPO / "crates" / "rustkit-layout" / "src" / "text.rs"
 LIB = REPO / "crates" / "rustkit-layout" / "src" / "lib.rs"
-MATRIX = REPO / "crates" / "rustkit-engine" / "src" / "nested_layout_matrix_tests.rs"
-FLEX_AR = REPO / "crates" / "rustkit-engine" / "src" / "flex_aspect_ratio_tests.rs"
+MATRIX = REPO / "crates" / "rustkit-engine" / "src" / "tests" / "nested_layout_matrix_tests.rs"
+FLEX_AR = REPO / "crates" / "rustkit-engine" / "src" / "tests" / "flex_aspect_ratio_tests.rs"
 BS = chr(92)  # a backslash, built here so no literal backslash sits in this source
 
 

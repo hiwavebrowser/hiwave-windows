@@ -1,7 +1,7 @@
 //! A click in a real window must reach the link under it, at any window
 //! size (Z lane I0, 2026-10-03).
 //!
-//! Pete's live testing: plain link clicks failed, and a resized window
+//! The owner's live testing: plain link clicks failed, and a resized window
 //! showed the page at the wrong scale. This walks the path a click takes in
 //! hiwave-app, without the app: AppKit's hit test picks the content NSView,
 //! the view queues the point, and the point goes to `Engine::click_at_point`

@@ -85,6 +85,8 @@ where
 
         let mut has_proto = false;
         let mut duplicate_proto_position = None;
+        // HIWAVE PATCH (object-rest-comma): remember a comma after the last property.
+        let mut trailing_comma = false;
 
         let end = loop {
             if let Some(token) = cursor.next_if(Punctuator::CloseBlock, interner)? {
@@ -95,6 +97,7 @@ where
 
             let property = PropertyDefinition::new(self.allow_yield, self.allow_await)
                 .parse(cursor, interner)?;
+            trailing_comma = false;
 
             if let PropertyDefinitionNode::Property(PropertyNameNode::Literal(ident), _) = property
                 && ident.sym() == Sym::__PROTO__
@@ -121,6 +124,7 @@ where
                     "object literal",
                 ));
             }
+            trailing_comma = true;
         };
 
         if let Some(position) = duplicate_proto_position
@@ -136,7 +140,8 @@ where
         }
 
         let start = open_block_token.span().start();
-        Ok(literal::ObjectLiteral::new(elements, Span::new(start, end)))
+        Ok(literal::ObjectLiteral::new(elements, Span::new(start, end))
+            .with_trailing_comma(trailing_comma))
     }
 }
 
@@ -201,6 +206,9 @@ where
 
         let token = cursor.peek(0, interner).or_abrupt()?;
         let start_linear_pos = token.linear_span().start();
+        let start_position = token.span().start();
+        cursor.record_function_start(start_linear_pos, start_position); // HIWAVE PATCH (lazy-reparse)
+        let token = cursor.peek(0, interner).or_abrupt()?;
 
         match token.kind() {
             TokenKind::Keyword((Keyword::Async, true)) if is_keyword => {
@@ -280,6 +288,9 @@ where
 
         let token = cursor.peek(0, interner).or_abrupt()?;
         let start_linear_pos = token.linear_span().start();
+        let start_position = token.span().start();
+        cursor.record_function_start(start_linear_pos, start_position); // HIWAVE PATCH (lazy-reparse)
+        let token = cursor.peek(0, interner).or_abrupt()?;
 
         if token.kind() == &TokenKind::Punctuator(Punctuator::Mul) {
             let position = cursor.peek(0, interner).or_abrupt()?.span().start();

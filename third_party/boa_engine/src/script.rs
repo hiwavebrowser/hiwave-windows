@@ -93,6 +93,9 @@ impl Script {
         let path = src.path().map(Path::to_path_buf);
         let mut parser = Parser::new(src);
         parser.set_identifier(context.next_parser_identifier());
+        if crate::bytecompiler::lazy_enabled() {
+            parser.record_function_starts(); // HIWAVE PATCH (lazy-reparse)
+        }
         if context.is_strict() {
             parser.set_strict();
         }
@@ -140,6 +143,9 @@ impl Script {
         if parsed {
             let mut parser = Parser::new(Source::from_bytes(text).with_path(path));
             parser.set_identifier(context.next_parser_identifier());
+            if crate::bytecompiler::lazy_enabled() {
+                parser.record_function_starts(); // HIWAVE PATCH (lazy-reparse)
+            }
             if context.is_strict() {
                 parser.set_strict();
             }

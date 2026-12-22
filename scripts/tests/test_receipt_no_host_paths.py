@@ -112,7 +112,7 @@ class TestReceiptNoHostPaths(unittest.TestCase):
         sys.path.insert(0, str(SCRIPTS))
         import receipt
         home = Path.home()
-        for t, want in [(r"built at C:\Users\pete\hiwave\target\parity\parity-capture.exe.", "built at parity-capture.exe."),
+        for t, want in [(r"built at C:\Users\someone\hiwave\target\parity\parity-capture.exe.", "built at parity-capture.exe."),
                         ("D:/a/b.txt, then", "b.txt, then"),
                         (f"file://{home}/frames/y.html", "y.html"),
                         ("~/zz-not-a-repo/a/b.txt", "b.txt"),

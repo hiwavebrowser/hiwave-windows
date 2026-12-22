@@ -8,8 +8,8 @@ check. No page is skipped.
 
 Remove when the row's fix lands upstream and the corpus passes in one process on WARP.
 
---- a/crates/rustkit-engine/src/incremental_layout_tests.rs
-+++ b/crates/rustkit-engine/src/incremental_layout_tests.rs
+--- a/crates/rustkit-engine/src/tests/incremental_layout_tests.rs
++++ b/crates/rustkit-engine/src/tests/incremental_layout_tests.rs
 @@ -354,6 +354,58 @@ fn verify_mode_shows_no_mismatch_on_the_layout_corpus() {
      }
      pages.sort();

@@ -37,35 +37,21 @@ pub(crate) fn current() -> Option<Arc<PropertyRegistry>> {
 }
 
 /// Installs a build's registry until dropped (and puts back what was).
-pub(crate) struct RegistryScope(Option<Arc<PropertyRegistry>>);
+pub(crate) struct RegistryScope(#[allow(dead_code)] crate::tls_guard::TlsRefCellGuard<Option<Arc<PropertyRegistry>>>);
 
 impl RegistryScope {
     pub(crate) fn install(registry: Option<Arc<PropertyRegistry>>) -> Self {
-        RegistryScope(REGISTRY.with(|r| r.replace(registry)))
-    }
-}
-
-impl Drop for RegistryScope {
-    fn drop(&mut self) {
-        let prev = self.0.take();
-        REGISTRY.with(|r| *r.borrow_mut() = prev);
+        Self(crate::tls_guard::TlsRefCellGuard::replace(&REGISTRY, registry))
     }
 }
 
 /// An element's animated registered values, over its cascade, until
 /// dropped.
-pub(crate) struct OverrideScope(Option<HashMap<String, String>>);
+pub(crate) struct OverrideScope(#[allow(dead_code)] crate::tls_guard::TlsRefCellGuard<Option<HashMap<String, String>>>);
 
 impl OverrideScope {
     pub(crate) fn install(values: HashMap<String, String>) -> Self {
-        OverrideScope(OVERRIDE.with(|o| o.replace(Some(values))))
-    }
-}
-
-impl Drop for OverrideScope {
-    fn drop(&mut self) {
-        let prev = self.0.take();
-        OVERRIDE.with(|o| *o.borrow_mut() = prev);
+        Self(crate::tls_guard::TlsRefCellGuard::replace(&OVERRIDE, Some(values)))
     }
 }
 
@@ -90,72 +76,6 @@ pub(crate) fn override_values() -> Vec<(String, String)> {
 pub(crate) fn registry_for(sheets: &[rustkit_css::Stylesheet]) -> Option<Arc<PropertyRegistry>> {
     let registry = PropertyRegistry::from_sheets(sheets);
     (!registry.is_empty()).then(|| Arc::new(registry))
-}
-
-/// The element's custom properties with the registrations applied (see
-/// the module comment), and an installed override over them. `vars` is
-/// the result of `element_custom_properties`; `inherited` the parent's set
-/// (or the root's map); `declared` the element's `--*` declarations in
-/// cascade order (`None` is `initial`).
-pub(crate) fn fix_up(
-    registry: Option<&PropertyRegistry>,
-    vars: Arc<CustomProperties>,
-    inherited: &Arc<CustomProperties>,
-    declared: &[(&str, Option<&str>)],
-    is_root: bool,
-) -> Arc<CustomProperties> {
-    let mut layer: HashMap<String, Option<String>> = HashMap::new();
-    if let Some(registry) = registry {
-        for reg in registry.iter() {
-            let name = reg.name.as_str();
-            let unset = || {
-                if reg.inherits && !is_root {
-                    inherited
-                        .get(name)
-                        .map(str::to_string)
-                        .or_else(|| reg.initial.clone())
-                } else {
-                    reg.initial.clone()
-                }
-            };
-            let want = match declared
-                .iter()
-                .rev()
-                .find(|(n, _)| *n == name)
-                .map(|(_, v)| *v)
-            {
-                Some(None) => reg.initial.clone(),
-                Some(Some(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
-                    "inherit" => inherited
-                        .get(name)
-                        .map(str::to_string)
-                        .or_else(|| reg.initial.clone()),
-                    "unset" | "revert" | "revert-layer" => unset(),
-                    "initial" => reg.initial.clone(),
-                    _ => match vars.get(name) {
-                        Some(v) if reg.syntax.matches(v) => Some(v.to_string()),
-                        _ => unset(),
-                    },
-                },
-                None => unset(),
-            };
-            if vars.get(name) != want.as_deref() {
-                layer.insert(name.to_string(), want);
-            }
-        }
-    }
-    OVERRIDE.with(|o| {
-        if let Some(values) = o.borrow().as_ref() {
-            for (k, v) in values {
-                layer.insert(k.clone(), Some(v.clone()));
-            }
-        }
-    });
-    if layer.is_empty() {
-        vars
-    } else {
-        Arc::new(CustomProperties::over(&vars, layer))
-    }
 }
 
 /// The element's declared registered values, computed (`red` to

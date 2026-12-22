@@ -223,6 +223,7 @@ where
                 let linear_span = start_linear_span.union(linear_pos_end);
 
                 let body_span_end = body.span().end();
+                cursor.record_function_start(start_linear_span.start(), position); // HIWAVE PATCH (lazy-reparse)
                 return Ok(boa_ast::function::ArrowFunction::new(
                     None,
                     parameters,

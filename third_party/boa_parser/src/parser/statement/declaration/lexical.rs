@@ -178,6 +178,46 @@ where
     }
 }
 
+fn allowed_token_after_using(token: Option<&Token>) -> bool {
+    match token.map(Token::kind) {
+        Some(TokenKind::LineTerminator) | None => false,
+        Some(TokenKind::IdentifierName(_)) => true,
+        Some(TokenKind::Keyword((kw, _))) => !kw.to_sym().is_reserved_identifier(),
+        _ => false,
+    }
+}
+
+/// Whether `using` at the current token starts a declaration.
+///
+/// HIWAVE PATCH (using-runtime): `peek(0)` skips a line terminator that
+/// sits before `using`, so the token after `using` is at skip 1 or skip 2.
+/// A line terminator after `using` means the identifier, not a declaration.
+pub(crate) fn using_starts_declaration<R>(
+    cursor: &mut Cursor<R>,
+    interner: &mut Interner,
+) -> ParseResult<bool>
+where
+    R: ReadChar,
+{
+    let skip_n = if cursor
+        .peek_is_line_terminator(0, interner)?
+        .unwrap_or(false)
+    {
+        2
+    } else {
+        1
+    };
+    if cursor
+        .peek_is_line_terminator(skip_n, interner)?
+        .unwrap_or(true)
+    {
+        return Ok(false);
+    }
+    Ok(allowed_token_after_using(
+        cursor.peek_no_skip_line_term(skip_n, interner)?,
+    ))
+}
+
 /// Check if the given token is valid after the `let` keyword of a lexical declaration.
 pub(crate) fn allowed_token_after_let(token: Option<&Token>) -> bool {
     matches!(

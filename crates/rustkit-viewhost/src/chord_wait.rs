@@ -55,7 +55,7 @@ pub const CHORD_ANSWER_TIMEOUT: Duration = Duration::from_millis(100);
 /// ([`HeldChords::give_up`]) and sends it to the menu. The answer normally
 /// comes as soon as the listeners return, and the app stops an input
 /// event's listeners at its live stop (30 s, `rustkit_engine::LIVE_SCRIPT_STOP_MS`,
-/// Pete 2026-11-21; 5 s before), so this is set past that: it is for a page that never
+/// owner 2026-11-21; 5 s before), so this is set past that: it is for a page that never
 /// answers at all (its thread died, its view was torn down mid-dispatch),
 /// whose chord would otherwise stay held and its `NSEvent` retained for
 /// good (#1023 R1 item 1).

@@ -212,7 +212,9 @@ pub fn painted_boxes(list: &DisplayList, scroll: (f32, f32), within: Rect) -> Ve
     let mut clips: Vec<Option<Rect>> = vec![None];
     let mut opacity: Vec<f32> = vec![1.0];
     let mut found: Vec<Rect> = Vec::new();
-    for cmd in &list.commands {
+    // Walked, not flattened: the window's region pass runs this on every present, and a
+    // panel-edited list would build and keep a full flat copy of itself each time.
+    for cmd in list.commands.walk() {
         let m = *transforms.last().unwrap_or(&IDENTITY);
         let clip = *clips.last().unwrap_or(&None);
         match cmd {

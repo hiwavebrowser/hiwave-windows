@@ -149,6 +149,50 @@ impl JsArrayBuffer {
         Ok(buffer)
     }
 
+    /// Create a [`JsArrayBuffer`] that views `len` bytes at `ptr`, which the host owns
+    /// (HIWAVE PATCH `arraybuffer-external-bytes`). `detach_key` is as in
+    /// [`JsArrayBuffer::from_byte_block_with_detach_key`].
+    ///
+    /// The buffer keeps raw access only; no reference to the bytes outlives a single use. When the host
+    /// sets `live` to `false` the buffer reads as detached (length 0) from then on, so it may free the
+    /// bytes while script still holds the object.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be non-null, valid for reads and writes of `len` bytes, and stay so, without moving,
+    /// for as long as `live` holds `true`. The host must not hold a `&mut` over the bytes across a
+    /// call into script.
+    pub unsafe fn from_external_bytes(
+        ptr: *mut u8,
+        len: usize,
+        live: std::rc::Rc<std::cell::Cell<bool>>,
+        detach_key: JsValue,
+        context: &mut Context,
+    ) -> JsResult<Self> {
+        let constructor = context
+            .intrinsics()
+            .constructors()
+            .array_buffer()
+            .constructor()
+            .into();
+        let prototype = get_prototype_from_constructor(
+            &constructor,
+            StandardConstructors::array_buffer,
+            context,
+        )?;
+        let ptr = std::ptr::NonNull::new(ptr).ok_or_else(|| {
+            JsNativeError::typ().with_message("external ArrayBuffer bytes: null pointer")
+        })?;
+        // SAFETY: this function's contract.
+        let external = unsafe { crate::builtins::array_buffer::ExternalBytes::new(ptr, len, live) };
+        let obj = JsObject::new(
+            context.root_shape(),
+            prototype,
+            ArrayBuffer::from_external(external, detach_key),
+        );
+        Ok(Self { inner: obj })
+    }
+
     /// Set a maximum length for the underlying array buffer.
     #[inline]
     #[must_use]
@@ -232,6 +276,9 @@ impl JsArrayBuffer {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// A buffer whose bytes the host owns ([`from_external_bytes`](Self::from_external_bytes)) is detached
+    /// too, but there is no vector to hand back, so this returns the "already detached" error for it.
     #[inline]
     pub fn detach(&self, detach_key: &JsValue) -> JsResult<AlignedVec<u8>> {
         self.inner

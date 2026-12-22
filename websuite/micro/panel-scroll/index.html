@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Scrolled overflow panel</title>
+<!--
+  PANEL-COVERAGE: an overflow box with a gradient and text, scrolled by script after the first frame
+  (down past zero, back to the top, then to 45 px), so rows that began below the panel's edge move in.
+  The engine takes each scroll as a panel edit (the list is edited in place, not rebuilt); the case is
+  registered with `expect_panel_edits`, so the run fails if none was taken. overflow:hidden keeps the
+  scrollbar out of the pixel comparison; everything else on the page is static.
+-->
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #eef1f7; font-family: Arial, Helvetica, sans-serif; color: #1c2333; }
+  h1 { font-size: 22px; padding: 24px 40px 8px; }
+  p.note { font-size: 14px; padding: 0 40px 16px; color: #56607a; }
+  #panel {
+    margin: 0 40px;
+    width: 420px;
+    height: 260px;
+    overflow: hidden;
+    border: 2px solid #1c2333;
+    border-radius: 6px;
+    background: #ffffff;
+  }
+  #content {
+    height: 900px;
+    background: linear-gradient(180deg, #ff9a3c 0%, #e8336d 38%, #4b5fd1 70%, #1e8a6e 100%);
+  }
+  .row {
+    height: 36px;
+    line-height: 36px;
+    padding: 0 16px;
+    font-size: 15px;
+    color: #ffffff;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.45);
+  }
+  .row:nth-child(even) { background: rgba(0, 0, 0, 0.18); }
+  .row b { font-weight: 700; margin-right: 10px; }
+  #state { margin: 14px 40px 0; font-size: 14px; color: #1c2333; }
+  #after { margin: 18px 40px; width: 420px; height: 70px; background: #1c2333; color: #fff; padding: 12px 16px; font-size: 15px; }
+</style>
+</head>
+<body>
+<h1>Scrolled panel</h1>
+<p class="note">The panel below scrolls by script; this text and the box under it stay put.</p>
+<div id="panel"><div id="content"></div></div>
+<div id="state">scrollTop 0</div>
+<div id="after">Content after the panel</div>
+<script>
+(function () {
+  var content = document.getElementById('content');
+  for (var i = 1; i <= 24; i++) {
+    var row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = '<b>' + (i < 10 ? '0' + i : i) + '</b>Panel row ' + i + ' with some text';
+    content.appendChild(row);
+  }
+  var panel = document.getElementById('panel');
+  var state = document.getElementById('state');
+  var steps = [160, 0, 45];
+  var at = 0;
+  // A scroll step does nothing else: a task that also wrote to the DOM would relayout instead of
+  // editing the list. The label is written by its own task, after the last scroll.
+  function next() {
+    panel.scrollTop = steps[at];
+    at++;
+    setTimeout(at < steps.length ? next : label, 10);
+  }
+  function label() { state.textContent = 'scrollTop ' + panel.scrollTop; }
+  setTimeout(next, 10);
+})();
+</script>
+</body>
+</html>

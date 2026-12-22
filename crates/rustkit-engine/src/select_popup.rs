@@ -510,5 +510,5 @@ impl SelectPopup {
 }
 
 #[cfg(test)]
-#[path = "select_popup_tests.rs"]
+#[path = "tests/select_popup_tests.rs"]
 mod tests;

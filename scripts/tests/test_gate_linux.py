@@ -173,7 +173,7 @@ class EngineStage(unittest.TestCase):
         names = [n for n, _, _ in stages.stages(self.batch)]
         self.assertEqual(names[-2:], ["engine", "counts"])
         self.assertLess(names.index("campaign"), names.index("engine"))
-        self.assertLess(names.index("app3"), names.index("engine"))
+        self.assertLess(names.index("app1"), names.index("engine"))
         full = [n for n, _, _ in stages.stages(cfg('linux_seat = "s"\ntier = "full"'))]
         self.assertEqual(full[-3:], ["engine", "counts", "realwindow"])
         self.assertLess(full.index("test262"), full.index("engine"))

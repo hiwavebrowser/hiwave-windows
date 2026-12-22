@@ -224,6 +224,11 @@ fn is_text(mime: &str, body: &[u8]) -> bool {
     textual && std::str::from_utf8(body).is_ok()
 }
 
+/// The response's HAR `bodySize`: the bytes that came over the wire, or -1 when the transport did not say.
+fn response_body_size(response: &Response) -> i64 {
+    response.encoded_body_size.and_then(|n| i64::try_from(n).ok()).unwrap_or(-1)
+}
+
 /// Record one answered fetch (called by the loader; does nothing while no recording runs).
 pub(crate) fn record(request: &Request, result: &Result<Response, NetError>, began: Instant) {
     let Ok(response) = result else { return };
@@ -272,6 +277,10 @@ pub(crate) fn record(request: &Request, result: &Result<Response, NetError>, beg
         content,
         ms,
     ));
+    // The transferred size (ACCEPT-ENCODING 4a: transferred vs decoded bytes per site).
+    if let Some(last) = recording.entries.last_mut() {
+        last["response"]["bodySize"] = json!(response_body_size(response));
+    }
 }
 
 #[cfg(test)]
@@ -297,6 +306,17 @@ mod tests {
                 .map(|(u, s)| (url::Url::parse(u).unwrap(), StatusCode::from_u16(s).unwrap()))
                 .collect(),
         )
+    }
+
+    /// ACCEPT-ENCODING (4a): the response's `bodySize` is the bytes that came over the wire (before
+    /// Content-Encoding was undone), and `content.size` the decoded bytes, as in Chrome's HAR; -1 when the
+    /// transport did not say (a cache or data: answer).
+    #[test]
+    fn the_response_body_size_is_the_transferred_bytes() {
+        let mut r = response("http://a.test/app.js", 200, "text/javascript", &[b'x'; 900], vec![]);
+        assert_eq!(response_body_size(&r), -1);
+        r.encoded_body_size = Some(212);
+        assert_eq!(response_body_size(&r), 212);
     }
 
     fn png_req() -> Request {

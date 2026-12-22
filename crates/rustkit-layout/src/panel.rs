@@ -5,6 +5,9 @@ use super::{DisplayCommand as Cmd, DisplayList, LayoutBox, Position};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::{Arc, OnceLock};
 
+/// The most scroll panels a list records, and the most `scroll_panel` edits around: one number for both.
+pub(super) const MAX_PANELS: usize = 128;
+
 #[derive(Clone, Debug)]
 pub(super) struct Slot {
     pub node: usize,
@@ -82,6 +85,24 @@ impl PaintCommands {
     pub fn is_panel_edit(&self) -> bool {
         self.panel.is_some()
     }
+
+    /// Every command in paint order, with no flat copy: an edit is walked as its base before the
+    /// range, its replacement, then its base after the range. `iter()` and `&list.commands` go
+    /// through `Deref` and build (and keep) the flat copy of an edit; a reader that only walks the
+    /// commands once, such as the window's region pass on every present, uses this.
+    pub fn walk(&self) -> impl Iterator<Item = &Cmd> {
+        let (head, middle, tail): (&[Cmd], &[Cmd], &[Cmd]) = match self.panel.as_deref() {
+            Some(p) => (&p.base.commands.items[..p.range.start], &p.replacement, &p.base.commands.items[p.range.end..]),
+            None => (&self.items, &[], &[]),
+        };
+        head.iter().chain(middle).chain(tail)
+    }
+
+    /// Whether an edit holds a flat copy of its commands (a `Deref` built it). Always false for a
+    /// list that owns its vector or an edit nothing flattened: tests pin the readers that must not.
+    pub fn is_flattened(&self) -> bool {
+        self.panel.as_ref().is_some_and(|p| p.flat.get().is_some())
+    }
 }
 
 impl std::fmt::Debug for PaintCommands {
@@ -146,7 +167,7 @@ impl DisplayList {
         offset: &mut (f32, f32),
     ) -> Option<Self> {
         let base = self.commands.panel_edit().map_or(self, |(b, _, _)| b);
-        if !base.patchable_paint() || base.panels.len() > 128 {
+        if !base.patchable_paint() || base.panels.len() > MAX_PANELS {
             return None;
         }
         let mut slots = base.panels.iter().filter(|slot| slot.node == node);

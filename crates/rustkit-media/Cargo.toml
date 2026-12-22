@@ -6,11 +6,6 @@ description = "HTML5 Audio/Video element support for RustKit browser engine"
 authors = ["HiWave Team"]
 license = "AGPL-3.0-or-later"
 
-[features]
-# MEDIA-AVF step 3: the main-thread MediaHost with real AVPlayers (`avf_host`). Off by
-# default until Milestone 1 step 6.
-media-avf = []
-
 [dependencies]
 # RustKit crates
 rustkit-dom = { path = "../rustkit-dom" }
@@ -80,7 +75,6 @@ serde_json = "1.0"
 [[test]]
 name = "media_host"
 harness = false
-required-features = ["media-avf"]
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFRunLoop"] }

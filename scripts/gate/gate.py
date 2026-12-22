@@ -19,8 +19,14 @@
     gate.py replay     <config> <site> [--member PR]
                                                  settle an A/B mover offline (rule 12): capture the site's HAR once
                                                  into the store, replay base x2 and head x2 (and a member's bin)
+    gate.py logsearch  PATTERN FILE... [--fail-on-hit]
+                                                 count a pattern in engine logs; a file with no engine log line
+                                                 at all is BLIND (exit 3): it cannot show a hit (logsearch.py)
     gate.py bank       <config>                  after a green run: store this batch's candidate bin, WPT
-                                                 last-run, test262 runner and board work as batch<N> baselines
+                                                 last-run, test262 runner and board work as batch<N> baselines,
+                                                 and the run's rulings file beside them
+
+Rulings (rulings.py, docs/GATES.md): <store>/rulings/batch<N>.toml, keyed to the config digest, read on every stage.
 
 <config> is a path, or a batch number (the store's batches/batch<N>.toml). Config format: config.py.
 Store layout: store.py. Stages and their tiers: stages.py.
@@ -39,6 +45,7 @@ import alarm  # noqa: E402
 import config  # noqa: E402
 import known  # noqa: E402
 import lanes  # noqa: E402
+import logsearch  # noqa: E402
 import runner  # noqa: E402
 import stages  # noqa: E402
 from store import Store, os_name  # noqa: E402
@@ -230,8 +237,18 @@ def cmd_bank(args, store):
     if [n for n in want if n not in st.get("done", [])]:
         print("not every stage is green in %s: %s" % (ctx.dir, [n for n in want if n not in st.get("done", [])]))
         return 1
+    import rulings
+    rp = rulings.path_for(store.root, ctx.dir, b.number)
+    try:
+        ruled = rulings.load(rp, b.digest)
+    except rulings.RulingsError as e:
+        print("not banked: %s" % e)
+        return 1
     dst = store.bank(b.number)
     dst.mkdir(parents=True, exist_ok=True)
+    if ruled:   # the ruled movers are now in this bank's baselines: keep the reasons beside them
+        shutil.copy2(rp, dst / "rulings.toml")
+        ctx.note("bank: %d ruling(s) from %s kept as rulings.toml" % (len(ruled), rp))
     for src, name in ((ctx.dir / "bins/parity-capture", "parity-capture"), (ctx.dir / "wpt.json", "wpt.json"),
                       (ctx.dir / "bins/test262-runner", "test262-runner")):
         if src.exists():
@@ -274,10 +291,16 @@ def main(argv=None):
             p.add_argument("--member", type=int)
     for name in ("alarm", "timing"):
         sub.add_parser(name).add_argument("run_dir")
+    ls = sub.add_parser("logsearch")
+    ls.add_argument("pattern")
+    ls.add_argument("files", nargs="+")
+    ls.add_argument("--fail-on-hit", action="store_true")
     k = sub.add_parser("known")
     k.add_argument("run_dir", nargs="?")
     k.add_argument("--diff", nargs=2, metavar=("A", "B"))
     args = ap.parse_args(argv)
+    if args.cmd == "logsearch":
+        return logsearch.run(args.pattern, args.files, args.fail_on_hit)
     store = Store(Path(args.store) if args.store else None)
     return {"stages": cmd_stages, "preflight": cmd_preflight, "run": cmd_run, "alarm": cmd_alarm, "timing": cmd_timing,
             "known": cmd_known, "replay": cmd_replay, "bank": cmd_bank}[args.cmd](args, store)

@@ -69,6 +69,9 @@ where
     fn parse(self, cursor: &mut Cursor<R>, interner: &mut Interner) -> ParseResult<Self::Output> {
         let next_token = cursor.peek(0, interner).or_abrupt()?;
         let start_linear_span = next_token.linear_span();
+        let start_position = next_token.span().start();
+        cursor.record_function_start(start_linear_span.start(), start_position); // HIWAVE PATCH (lazy-reparse)
+        let next_token = cursor.peek(0, interner).or_abrupt()?;
 
         let (params, params_start_position) =
             if next_token.kind() == &TokenKind::Punctuator(Punctuator::OpenParen) {

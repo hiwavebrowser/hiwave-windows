@@ -34,11 +34,12 @@ impl Throw {
         // when a handler in this frame takes it.
         error.detail_withheld = context.vm.page_error_detail(0);
         // END HIWAVE PATCH
-        context.vm.pending_exception = Some(error);
+        context.vm.set_pending_exception(error);
 
         // Note: -1 because we increment after fetching the opcode.
         let pc = context.vm.frame().pc - 1;
-        if context.vm.handle_exception_at(pc) {
+        // HIWAVE PATCH (using-runtime): dispose `using` stacks opened past the handler.
+        if context.handle_exception_at(pc) {
             return ControlFlow::Continue(());
         }
 
@@ -71,7 +72,8 @@ impl ReThrow {
             return context.resume_stop();
         }
         // END HIWAVE PATCH
-        if context.vm.handle_exception_at(pc) {
+        // HIWAVE PATCH (using-runtime): dispose `using` stacks opened past the handler.
+        if context.handle_exception_at(pc) {
             return ControlFlow::Continue(());
         }
 
@@ -107,7 +109,7 @@ impl Exception {
         dst: RegisterOperand,
         context: &mut Context,
     ) -> ControlFlow<CompletionRecord> {
-        if let Some(error) = context.vm.pending_exception.take() {
+        if let Some(error) = context.vm.take_pending_exception() {
             let error = match error.into_opaque(context) {
                 Ok(e) => e,
                 Err(e) => return context.handle_error(e),
@@ -144,7 +146,7 @@ impl MaybeException {
         (has_exception, exception): (RegisterOperand, RegisterOperand),
         context: &mut Context,
     ) -> JsResult<()> {
-        if let Some(error) = context.vm.pending_exception.take() {
+        if let Some(error) = context.vm.take_pending_exception() {
             let error = error.into_opaque(context)?;
             context.vm.set_register(exception.into(), error);
             context.vm.set_register(has_exception.into(), true.into());

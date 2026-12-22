@@ -85,6 +85,21 @@ impl<R> Lexer<R> {
         self.cursor.strict()
     }
 
+    /// HIWAVE PATCH (lazy-reparse): see `Cursor::start_at`.
+    pub(super) fn start_at(&mut self, pos: boa_ast::Position, linear: usize, skip_columns: u32) {
+        self.cursor.start_at(pos, linear, skip_columns);
+    }
+
+    /// HIWAVE PATCH (lazy-reparse): see `Cursor::set_record_function_starts`.
+    pub(super) fn set_record_function_starts(&mut self) {
+        self.cursor.set_record_function_starts();
+    }
+
+    /// HIWAVE PATCH (lazy-reparse): see `Cursor::record_function_start`.
+    pub(super) fn record_function_start(&mut self, linear: boa_ast::LinearPosition, pos: boa_ast::Position) {
+        self.cursor.record_function_start(linear, pos);
+    }
+
     /// Sets the current strict mode.
     pub(super) fn set_strict(&mut self, strict: bool) {
         self.cursor.set_strict(strict);

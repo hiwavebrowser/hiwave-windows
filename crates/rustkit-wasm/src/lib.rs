@@ -56,16 +56,17 @@ pub struct HostData {
     /// An exception a JS import threw, carried out through the wasm frames to
     /// the export call that started them, which rethrows it unchanged.
     pending: Option<JsError>,
+    /// A panic out of a JS import, carried out through the wasm frames as an error (wasmi unwinds its own
+    /// frames) and raised again by the call or instantiation that started them, back in Rust.
+    panic: Option<Box<dyn std::any::Any + Send>>,
     /// The store's resource limiter (`Limits`).
     limits: Limits,
 }
 
 /// The store's `ResourceLimiter`. W1 memories do not grow
-/// (docs/design/WASM-W1.md): a JS-made memory runs over a static buffer of its
-/// initial pages, and wasmi 2.0.0 PANICS when `memory.grow` asks a static
-/// buffer for more than it holds ("tried to use too small static buffer").
-/// Denied here instead, before the buffer is asked, which wasm sees as -1:
-/// any growth past the current size is refused; a memory's first allocation
+/// (docs/design/WASM-W1.md): the `ArrayBuffer` script holds views a JS-made
+/// memory's bytes by pointer, and those must not move while the store lives.
+/// Any growth past the current size is refused, which wasm sees as -1; a memory's first allocation
 /// (from 0) is allowed within the realm's cap (`MAX_REALM_MEMORY`), which so
 /// also bounds the memories wasmi allocates for module-defined memories.
 struct Limits {
@@ -130,14 +131,17 @@ pub struct WasmRealm {
     modules: RefCell<Vec<(wasmi::Module, HashMap<String, u32>)>>,
     funcs: RefCell<Vec<wasmi::Func>>,
     /// Memories by id: the wasmi memory and, for one made in JS, the
-    /// `ArrayBuffer` whose storage it runs over (`Memory::new_static`). Held
-    /// here so the bytes can never be freed while this store, and so any
-    /// instance using them, lives; dropped with the realm (Rust ownership,
+    /// `ArrayBuffer` that views its bytes (`from_external_bytes`; wasmi owns
+    /// them). The buffer reads as detached once `memory_live` is cleared at
+    /// the realm's drop; the memory is dropped with the store (Rust ownership,
     /// not a root inside the GC graph). A module-defined memory has no
     /// buffer in W1 (its exported `buffer` is a TypeError, stated).
     memories: RefCell<Vec<(wasmi::Memory, Option<boa_engine::JsObject>)>>,
     /// Bytes of linear memory allocated in this realm (`MAX_REALM_MEMORY`).
     memory_bytes: Cell<usize>,
+    /// True while the store (and so every memory's bytes) lives: the `ArrayBuffer`s over wasmi's memory
+    /// read as detached once it is cleared, at `drop`.
+    memory_live: Rc<Cell<bool>>,
     /// Tables and globals by id.
     tables: RefCell<Vec<wasmi::Table>>,
     globals: RefCell<Vec<wasmi::Global>>,
@@ -177,7 +181,7 @@ impl WasmRealm {
             n.set(id + 1);
             id
         });
-        let data = HostData { realm: id, imports: Vec::new(), contexts: Vec::new(), pending: None, limits: Limits { allocated: 0 } };
+        let data = HostData { realm: id, imports: Vec::new(), contexts: Vec::new(), pending: None, panic: None, limits: Limits { allocated: 0 } };
         let mut store = wasmi::Store::new(&engine, data);
         store.limiter(|data| &mut data.limits);
         Rc::new(Self {
@@ -188,6 +192,7 @@ impl WasmRealm {
             funcs: RefCell::default(),
             memories: RefCell::default(),
             memory_bytes: Cell::new(0),
+            memory_live: Rc::new(Cell::new(true)),
             tables: RefCell::default(),
             globals: RefCell::default(),
             func_ids: RefCell::default(),
@@ -207,7 +212,10 @@ impl WasmRealm {
         match self.top_caller() {
             // SAFETY: the pointer is the `Caller` of a host function running
             // below us on this thread; it lives until that host function
-            // returns, which is after `f` (the host function called us).
+            // returns, which is after `f` (the host function called us). It
+            // is on `CALLERS` only while that host function runs: `push_caller`'s
+            // guard takes it off on every exit, an unwind included, so a pointer
+            // read here never outlives its frame.
             Some(caller) => f(unsafe { &mut *caller }),
             None => f(&mut *self.store.borrow_mut()),
         }
@@ -216,6 +224,8 @@ impl WasmRealm {
 
 impl Drop for WasmRealm {
     fn drop(&mut self) {
+        // Before the store goes: every `ArrayBuffer` over a memory's bytes now reads as detached.
+        self.memory_live.set(false);
         CALLERS.with(|c| {
             c.borrow_mut().remove(&self.id);
         });
@@ -412,20 +422,24 @@ fn call_func(realm: &WasmRealm, func: wasmi::Func, args: &[JsValue], context: &m
         params.push(to_wasm(args.get(i).unwrap_or(&JsValue::undefined()), *p, context)?);
     }
     let mut results: Vec<wasmi::Val> = ty.results().iter().map(|t| wasmi::Val::default_for_ty(*t)).collect();
+    let mut panicked = None;
     let outcome = realm.with_store(|s| {
         let mut ctx = s.ctx();
         if ctx.data().contexts.len() >= MAX_NESTING {
             return Err((None, Some(overflow())));
         }
         let context_ptr = context as *mut Context;
-        ctx.data_mut().contexts.push(context_ptr);
-        let r = run_in_slices(&mut ctx, func, &params, &mut results, context_ptr);
-        ctx.data_mut().contexts.pop();
+        let r = with_context_pushed(&mut ctx, context_ptr, |ctx| run_in_slices(ctx, func, &params, &mut results, context_ptr));
+        panicked = ctx.data_mut().panic.take();
         r.map_err(|e| match e {
             Stop::Wasm(e) => (Some(e), ctx.data_mut().pending.take()),
             Stop::Interrupted(stop) => (None, Some(stop)),
         })
     });
+    // A JS import panicked: raised again here, outside the store and with wasmi's frames gone.
+    if let Some(payload) = panicked {
+        std::panic::resume_unwind(payload);
+    }
     match outcome {
         Ok(()) => match results.len() {
             0 => Ok(JsValue::undefined()),
@@ -489,6 +503,71 @@ fn run_in_slices(
     }
 }
 
+/// Runs `f` with `context` on the store's `contexts` stack (the JS context a host function calls back
+/// into) and takes it off again on every exit: when `f` panics the stack is popped and the panic goes on.
+/// The same hole as `CALLERS` had, with the same push-then-pop shape: a panic out of `f` left the
+/// pointer on the stack and counted it toward `MAX_NESTING` for good. The pointer is the one JS context
+/// of the runtime, so a stale entry was not dangling, only wrong.
+fn with_context_pushed<R>(
+    ctx: &mut wasmi::StoreContextMut<'_, HostData>,
+    context: *mut Context,
+    f: impl FnOnce(&mut wasmi::StoreContextMut<'_, HostData>) -> R,
+) -> R {
+    ctx.data_mut().contexts.push(context);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *ctx)));
+    ctx.data_mut().contexts.pop();
+    match outcome {
+        Ok(r) => r,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Puts `raw` on this realm's `CALLERS` stack and returns the guard that takes it off again.
+///
+/// The push and the pop are one thing so a path cannot have one without the other. A host function
+/// whose JS call panicked used to leave its `*mut Caller` on the stack: the next `with_store` on this
+/// thread (a later call into the realm, after the panic was caught) would build a `&mut Caller` from a
+/// pointer into a frame that no longer exists, which is undefined behaviour (Miri, Tree Borrows,
+/// reports "constructing invalid value of type &mut Caller<HostData>: dangling reference"). Where
+/// wasmi cannot unwind through a host function the panic aborts first; the guard keeps the stack
+/// right for a build that can.
+fn push_caller(realm: u64, raw: *mut Caller) -> PopCaller {
+    CALLERS.with(|c| c.borrow_mut().entry(realm).or_default().push(raw));
+    PopCaller { realm, raw }
+}
+
+/// Takes its own entry off this realm's `CALLERS` stack when it goes out of scope, on every path.
+struct PopCaller {
+    realm: u64,
+    raw: *mut Caller,
+}
+
+impl Drop for PopCaller {
+    fn drop(&mut self) {
+        // `try_with` and `try_borrow_mut`: this can run while the thread unwinds or exits, and a
+        // second panic there would abort. The borrow is never held across a host call, so it is only
+        // contended if the realm's own drop is mid-removal, and that removes the whole vector.
+        let _ = CALLERS.try_with(|c| {
+            if let Ok(mut map) = c.try_borrow_mut() {
+                if let Some(v) = map.get_mut(&self.realm) {
+                    // This guard's own entry, innermost first: with the guards nested as they run it
+                    // is the top one, and if it is not, the entry that is must not be the one removed.
+                    if let Some(at) = v.iter().rposition(|p| *p == self.raw) {
+                        v.remove(at);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Raise again a panic a JS import stashed (`host_func`), now that wasmi's frames are gone.
+fn raise_host_panic(data: &mut HostData) {
+    if let Some(payload) = data.panic.take() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 /// The host function for import `index` of type `ty`: calls the JS function
 /// in the context of the call level that started the wasm below us.
 fn host_func(ctx: wasmi::StoreContextMut<'_, HostData>, ty: wasmi::FuncType, index: usize) -> wasmi::Func {
@@ -507,39 +586,58 @@ fn host_func(ctx: wasmi::StoreContextMut<'_, HostData>, ty: wasmi::FuncType, ind
                 return Err(wasmi::Error::new("js"));
             }
         };
-        // This host function's `Caller` is the one a nested export call (or
-        // an instantiation) of this realm goes through, while the JS runs.
-        let raw = (&mut caller as *mut wasmi::Caller<'_, HostData>).cast::<Caller>();
-        CALLERS.with(|c| c.borrow_mut().entry(realm).or_default().push(raw));
-        let returned = function.call(&JsValue::undefined(), &args, context);
-        CALLERS.with(|c| {
-            if let Some(v) = c.borrow_mut().get_mut(&realm) {
-                v.pop();
-            }
-        });
-        let converted = returned.and_then(|value| match result_types.len() {
-            0 => Ok(()),
-            1 => {
-                results[0] = to_wasm(&value, result_types[0], context)?;
-                Ok(())
-            }
-            n => {
-                // Several results: the JS function returns them as an iterable.
-                let list = value
-                    .as_object()
-                    .map(|o| JsArray::from_object(o.clone()))
-                    .transpose()?
-                    .ok_or_else(|| JsNativeError::typ().with_message("multi-value import must return an array"))?;
-                for i in 0..n {
-                    results[i] = to_wasm(&list.get(i as u64, context)?, result_types[i], context)?;
+        // A panic in the JS call (a host function of the embedder, the engine) must not unwind into
+        // wasmi: its `call_imported` cannot unwind, so it would abort the whole process. It is caught
+        // here, the payload is kept in the store, and wasmi gets an ordinary error, so it unwinds its own
+        // frames. The call or instantiation that started them raises the panic again once it is back in
+        // Rust (`raise_host_panic`), where it reaches the engine's own boundary, which retires the runtime.
+        // It is not turned into a JS error: the JS call stopped half way (a function's call frame is
+        // still pushed, the realm and the recursion depth are not restored), so the context cannot run
+        // more script. `AssertUnwindSafe`: nothing here is used again after a panic except through that
+        // boundary.
+        let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> JsResult<()> {
+            // This host function's `Caller` is the one a nested export call (or
+            // an instantiation) of this realm goes through, while the JS runs.
+            let raw = (&mut caller as *mut wasmi::Caller<'_, HostData>).cast::<Caller>();
+            // Popped when this scope ends by any path, an unwind included: the JS call below can
+            // panic, and an entry left behind points at a `Caller` that dies with this frame.
+            let live = push_caller(realm, raw);
+            let returned = function.call(&JsValue::undefined(), &args, context);
+            // Popped here on the normal path, as before: converting the result below can run page JS
+            // (`valueOf`), and that must not see this `Caller` as the live one. The guard still pops on
+            // an unwind out of the call above.
+            drop(live);
+            returned.and_then(|value| match result_types.len() {
+                0 => Ok(()),
+                1 => {
+                    results[0] = to_wasm(&value, result_types[0], context)?;
+                    Ok(())
                 }
-                Ok(())
+                n => {
+                    // Several results: the JS function returns them as an iterable.
+                    let list = value
+                        .as_object()
+                        .map(|o| JsArray::from_object(o.clone()))
+                        .transpose()?
+                        .ok_or_else(|| JsNativeError::typ().with_message("multi-value import must return an array"))?;
+                    for i in 0..n {
+                        results[i] = to_wasm(&list.get(i as u64, context)?, result_types[i], context)?;
+                    }
+                    Ok(())
+                }
+            })
+        }))
+        ;
+        match converted {
+            Ok(converted) => converted.map_err(|e| {
+                caller.data_mut().pending = Some(e);
+                wasmi::Error::new("js")
+            }),
+            Err(payload) => {
+                caller.data_mut().panic = Some(payload);
+                Err(wasmi::Error::new("panic"))
             }
-        });
-        converted.map_err(|e| {
-            caller.data_mut().pending = Some(e);
-            wasmi::Error::new("js")
-        })
+        }
     })
 }
 
@@ -716,16 +814,19 @@ pub fn natives(context: &mut Context, realm: &Rc<WasmRealm>) -> JsResult<boa_eng
                         }
                     }
                 }
-                ctx.data_mut().contexts.push(context_ptr);
                 // wasmi runs a start function with a plain call, which can't be
                 // resumed after a slice: it gets unlimited fuel, so a start
                 // function that never ends is not stopped (stated W1 gap; a
                 // wasm call already running around this one gets a fresh slice
                 // back below and is stopped at its next one).
-                let _ = ctx.set_fuel(u64::MAX);
-                let started = linker.instantiate_and_start(&mut ctx, &module);
-                let _ = ctx.set_fuel(FUEL_SLICE);
-                ctx.data_mut().contexts.pop();
+                let started = with_context_pushed(&mut ctx, context_ptr, |ctx| {
+                    let _ = ctx.set_fuel(u64::MAX);
+                    // Fuel goes back to a slice on a panic out of the start function too.
+                    let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| linker.instantiate_and_start(&mut *ctx, &module)));
+                    let _ = ctx.set_fuel(FUEL_SLICE);
+                    started.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                });
+                raise_host_panic(ctx.data_mut());
                 let instance = started.map_err(|e| match ctx.data_mut().pending.take() {
                     // The start function's JS import threw: that, unchanged.
                     Some(pending) => pending,
@@ -895,31 +996,34 @@ pub fn natives(context: &mut Context, realm: &Rc<WasmRealm>) -> JsResult<boa_eng
             if realm.memory_bytes.get().saturating_add(len) > MAX_REALM_MEMORY {
                 return Err(JsNativeError::range().with_message("WebAssembly.Memory(): could not allocate memory").into());
             }
-            let mut block = boa_engine::object::builtins::AlignedVec::<u8>::new(64);
-            block
-                .try_reserve_exact(len)
-                .map_err(|_| JsNativeError::range().with_message("WebAssembly.Memory(): could not allocate memory"))?;
-            block.resize(len, 0);
+            // A memory with no pages is capped at none: the limiter lets any memory grow from 0 (module-defined
+            // ones need that), and wasm growing this one would leave script an empty buffer over pages wasm
+            // holds. JS `grow(n > 0)` is refused already (W1).
+            let maximum = if initial == 0 { Some(0) } else { maximum };
+            let ty = wasmi::MemoryType::new(initial, maximum);
+            // wasmi owns the bytes; the `ArrayBuffer` only views them (below).
+            let memory = realm
+                .with_store(|s| wasmi::Memory::new(s.ctx(), ty))
+                .map_err(|e| JsNativeError::range().with_message(format!("WebAssembly.Memory(): {e}")))?;
+            let (ptr, size) = realm.with_store(|s| {
+                let ctx = s.ctx();
+                (memory.data_ptr(&ctx), memory.size(&ctx) as usize * PAGE)
+            });
             // A detach key nothing outside this crate has: script cannot
             // detach the buffer (`transfer()` is a TypeError), and the engine
             // never does while the store lives.
             let key = JsValue::from(boa_engine::JsSymbol::new(Some(js_string!("wasm memory"))).ok_or_else(JsNativeError::typ)?);
-            let buffer = JsArrayBuffer::from_byte_block_with_detach_key(block, key, context)?;
-            let (ptr, size) = {
-                let mut data = buffer.data_mut().ok_or_else(JsNativeError::typ)?;
-                (data.as_mut_ptr(), data.len())
-            };
-            // SAFETY (the `&'static mut` invariant, docs/design/WASM-W1.md):
-            // the slice is the `ArrayBuffer`'s storage, which never moves or
-            // frees while this realm's store lives: the realm holds the buffer
-            // object in `memories` (dropped with the store), the detach key
-            // keeps script from taking the storage, and the buffer is not
-            // resizable. Only the store reads or writes through it.
-            let bytes: &'static mut [u8] = std::slice::from_raw_parts_mut(ptr, size);
-            let ty = wasmi::MemoryType::new(initial, maximum);
-            let memory = realm
-                .with_store(|s| wasmi::Memory::new_static(s.ctx(), ty, bytes))
-                .map_err(|e| JsNativeError::range().with_message(format!("WebAssembly.Memory(): {e}")))?;
+            // SAFETY (docs/design/WASM-W1.md, "Memory"): `ptr` is wasmi's own storage for this memory,
+            // `size` bytes long. It does not move while the store lives: the store's `ResourceLimiter`
+            // refuses every growth of a memory that has pages, and a memory made with none has a maximum of
+            // none (above), so wasmi never reallocates it. The store
+            // is owned by the realm, and `WasmRealm::drop` clears `memory_live` before the store is
+            // dropped, which detaches the buffer. The buffer holds the raw pointer only and no `&mut` of
+            // ours covers these bytes, so script's writes and wasmi's accesses never invalidate each other.
+            // A memory of 0 pages has a dangling, non-null `data_ptr` and `size` 0 in wasmi; a null one would
+            // make `from_external_bytes` fail, and `new WebAssembly.Memory({initial: 0})` a TypeError
+            // (`a_memory_with_no_pages_...` in tests/memory_sync.rs pins it).
+            let buffer = JsArrayBuffer::from_external_bytes(ptr, size, realm.memory_live.clone(), key, context)?;
             realm.memory_bytes.set(realm.memory_bytes.get() + len);
             let buffer_object: boa_engine::JsObject = buffer.into();
             let mut memories = realm.memories.borrow_mut();
@@ -1066,6 +1170,84 @@ mod tests {
     use super::export_func_indices;
 
     const HEADER: [u8; 8] = [0, 97, 115, 109, 1, 0, 0, 0];
+
+    /// The host function's own panic cannot be driven through wasmi here (its
+    /// `call_imported` handler cannot unwind, so a panic aborts the process in this build); the
+    /// push/pop pair is tested as the unit it is, and Miri's host_func probe covers the whole path.
+    fn live_callers(realm: u64) -> usize {
+        super::CALLERS.with(|c| c.borrow().get(&realm).map_or(0, Vec::len))
+    }
+
+    #[test]
+    fn a_pushed_caller_is_popped_when_its_scope_unwinds() {
+        let realm = 9_000_001;
+        let mut fake = 0u8;
+        let raw = (&mut fake as *mut u8).cast::<super::Caller>();
+        // The raw pointer is never dereferenced; only the stack of pointers is under test.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _live = super::push_caller(realm, raw);
+            assert_eq!(live_callers(realm), 1, "the entry is there while the host function runs");
+            panic!("the JS call panicked");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(live_callers(realm), 0, "a panic left the entry behind: with_store would use a dangling Caller");
+    }
+
+    #[test]
+    fn a_guard_takes_off_its_own_entry_not_whatever_is_on_top() {
+        let realm = 9_000_003;
+        let (mut a, mut b) = (0u8, 0u8);
+        let (pa, pb) = ((&mut a as *mut u8).cast::<super::Caller>(), (&mut b as *mut u8).cast::<super::Caller>());
+        let first = super::push_caller(realm, pa);
+        let second = super::push_caller(realm, pb);
+        // Dropped out of order: `first` goes while `second` is on top. A bare pop() removed `second`'s.
+        drop(first);
+        let top = || super::CALLERS.with(|c| c.borrow().get(&realm).and_then(|v| v.last().copied()));
+        assert_eq!(top(), Some(pb), "the entry still in use is still there");
+        assert_eq!(live_callers(realm), 1);
+        drop(second);
+        assert_eq!(live_callers(realm), 0);
+    }
+
+    /// The contexts stack has the same push-then-pop shape: a panic out of the call must not leave the
+    /// pointer on it, where it would count toward MAX_NESTING for the life of the realm.
+    #[test]
+    fn a_context_pushed_for_a_call_is_popped_when_the_call_panics() {
+        let engine = wasmi::Engine::default();
+        let data = super::HostData { realm: 9_000_004, imports: Vec::new(), contexts: Vec::new(), pending: None, panic: None, limits: super::Limits { allocated: 0 } };
+        let mut store = wasmi::Store::new(&engine, data);
+        let mut fake = 0u8;
+        let ptr = (&mut fake as *mut u8).cast::<boa_engine::Context>();
+        {
+            let mut ctx = wasmi::AsContextMut::as_context_mut(&mut store);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::with_context_pushed(&mut ctx, ptr, |ctx| {
+                    assert_eq!(ctx.data().contexts.len(), 1, "it is on the stack while the call runs");
+                    panic!("the call panicked");
+                })
+            }));
+            assert!(unwound.is_err(), "the panic goes on");
+            assert_eq!(ctx.data().contexts.len(), 0, "a panic left its context on the stack");
+            let ok = super::with_context_pushed(&mut ctx, ptr, |ctx| ctx.data().contexts.len());
+            assert_eq!(ok, 1);
+            assert_eq!(ctx.data().contexts.len(), 0, "popped on the normal path too");
+        }
+    }
+
+    #[test]
+    fn nested_callers_pop_in_order_on_the_normal_path() {
+        let realm = 9_000_002;
+        let (mut a, mut b) = (0u8, 0u8);
+        let (pa, pb) = ((&mut a as *mut u8).cast::<super::Caller>(), (&mut b as *mut u8).cast::<super::Caller>());
+        let outer = super::push_caller(realm, pa);
+        let inner = super::push_caller(realm, pb);
+        let top = || super::CALLERS.with(|c| c.borrow().get(&realm).and_then(|v| v.last().copied()));
+        assert_eq!(top(), Some(pb));
+        drop(inner);
+        assert_eq!(top(), Some(pa), "the outer host function is the top again");
+        drop(outer);
+        assert_eq!(live_callers(realm), 0);
+    }
 
     fn with_sections(sections: &[(u8, &[u8])]) -> Vec<u8> {
         let mut out = HEADER.to_vec();

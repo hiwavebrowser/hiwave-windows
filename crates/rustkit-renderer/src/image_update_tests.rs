@@ -22,6 +22,36 @@ fn renderer() -> Option<Renderer> {
     .ok()
 }
 
+/// A 2x2 repeating image used to queue 86,400 quads for this viewport,
+/// before any clip. A change of sampling mode must still split batches
+/// even when both draws use the same URL.
+#[test]
+fn repeating_images_and_masks_do_not_expand_into_per_tile_geometry() {
+    let Some(mut r) = renderer() else {
+        eprintln!("SKIPPED: no wgpu adapter");
+        return;
+    };
+    let key = "pattern.png";
+    r.set_viewport_size(720, 480);
+    let pixels = solid(2, 2, [40, 80, 160]);
+    r.upload_image(key, 2, 2, &pixels).unwrap();
+    r.upload_mask_image(key, 2, 2, &pixels).unwrap();
+    let area = Rect::new(0.0, 0.0, 720.0, 480.0);
+    let origin = (0.0, 0.0);
+    for repeat in [BackgroundRepeat::Repeat, BackgroundRepeat::RepeatX, BackgroundRepeat::RepeatY, BackgroundRepeat::Round] {
+        r.clear_batches();
+        let start = std::time::Instant::now();
+        r.draw_background_image(key, area, &BackgroundSize::Auto, origin, origin, &repeat);
+        let count = r.image_vertices.len();
+        eprintln!("{repeat:?} generated {count} vertices in {:?}", start.elapsed());
+        assert_eq!(count, 4, "a repeated background is one quad");
+        r.draw_background_image(key, area, &BackgroundSize::Auto, origin, origin, &BackgroundRepeat::NoRepeat);
+        assert_eq!(r.image_runs.len(), 2, "the single image clamps its edges");
+        r.draw_masked_color(key, Color::from_rgb(50, 100, 150), area, &BackgroundSize::Auto, origin, origin, repeat);
+        assert_eq!(r.image_vertices.len(), 12, "the mask also adds just one quad");
+    }
+}
+
 fn solid(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
     (0..w * h)
         .flat_map(|_| [rgb[0], rgb[1], rgb[2], 255])
