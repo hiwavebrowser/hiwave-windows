@@ -3157,3 +3157,155 @@ mod script_navigation_tests {
         assert_eq!(slow_hits.load(Ordering::SeqCst), 0, "and still no left page asked for its image");
     }
 }
+
+/// With a page on the content thread, every tab has an engine of its own and the chrome has
+/// another. Copy and paste have to cross them, and reach other programs: every engine the shell
+/// builds uses the Windows clipboard.
+///
+/// This test writes to the real clipboard. It puts back the text that was there, and does nothing
+/// (and says so) when the clipboard holds something that is not text, which it could not put back.
+#[cfg(test)]
+mod clipboard_tests {
+    use super::{engine_builder, page_builder};
+    use rustkit_engine::{Engine, EngineBuilder, EngineViewId};
+    use std::sync::Arc;
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_TEXT: u32 = 1;
+    const CF_OEMTEXT: u32 = 7;
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_LOCALE: u32 = 16;
+
+    fn opened() -> bool {
+        for _ in 0..100 {
+            // SAFETY: no window owns the clipboard for this call; the caller closes it.
+            if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The clipboard's text as Windows holds it, and whether it holds anything that is not text.
+    fn raw() -> (Option<String>, bool) {
+        assert!(opened(), "the clipboard opens");
+        let (mut text, mut other, mut format) = (None, false, 0);
+        // SAFETY: the clipboard is open on this thread. The handle is the clipboard's own; it is
+        // locked only while it is read, and `GlobalSize` bounds the read.
+        unsafe {
+            loop {
+                format = EnumClipboardFormats(format);
+                match format {
+                    0 => break,
+                    CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT | CF_LOCALE => {}
+                    _ => other = true,
+                }
+            }
+            if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+                let memory = HGLOBAL(handle.0);
+                let start = GlobalLock(memory) as *const u16;
+                if !start.is_null() {
+                    let units = std::slice::from_raw_parts(start, GlobalSize(memory) / 2);
+                    let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                    text = Some(String::from_utf16_lossy(&units[..len]));
+                    let _ = GlobalUnlock(memory);
+                }
+            }
+            let _ = CloseClipboard();
+        }
+        (text, other)
+    }
+
+    /// Put `text` on the clipboard as it is, or empty the clipboard.
+    fn set_raw(text: Option<&str>) {
+        assert!(opened(), "the clipboard opens");
+        // SAFETY: the clipboard is open on this thread. The memory is this function's until
+        // `SetClipboardData` takes it, and it holds every unit that is copied in.
+        unsafe {
+            let _ = EmptyClipboard();
+            if let Some(text) = text {
+                let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).expect("memory");
+                let start = GlobalLock(memory) as *mut u16;
+                std::ptr::copy_nonoverlapping(units.as_ptr(), start, units.len());
+                let _ = GlobalUnlock(memory);
+                SetClipboardData(CF_UNICODETEXT, HANDLE(memory.0)).expect("the clipboard takes the text");
+            }
+            let _ = CloseClipboard();
+        }
+    }
+
+    const PAGE: &str =
+        r#"<html><body style="margin:0"><input id="q" value="copied in one tab"><input id="e"></body></html>"#;
+
+    /// An engine from `builder` with the test page loaded, as a tab (or the chrome) has.
+    fn with_page(builder: EngineBuilder) -> (Engine, EngineViewId) {
+        let mut engine = builder.build().expect("engine");
+        let view = engine
+            .create_headless_view(rustkit_viewhost::Bounds { x: 0, y: 0, width: 400, height: 100 })
+            .expect("view");
+        engine.load_html(view, PAGE).expect("load");
+        (engine, view)
+    }
+
+    fn focus(engine: &mut Engine, view: EngineViewId, id: &str) {
+        engine.execute_script(view, &format!("document.getElementById('{id}').focus()")).expect("script");
+        assert!(engine.focused_node(view).is_some(), "{id} is focused");
+    }
+
+    /// Ctrl and a letter, as the window sends it.
+    fn ctrl(engine: &mut Engine, view: EngineViewId, letter: &str) -> bool {
+        engine.handle_text_key(view, 0, letter, true, false, false)
+    }
+
+    /// Paste into the empty field and give its value.
+    fn pasted(mut engine: Engine, view: EngineViewId) -> String {
+        focus(&mut engine, view, "e");
+        assert!(ctrl(&mut engine, view, "v"), "paste is handled");
+        engine.execute_script(view, "document.getElementById('e').value").expect("script")
+    }
+
+    #[test]
+    fn text_copied_in_one_tab_is_pasted_in_another_tab_and_in_the_chrome() {
+        let (before, other) = raw();
+        if other {
+            eprintln!("NOT RUN: the clipboard holds something that is not text, which this test could not put back");
+            return;
+        }
+        let outcome = std::panic::catch_unwind(|| {
+            set_raw(None);
+            let shield = Arc::new(crate::shield_adapter::ShieldInterceptHandler::new());
+            let jar = Arc::new(rustkit_net::CookieJar::new());
+            let (mut first, view) = with_page(page_builder(&shield, &jar));
+            focus(&mut first, view, "q");
+            assert!(ctrl(&mut first, view, "a"));
+            ctrl(&mut first, view, "c");
+
+            // A second tab: its own engine on its own thread, as the content thread gives it.
+            let (shield_2, jar_2) = (shield.clone(), jar.clone());
+            let in_tab = std::thread::spawn(move || {
+                let (second, view) = with_page(page_builder(&shield_2, &jar_2));
+                pasted(second, view)
+            })
+            .join()
+            .expect("the second tab's thread");
+            assert!(in_tab.contains("copied in one tab"), "the second tab pasted {in_tab}");
+
+            // The chrome's engine: the address bar.
+            let (chrome, view) = with_page(engine_builder(&shield));
+            let in_chrome = pasted(chrome, view);
+            assert!(in_chrome.contains("copied in one tab"), "the chrome pasted {in_chrome}");
+
+            assert_eq!(raw().0.as_deref(), Some("copied in one tab"), "and another program can paste it");
+        });
+        set_raw(before.as_deref());
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
