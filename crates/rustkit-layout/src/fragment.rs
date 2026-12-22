@@ -406,13 +406,6 @@ thread_local! {
     static QUERY_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-/// `RUSTKIT_L0=0` keeps every call site on the estimators (the A arm of an
-/// A/B on one binary).
-fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RUSTKIT_L0").map_or(true, |v| v != "0"))
-}
-
 /// The L0 query: the fragment of `item` under `constraint`.
 ///
 /// `item` is not modified. A copy of its subtree is given its box by
@@ -437,7 +430,7 @@ pub(crate) fn intrinsic_fragment(
     constraint: &Constraint,
     place: impl FnOnce(&mut LayoutBox),
 ) -> Option<Fragment> {
-    if !enabled() || constraint.writing_mode != WritingMode::HorizontalTb {
+    if constraint.writing_mode != WritingMode::HorizontalTb {
         return None;
     }
     if matches!(constraint.query, SizeQuery::FitContent { .. }) {

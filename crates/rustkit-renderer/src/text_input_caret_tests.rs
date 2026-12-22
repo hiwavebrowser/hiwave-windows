@@ -4,7 +4,7 @@
 //! the list that exists, weight 400, no per-character fallback), while the
 //! glyphs are painted per character in the face and weight the run asks
 //! for. Wherever the two disagree the caret drifts from the last typed
-//! letter, a little more with every character (Pete's hand test 12-06;
+//! letter, a little more with every character (the owner's hand test 12-06;
 //! ZeuzGb's live probe: youtube -0.645 px/char, x +0.889, bestbuy -0.172).
 //!
 //! Each case draws a focused `TextInput` and compares the caret's x with

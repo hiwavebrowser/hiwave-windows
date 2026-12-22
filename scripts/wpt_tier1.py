@@ -101,7 +101,7 @@ ORACLE_DIR = REPO_ROOT / "tools" / "parity_oracle"
 
 # The single threshold knob. WPT reftest semantics are "renders identically",
 # so W0b starts at exact RGB match. If antialiasing noise ever forces a
-# tolerance, it gets raised HERE, documented in last-run.json, with Pete's
+# tolerance, it gets raised HERE, documented in last-run.json, with the owner's
 # sign-off — never borrowed from the campaign's t15.
 WPT_MAX_DIFF_PCT = 0.0
 CAMPAIGN_PIXELMATCH_THRESHOLD = 0.1  # compare_baseline.mjs, wpt_pair_diff.mjs

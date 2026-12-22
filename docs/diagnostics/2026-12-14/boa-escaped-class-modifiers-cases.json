@@ -1,0 +1,66 @@
+{
+ "get_as_field_name": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { ge@u0074 } return Object.keys(new C())')"
+ },
+ "get_field_asi_before_method": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { ge@u0074\\n a(){} } return Object.keys(new C()) + \"|\" + typeof C.prototype.a')"
+ },
+ "get_field_initialiser": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { ge@u0074 = 1 } return new C().get')"
+ },
+ "set_field_then_name_same_line": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { se@u0074 x = 1 }')"
+ },
+ "set_as_static_field": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { static se@u0074 } return Object.keys(C)')"
+ },
+ "static_get_then_method_same_line": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { static ge@u0074 x(){} }')"
+ },
+ "async_as_field_name": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { a@u0073ync } return Object.keys(new C())')"
+ },
+ "async_field_asi_before_method": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { a@u0073ync\\n value(){} } return Object.keys(new C()) + \"|\" + typeof C.prototype.value')"
+ },
+ "async_then_method_same_line": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { a@u0073ync value(){} }')"
+ },
+ "static_as_field_name": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { st@u0061tic } return Object.keys(new C())')"
+ },
+ "static_then_name_same_line": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { st@u0061tic x }')"
+ },
+ "plain_keywords_still_work": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { get a(){return 1} set a(v){} static s(){return 2} async m(){} } return new C().a + \",\" + C.s() + \",\" + typeof C.prototype.m')"
+ },
+ "static_field_asi_before_method": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { st@u0061tic\\n a(){} static st@u0061tic\\n b(){} } return Object.keys(new C()) + \"|\" + Object.keys(C) + \"|\" + typeof C.prototype.a')"
+ },
+ "get_field_before_generator": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { ge@u0074\\n *g(){} } return Object.keys(new C()) + \"|\" + typeof C.prototype.g')"
+ },
+ "set_field_before_generator": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { static se@u0074\\n *g(){} } return Object.keys(C) + \"|\" + typeof C.prototype.g')"
+ },
+ "get_then_generator_same_line": {
+  "setup": "",
+  "read": "var B=String.fromCharCode(92); function E(s){ try { return String((0,eval)('(function(){'+s.split('@').join(B)+'})()')); } catch (e) { return e.name; } } return E('class C { ge@u0074 *g(){} } return typeof C')"
+ }
+}

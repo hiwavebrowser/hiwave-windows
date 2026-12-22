@@ -1,0 +1,90 @@
+{
+ "chrome": "Chrome/148.0.7778.216",
+ "cases": [
+  {
+   "name": "inProto",
+   "src": "String('poster' in HTMLVideoElement.prototype)",
+   "value": "true"
+  },
+  {
+   "name": "inElementProto",
+   "src": "String(Object.getOwnPropertyNames(HTMLVideoElement.prototype).includes('poster'))",
+   "value": "true"
+  },
+  {
+   "name": "defaultEmpty",
+   "src": "JSON.stringify(document.createElement('video').poster)",
+   "value": "\"\""
+  },
+  {
+   "name": "setProp",
+   "src": "(function(){var v=document.createElement('video');v.poster='/p.png';return v.getAttribute('poster')+'|'+v.poster})()",
+   "value": "/p.png|http://127.0.0.1:65130/p.png"
+  },
+  {
+   "name": "setAttrRel",
+   "src": "(function(){var v=document.createElement('video');v.setAttribute('poster','p.png');return v.poster})()",
+   "value": "http://127.0.0.1:65130/p.png"
+  },
+  {
+   "name": "setAttrAbs",
+   "src": "(function(){var v=document.createElement('video');v.setAttribute('poster','http://x.test/a b.png');return v.poster})()",
+   "value": "http://x.test/a%20b.png"
+  },
+  {
+   "name": "setAttrEmpty",
+   "src": "(function(){var v=document.createElement('video');v.setAttribute('poster','');return JSON.stringify(v.poster)})()",
+   "value": "\"http://127.0.0.1:65130/\""
+  },
+  {
+   "name": "setNull",
+   "src": "(function(){var v=document.createElement('video');v.poster=null;return v.getAttribute('poster')+'|'+v.poster})()",
+   "value": "null|http://127.0.0.1:65130/null"
+  },
+  {
+   "name": "removeAttr",
+   "src": "(function(){var v=document.createElement('video');v.poster='/p.png';v.removeAttribute('poster');return JSON.stringify(v.poster)})()",
+   "value": "\"\""
+  },
+  {
+   "name": "descriptor",
+   "src": "(function(){var d=Object.getOwnPropertyDescriptor(HTMLVideoElement.prototype,'poster');return typeof d.get+typeof d.set+d.enumerable+d.configurable})()",
+   "value": "functionfunctiontruetrue"
+  },
+  {
+   "name": "audioHas",
+   "src": "String('poster' in HTMLAudioElement.prototype)",
+   "value": "false"
+  },
+  {
+   "name": "noPosterW268",
+   "src": "(function(){var v=document.createElement('video');v.style.width='268px';document.body.appendChild(v);var h=v.clientHeight;v.remove();return h})()",
+   "value": "150"
+  },
+  {
+   "name": "noPosterDefault",
+   "src": "(function(){var v=document.createElement('video');document.body.appendChild(v);var r=v.clientWidth+'x'+v.clientHeight;v.remove();return r})()",
+   "value": "300x150"
+  },
+  {
+   "name": "posterW268",
+   "src": "posterW268",
+   "value": "268x201"
+  },
+  {
+   "name": "posterNoSize",
+   "src": "posterNoSize",
+   "value": "40x30|0x0"
+  },
+  {
+   "name": "posterHeightOnly",
+   "src": "posterHeightOnly",
+   "value": "80x60"
+  },
+  {
+   "name": "posterBrokenW268",
+   "src": "posterBrokenW268",
+   "value": "268x150"
+  }
+ ]
+}

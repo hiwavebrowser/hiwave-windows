@@ -174,6 +174,11 @@ class Ctx:
             st["done"].append(stage)
         self.save(st)
 
+    def rulings(self) -> list:
+        """The rulings file (rulings.py), read fresh on every call so a resume sees a ruling added after a RED."""
+        import rulings
+        return rulings.load(rulings.path_for(self.store.root, self.dir, self.batch.number), self.batch.digest)
+
     @property
     def load_max(self) -> float:
         """The batch config's load_max, else the machine's (machine.toml), else 6."""

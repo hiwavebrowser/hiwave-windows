@@ -157,7 +157,7 @@
         return {
             fillStyle: '#000000', strokeStyle: '#000000', lineWidth: 1, lineCap: 'butt', lineJoin: 'miter',
             miterLimit: 10, lineDash: [], lineDashOffset: 0, font: '10px sans-serif', textAlign: 'start',
-            textBaseline: 'alphabetic', globalAlpha: 1
+            textBaseline: 'alphabetic', globalAlpha: 1, imageSmoothingEnabled: true
         };
     }
     function data(o) {
@@ -320,6 +320,13 @@
     numeric('miterLimit', function (n) { return isFinite(n) && n > 0; });
     numeric('lineDashOffset', function (n) { return isFinite(n); });
     numeric('globalAlpha', function (n) { return isFinite(n) && n >= 0 && n <= 1; });
+    accessor(P, 'imageSmoothingEnabled', function () {
+        return data(this).st.imageSmoothingEnabled;
+    }, function (v) {
+        var d = data(this);
+        d.st.imageSmoothingEnabled = !!v;
+        C(d.gen, d.id, 'imageSmoothingEnabled', !!v);
+    });
     function keyword(name, values) {
         accessor(P, name, function () { return data(this).st[name]; }, function (v) {
             var d = DATA.get(this);

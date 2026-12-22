@@ -46,6 +46,19 @@
     // horizon gives a request what is left of it (LOAD-WAITS-ON-TIMER-BEACONS).
     var clockNow = __rk.now;
     var netSync = __rk.netSync;
+    // The document's <meta name=referrer> policy when a request is made (#1989 R2: a meta that
+    // script inserts applies to the next request, as in Chrome): the one set last, when a valid
+    // meta was connected or changed, never reverted when it goes (META-REFERRER-STICKY; the DOM
+    // keeps it, `__rk.metaReferrerPolicy`); '' when none.
+    function documentReferrerPolicy() {
+        try {
+            var doc = typeof document === 'object' ? document : null;
+            var read = __rk.metaReferrerPolicy;
+            return doc && typeof read === 'function' ? text(read(doc)) : '';
+        } catch (_) {
+            return '';
+        }
+    }
     function clockAt() {
         var n = typeof clockNow === 'function' ? number(clockNow()) : 0;
         return n > 0 ? floorOf(n) : 0;
@@ -114,6 +127,9 @@
                 credentials: text(own(desc, 'credentials') || 'same-origin'),
                 redirect: text(own(desc, 'redirect') || 'follow'),
                 destination: text(own(desc, 'destination') || 'fetch'),
+                referrer: own(desc, 'referrer') == null ? null : text(own(desc, 'referrer')),
+                referrer_policy: text(own(desc, 'referrer_policy') || ''),
+                document_referrer_policy: documentReferrerPolicy(),
                 at_ms: clockAt()
             });
             var out = netSync(stringify(item));
@@ -139,6 +155,9 @@
                 credentials: text(own(desc, 'credentials') || 'same-origin'),
                 redirect: text(own(desc, 'redirect') || 'follow'),
                 destination: text(own(desc, 'destination') || 'fetch'),
+                referrer: own(desc, 'referrer') == null ? null : text(own(desc, 'referrer')),
+                referrer_policy: text(own(desc, 'referrer_policy') || ''),
+                document_referrer_policy: documentReferrerPolicy(),
                 at_ms: clockAt(),
                 beacon: beacon === true
             });

@@ -3,8 +3,8 @@ Menlo 20px advance; (2) transform_rect_tests compares a fractional rect with an 
 (its sibling test already rounds); (3) inspector_page_tests breaks when the sentence soft-wraps
 after a hyphen. Remove after the premises are fixed upstream.
 
---- a/crates/rustkit-engine/src/text_control_select_tests.rs
-+++ b/crates/rustkit-engine/src/text_control_select_tests.rs
+--- a/crates/rustkit-engine/src/tests/text_control_select_tests.rs
++++ b/crates/rustkit-engine/src/tests/text_control_select_tests.rs
 @@ -11,7 +11,7 @@
  
  use super::*;
@@ -32,8 +32,8 @@ after a hyphen. Remove after the premises are fixed upstream.
      assert!((adv - 12.041).abs() < 0.05, "Menlo 20px advance {adv}");
      for (f, want) in [(0.2, "0,0"), (1.4, "1,1"), (3.3, "3,3"), (3.7, "4,4"), (8.6, "9,9"), (12.0, "9,9")] {
          let (mut engine, id) = page();
---- a/crates/rustkit-engine/src/transform_rect_tests.rs
-+++ b/crates/rustkit-engine/src/transform_rect_tests.rs
+--- a/crates/rustkit-engine/src/tests/transform_rect_tests.rs
++++ b/crates/rustkit-engine/src/tests/transform_rect_tests.rs
 @@ -531,7 +531,7 @@
  fn a_transform_does_not_apply_to_a_plain_inline() {
      check(
@@ -43,8 +43,8 @@ after a hyphen. Remove after the premises are fixed upstream.
          "0 0",
      );
  }
---- a/crates/rustkit-engine/src/inspector_page_tests.rs
-+++ b/crates/rustkit-engine/src/inspector_page_tests.rs
+--- a/crates/rustkit-engine/src/tests/inspector_page_tests.rs
++++ b/crates/rustkit-engine/src/tests/inspector_page_tests.rs
 @@ -409,7 +409,9 @@
      let dump = target_dump();
      let why = |id: &str| {

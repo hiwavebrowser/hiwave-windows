@@ -4,13 +4,11 @@
 //!
 //! Expected values are Chrome for Testing 148.0.7778.216's answers:
 //! `docs/diagnostics/2026-11-17/using_binding_cases.json`, written by
-//! `tools/parity_oracle/js_cases_log.mjs --write`. No case depends on disposal (`Symbol.dispose`).
+//! `tools/parity_oracle/js_cases_log.mjs --write`. The cases use null and undefined
+//! resources, which need no `Symbol.dispose`.
 
 use boa_engine::{Context, Module, Source, js_string};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-
-/// Not held to Chrome here, a separate row: the parser does not read `for (using x of ...)` yet.
-const ROWS: &[&str] = &["for_of_in_function"];
 
 const CASES: &str = include_str!("../../../docs/diagnostics/2026-11-17/using_binding_cases.json");
 
@@ -60,9 +58,6 @@ fn using_declarations_outside_a_block_answer_as_chrome_does() {
     for case in cases {
         let (name, js, want) =
             (case["name"].as_str().unwrap(), case["js"].as_str().unwrap(), case["chrome"].as_str().unwrap());
-        if ROWS.contains(&name) {
-            continue;
-        }
         let got = if name == "module_top_level" {
             assert!(js.contains("using x = null; await using y = undefined; export default"), "{js}");
             catch_unwind(AssertUnwindSafe(|| run_module(MODULE_SRC))).unwrap_or_else(|_| "no answer".to_string())

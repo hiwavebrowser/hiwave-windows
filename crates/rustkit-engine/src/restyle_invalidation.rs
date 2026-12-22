@@ -87,7 +87,7 @@ pub(crate) struct InvalidationIndex {
     /// Some `style` attribute selector these cannot test (a namespace prefix): any write may.
     pub(crate) style_tests_unsure: bool,
     /// STYLE-PAINT-CHECK: what each custom property's uses in these sheets read.
-    pub(crate) var_uses: crate::style_paint_check::VarUses,
+    pub(crate) var_uses: std::rc::Rc<crate::style_paint_check::VarUses>,
     /// IDLE-RELAYOUT F3: some rule names `:defined` (a text test: any mention counts).
     pub(crate) defined: bool,
     /// Lowercased pseudo-class names, without the colon.
@@ -329,7 +329,8 @@ impl InvalidationIndex {
         self.style_tests_unsure |= part.style_tests_unsure;
         self.style_tests.extend(part.style_tests.iter().cloned());
         // `var_uses` is not merged: it follows declarations, which a part (keyed on selectors)
-        // does not, so `rule_index_from_parts` notes it over the whole sheet list.
+        // does not, so `rule_index_from_parts` takes it from its own per-sheet cache, keyed on
+        // declarations (VAR-USES-PER-SHEET).
     }
 
     /// Record one rule: its selector, and whether its declarations (`(property, value)`, lowercased
@@ -753,6 +754,18 @@ pub(crate) struct DirtySet {
     pub(crate) undeclared: HashSet<usize>,
     /// Why only a full restyle covers the writes, if so.
     pub(crate) full: Option<&'static str>,
+    /// For `full == root_or_body`: the first write that did it, as `tag:kind:attribute` (shapes
+    /// only: no value, no page text), so a hand-test log names the write.
+    pub(crate) root_write: Option<String>,
+    /// For a child-list `root_write`: which way it was, `a` a `:has()` subject on html or body, `b` an
+    /// `:empty` rule, `c` a write that replaced the children (shapes only, for the hand-test log).
+    pub(crate) full_path: Option<&'static str>,
+    /// The index in the log of the record being placed, for `root_write`.
+    at: usize,
+    /// The record `mark` found a root or body change in, and the child-list path being placed then.
+    root_at: Option<(usize, &'static str, Option<&'static str>)>,
+    /// The child-list path `child_list` is placing marks for.
+    path: Option<&'static str>,
 }
 
 /// Past this many dirty nodes the set stops growing and is full.
@@ -761,7 +774,16 @@ const MAX_DIRTY_NODES: usize = 1 << 16;
 impl DirtySet {
     /// A set that covers everything, for `reason`.
     pub(crate) fn full(reason: &'static str) -> Self {
-        DirtySet { nodes: HashMap::new(), undeclared: HashSet::new(), full: Some(reason) }
+        DirtySet {
+            nodes: HashMap::new(),
+            undeclared: HashSet::new(),
+            full: Some(reason),
+            root_write: None,
+            full_path: None,
+            at: 0,
+            root_at: None,
+            path: None,
+        }
     }
 
     /// `full` or `subtree`: the path an incremental restyle would take.
@@ -803,9 +825,10 @@ impl DirtySet {
         if self.full.is_some() {
             return;
         }
-        if bits & (STYLE | SUBTREE_STYLE) != 0 && matches!(node.tag_name(), Some("html" | "body")) {
+        if let (true, Some(tag @ ("html" | "body"))) = (bits & (STYLE | SUBTREE_STYLE) != 0, node.tag_name()) {
             // Root and body changes take the full path (note §3.3).
             self.set_full("root_or_body");
+            self.root_at.get_or_insert((self.at, if tag == "html" { "html" } else { "body" }, self.path));
             return;
         }
         if self.nodes.len() >= MAX_DIRTY_NODES {
@@ -972,14 +995,16 @@ impl DirtySet {
         };
         let mut set = DirtySet::default();
         let mut placed: HashMap<usize, Placed> = HashMap::new();
+        let mut kept = KeptChildren::new(log, index);
         // #2950: hosts whose flat subtree a `Tree` record restyles and builds whole. A write inside
         // their shadow trees is covered (and a tree attached since the last build has no index).
         let rebuilt: HashSet<usize> =
             log.records.iter().filter(|r| r.kind == MutationKind::Tree).map(|r| r.node).collect();
-        for record in &log.records {
+        for (at, record) in log.records.iter().enumerate() {
             if set.full.is_some() {
                 break;
             }
+            set.at = at;
             let Some(node) = document.get_node(NodeId::new(record.node)) else {
                 continue;
             };
@@ -1033,7 +1058,9 @@ impl DirtySet {
                     set.apply_empty(index, &parent);
                 }
                 MutationKind::ChildList => {
-                    set.child_list(index, &node, (record.child, record.gap), &mut placed, document);
+                    let gone_sheet = record.old.is_some();
+                    let at = (record.child, record.gap);
+                    set.child_list(index, &node, at, gone_sheet, &mut placed, document, &mut kept);
                 }
                 // #2950: a shadow tree attached, or its sheets set: the host's flat subtree.
                 MutationKind::Tree => set.mark(&node, STYLE | SUBTREE_STYLE | BOX | LAYOUT),
@@ -1068,6 +1095,13 @@ impl DirtySet {
         }
         if set.full.is_some() {
             set.nodes.clear();
+        }
+        if let (Some("root_or_body"), Some((at, tag, path))) = (set.full, set.root_at) {
+            set.full_path = path;
+            let record = &log.records[at];
+            let kind = format!("{:?}", record.kind).to_ascii_lowercase();
+            let attr = record.attr.as_deref().unwrap_or(if record.kind == MutationKind::Style { "style" } else { "-" });
+            set.root_write = Some(format!("{tag}:{kind}:{attr}"));
         }
         set
     }
@@ -1142,13 +1176,17 @@ impl DirtySet {
         index: &InvalidationIndex,
         parent: &Rc<Node>,
         (child, gap): (Option<usize>, Option<Gap>),
+        removed_sheet: bool,
         placed: &mut HashMap<usize, Placed>,
         document: &Document,
+        kept: &mut KeptChildren,
     ) {
         // The `:has()` subjects above the parent: an argument can match in
         // what was added or taken away.
         if index.has {
+            self.path = Some("a");
             self.has_subjects_from(index, parent, None, true);
+            self.path = None;
         }
         let child = child.and_then(|c| document.get_node(NodeId::new(c)));
         let replaced = child.is_none();
@@ -1156,12 +1194,19 @@ impl DirtySet {
             Some(c) => vec![c.clone()],
             None => parent.children(),
         };
-        if is_sheet_owner(parent) || subtree.iter().any(contains_sheet_owner) {
+        if removed_sheet || is_sheet_owner(parent) || subtree.iter().any(contains_sheet_owner) {
             self.set_full("sheet");
             return;
         }
         self.mark(parent, BOX | LAYOUT);
-        if replaced {
+        self.path = replaced.then_some("c");
+        if replaced && matches!(parent.tag_name(), Some("body")) {
+            // Every child is new, so each is restyled on its own: a SUBTREE_STYLE mark on body is
+            // the full path (BODY-CHILDLIST), and body's own style does not read its children.
+            for new in parent.children().iter().filter(|c| c.is_element()) {
+                self.mark(new, STYLE | SUBTREE_STYLE);
+            }
+        } else if replaced {
             // Every child is new.
             self.mark(parent, SUBTREE_STYLE);
         } else if let Some(child) =
@@ -1169,6 +1214,7 @@ impl DirtySet {
         {
             self.mark(&child, STYLE | SUBTREE_STYLE);
         }
+        self.path = None;
         // A text or comment node counts for no structural pseudo-class or sibling combinator.
         if index.positional && !replaced && child.as_ref().map_or(true, |c| c.is_element()) {
             let entry = placed.entry(parent.id.raw()).or_insert_with(|| Placed::new(parent));
@@ -1189,7 +1235,13 @@ impl DirtySet {
                 _ => {}
             }
         }
-        self.apply_empty(index, parent);
+        // `:empty` flips only when the parent had no child or has none: one this flush did not touch
+        // was there before and still is (BODY-CHILDLIST b).
+        self.path = Some("b");
+        if !kept.keeps_a_child(parent) {
+            self.apply_empty(index, parent);
+        }
+        self.path = None;
     }
 
     /// The parent's other element children, after a batch's inserts and removes under it: the ones
@@ -1229,6 +1281,45 @@ impl DirtySet {
                 self.mark(sibling, STYLE | SUBTREE_STYLE);
             }
         }
+    }
+}
+
+/// BODY-CHILDLIST (b): which parents kept a child element this flush's child-list writes did not
+/// touch, asked once per parent. Built only when a rule reads `:empty` (else it is never asked).
+struct KeptChildren {
+    /// Per parent: the children a record put there or took away; `usize::MAX` if a record replaced them all.
+    touched: HashMap<usize, HashSet<usize>>,
+    /// The parents already answered, with the answer.
+    answered: HashMap<usize, bool>,
+    enabled: bool,
+}
+
+impl KeptChildren {
+    fn new(log: &MutationLog, index: &InvalidationIndex) -> Self {
+        let enabled = index.pseudos.get("empty").copied().unwrap_or(0) != 0;
+        let mut touched: HashMap<usize, HashSet<usize>> = HashMap::new();
+        if enabled {
+            for record in log.records.iter().filter(|r| r.kind == MutationKind::ChildList) {
+                touched.entry(record.node).or_default().insert(record.child.unwrap_or(usize::MAX));
+            }
+        }
+        Self { touched, answered: HashMap::new(), enabled }
+    }
+
+    /// Whether `parent` has an element child no record of the flush put there or took away.
+    fn keeps_a_child(&mut self, parent: &Rc<Node>) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let id = parent.id.raw();
+        if let Some(&known) = self.answered.get(&id) {
+            return known;
+        }
+        let touched = self.touched.get(&id);
+        let keeps = !touched.is_some_and(|t| t.contains(&usize::MAX))
+            && parent.children().iter().any(|c| c.is_element() && !touched.is_some_and(|t| t.contains(&c.id.raw())));
+        self.answered.insert(id, keeps);
+        keeps
     }
 }
 

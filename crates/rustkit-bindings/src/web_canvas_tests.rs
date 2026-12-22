@@ -56,6 +56,71 @@ fn only_a_2d_context_is_handed_out() {
     );
 }
 
+/// Chrome 159. The setter converts to boolean, including truthy strings,
+/// and even a same-size bitmap resize resets the stack.
+#[test]
+fn image_smoothing_follows_the_drawing_state() {
+    let b = bound();
+    assert_eq!(
+        ev(&b, r#"
+            var c = document.getElementById('c'), x = c.getContext('2d');
+            var values = [x.imageSmoothingEnabled];
+            x.save();
+            x.imageSmoothingEnabled = 0;
+            values.push(x.imageSmoothingEnabled);
+            x.save();
+            x.imageSmoothingEnabled = 'false';
+            values.push(x.imageSmoothingEnabled);
+            x.restore();
+            values.push(x.imageSmoothingEnabled);
+            x.restore();
+            values.push(x.imageSmoothingEnabled);
+            x.imageSmoothingEnabled = false;
+            x.save();
+            c.width = c.width;
+            x.restore();
+            values.push(x.imageSmoothingEnabled);
+            x.imageSmoothingEnabled = null;
+            values.push(x.imageSmoothingEnabled);
+            c.height = c.height;
+            values.push(x.imageSmoothingEnabled);
+            values.join('|')
+        "#),
+        "true|false|true|false|true|true|false|true"
+    );
+}
+
+/// Chrome 159. The first row keeps the source's hard edge. The second
+/// row blends red and blue even though smoothing is off at readback.
+#[test]
+fn draw_image_records_smoothing_at_each_draw() {
+    let b = bound();
+    assert_eq!(
+        ev(&b, r#"
+            var x = document.getElementById('c').getContext('2d');
+            var s = document.createElement('canvas');
+            s.width = 2;
+            s.height = 1;
+            var y = s.getContext('2d');
+            y.fillStyle = 'red';
+            y.fillRect(0, 0, 1, 1);
+            y.fillStyle = 'blue';
+            y.fillRect(1, 0, 1, 1);
+            x.save();
+            x.imageSmoothingEnabled = false;
+            x.drawImage(s, 0, 0, 4, 1);
+            x.restore();
+            x.drawImage(s, 0, 1, 4, 1);
+            x.imageSmoothingEnabled = false;
+            Array.from(x.getImageData(0, 0, 4, 2).data).join(',')
+        "#),
+        concat!(
+            "255,0,0,255,255,0,0,255,0,0,255,255,0,0,255,255,",
+            "255,0,0,255,191,0,64,255,64,0,191,255,0,0,255,255"
+        )
+    );
+}
+
 #[test]
 fn font_reads_back_normalized() {
     let b = bound();

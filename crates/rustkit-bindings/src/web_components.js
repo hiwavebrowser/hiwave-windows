@@ -7,8 +7,7 @@
 // methods of the node wrappers and does nothing (one length check) until
 // a page defines its first element. Stated limits: autonomous custom
 // elements only (`define(name, ctor, { extends })` throws NotSupportedError,
-// as in Safari); adoptedCallback never fires (one document); ElementInternals /
-// form-associated elements are not provided. `:defined` follows the names
+// as in Safari); adoptedCallback never fires (one document). `:defined` follows the names
 // defined here: each define tells the DOM (`__rkShadowInternals`, 'define'),
 // and the style engine reads that set.
 // Shadow DOM is not here (see the shadow root work).
@@ -25,6 +24,7 @@
     var pending = Object.create(null); // name -> [resolve] for whenDefined
     var state = typeof WeakMap === 'function' ? new WeakMap() : new Map();
     var stack = [];                 // upgrade/construct in progress
+    var anyFormAssociated = false;  // some definition is form-associated
     var selector = '';              // joined defined names, for subtree scans
     // The natives already wrapped: kept here, not as a property of the function.
     var WRAPPED = new WeakSet();
@@ -121,8 +121,9 @@
             var def = definitionOf(el);
             if (!def) return;
             var st = stateOf(el);
-            if (!st) { upgrade(el, def); return; }
-            if (!st.failed) enqueueConnected(el, st);
+            if (!st) { upgrade(el, def); st = stateOf(el); }
+            else if (!st.failed) enqueueConnected(el, st);
+            if (st && !st.failed && st.def.formAssociated) syncOwner(el);
         });
     }
     // Before a removal: the connected custom elements that may leave the document.
@@ -133,7 +134,12 @@
         });
     }
     function afterRemoval(list) {
-        list.forEach(function (el) { var st = stateOf(el); if (st) enqueueDisconnected(el, st); });
+        list.forEach(function (el) {
+            var st = stateOf(el);
+            if (!st) return;
+            enqueueDisconnected(el, st);
+            if (!st.failed && st.def.formAssociated) syncOwner(el);
+        });
     }
 
     // ---- the constructible HTMLElement
@@ -214,6 +220,24 @@
             attributeChanged: callback('attributeChangedCallback'), observed: [],
             observedSet: Object.create(null)
         };
+        // `static disabledFeatures` (define, step 13): 'internals' makes attachInternals() throw. 'shadow' is read but not
+        // acted on (attachShadow lives in web_shadow.js).
+        def.disableInternals = false;
+        var disabled = ctor.disabledFeatures;
+        if (disabled !== undefined && disabled !== null) {
+            Array.from(disabled).forEach(function (f) { if (String(f) === 'internals') def.disableInternals = true; });
+        }
+        // Form-associated custom elements (HTML §4.13.4 define, steps 14-15): the flag and the four form callbacks
+        // are read once, here.
+        def.formAssociated = !!ctor.formAssociated;
+        if (def.formAssociated) {
+            def.formAssociatedCb = callback('formAssociatedCallback');
+            def.formDisabledCb = callback('formDisabledCallback');
+            callback('formResetCallback'); callback('formStateRestoreCallback');
+            anyFormAssociated = true;
+            wrapFormData();
+            if (def.formDisabledCb) watched.disabled = true;
+        }
         if (def.attributeChanged) {
             var list = ctor.observedAttributes;
             if (list !== undefined && list !== null) def.observed = Array.from(list).map(String);
@@ -234,7 +258,10 @@
         if (shadowHost) shadowHost.call('define', document, name);
         // Every connected element of that name that already exists upgrades,
         // shadow trees included.
-        upgradeCandidates(name).forEach(function (el) { upgrade(el, def); });
+        upgradeCandidates(name).forEach(function (el) {
+            upgrade(el, def);
+            if (def.formAssociated) syncOwner(el);
+        });
         if (pending[name]) {
             pending[name].forEach(function (resolve) { resolve(ctor); });
             delete pending[name];
@@ -394,11 +421,306 @@
         if (lowered !== true) key = lower(key);
         if (watched[key] !== true) return undefined;
         var st = stateGet(state, el);
-        if (!st || st.failed || !st.def.attributeChanged || st.def.observedSet[key] !== true) return undefined;
+        if (!st || st.failed) return undefined;
+        var observed = !!st.def.attributeChanged && st.def.observedSet[key] === true;
+        var disabling = key === 'disabled' && !!st.def.formDisabledCb;
+        if (!observed && !disabling) return undefined;
         var old = getAttr(el, key);
         return function () {
             if (op === 'removeAttr' && old === null) return;
-            call(st.def.attributeChanged, el, [key, old, getAttr(el, key)]);
+            var now = getAttr(el, key);
+            if (observed) call(st.def.attributeChanged, el, [key, old, now]);
+            if (disabling && (old !== null) !== (now !== null)) call(st.def.formDisabledCb, el, [now !== null]);
         };
+    }
+
+    // ---- ElementInternals (HTML §4.13.7): attachInternals(), form association (`static formAssociated`),
+    // constraint validation, `states` and the ARIA defaults a custom element holds for itself. Stated limits:
+    // a submit that navigates (web_forms.js noteSubmit) does not carry a custom element's value, only `new FormData(form)`
+    // does; `disabledFeatures` 'shadow' is read but attachShadow is not refused; a change to `form` or to the named form's
+    // id does not run formAssociatedCallback; `:state()` selectors are not matched; `labels` is a plain array of the labelling <label>s; a disabled
+    // <fieldset> ancestor does not disable the element; formResetCallback and formStateRestoreCallback never fire.
+    var internalsOf = new WeakMap(); // element -> its ElementInternals
+    var records = new WeakMap();     // ElementInternals -> record (the brand of every ElementInternals member)
+    var validityRecords = new WeakMap(); // ValidityState -> record (its own brand: not an ElementInternals)
+    function ElementInternals() { throw new TypeError("Failed to construct 'ElementInternals': Illegal constructor"); }
+    function CustomStateSet() { throw new TypeError("Failed to construct 'CustomStateSet': Illegal constructor"); }
+    function ValidityStateCtor() { throw new TypeError("Failed to construct 'ValidityState': Illegal constructor"); }
+    var NativeValidity = typeof g.ValidityState === 'function' ? g.ValidityState : null;
+    var FLAGS = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow',
+                 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
+    var ARIA_STRINGS = ["ariaAtomic", "ariaAutoComplete", "ariaBrailleLabel", "ariaBrailleRoleDescription", "ariaBusy", "ariaChecked", "ariaColCount", "ariaColIndex", "ariaColIndexText", "ariaColSpan", "ariaCurrent", "ariaDescription", "ariaDisabled", "ariaExpanded", "ariaHasPopup", "ariaHidden", "ariaInvalid", "ariaKeyShortcuts", "ariaLabel", "ariaLevel", "ariaLive", "ariaModal", "ariaMultiLine", "ariaMultiSelectable", "ariaOrientation", "ariaPlaceholder", "ariaPosInSet", "ariaPressed", "ariaReadOnly", "ariaRelevant", "ariaRequired", "ariaRoleDescription", "ariaRowCount", "ariaRowIndex", "ariaRowIndexText", "ariaRowSpan", "ariaSelected", "ariaSetSize", "ariaSort", "ariaValueMax", "ariaValueMin", "ariaValueNow", "ariaValueText"];
+    var ARIA_ELEMENT = ["ariaActiveDescendantElement"];
+    var ARIA_ELEMENTS = ["ariaControlsElements", "ariaDescribedByElements", "ariaDetailsElements", "ariaErrorMessageElements", "ariaFlowToElements", "ariaLabelledByElements"];
+
+    function recordOf(self, iface, member) {
+        var r = self !== null && typeof self === 'object' ? records.get(self) : undefined;
+        if (!r) throw new TypeError('Illegal invocation');
+        return r;
+    }
+    // Is `node` the component or inside it, crossing shadow roots (a shadow root's parent is its host)?
+    function shadowIncludingInclusive(root, node) {
+        for (var n = node, hops = 0; n && hops < 100000; n = n.parentNode || n.host, hops++) {
+            if (n === root) return true;
+        }
+        return false;
+    }
+    function needAssociated(r, read, name) {
+        if (r.def.formAssociated) return;
+        throw domError((read ? "Failed to read the '" + name + "' property from" : "Failed to execute '" + name + "' on") +
+            " 'ElementInternals': The target element is not a form-associated custom element.", 'NotSupportedError');
+    }
+    function define(proto, name, get, set) {
+        Object.defineProperty(proto, name, { get: get, set: set, enumerable: true, configurable: true });
+    }
+    function method(proto, name, fn) {
+        Object.defineProperty(proto, name, { value: fn, writable: true, enumerable: true, configurable: true });
+    }
+    Object.defineProperty(ElementInternals.prototype, Symbol.toStringTag, { value: 'ElementInternals', configurable: true });
+    Object.defineProperty(CustomStateSet.prototype, Symbol.toStringTag, { value: 'CustomStateSet', configurable: true });
+
+    // The form owner (HTML §4.10.18.3): the `form` attribute's id in the element's tree, else the nearest form ancestor.
+    function formOwner(el) {
+        var attr = el.getAttribute('form');
+        if (attr !== null) {
+            var root = typeof el.getRootNode === 'function' ? el.getRootNode() : document;
+            var f = root && typeof root.getElementById === 'function' ? root.getElementById(attr) : null;
+            return f && f.localName === 'form' ? f : null;
+        }
+        for (var p = el.parentNode; p; p = p.parentNode) if (p.nodeType === 1 && p.localName === 'form') return p;
+        return null;
+    }
+    function isDisabled(el) { return el.hasAttribute('disabled'); }
+    function isValid(r) {
+        for (var i = 0; i < FLAGS.length; i++) if (r.flags[FLAGS[i]]) return false;
+        return true;
+    }
+
+    var ValidityProto = (NativeValidity || ValidityStateCtor).prototype;
+    if (!NativeValidity) {
+        FLAGS.forEach(function (k) {
+            define(ValidityProto, k, function () { var r = this !== null && typeof this === 'object' ? validityRecords.get(this) : undefined; if (!r) throw new TypeError('Illegal invocation'); return !!r.flags[k]; });
+        });
+        define(ValidityProto, 'valid', function () { var r = this !== null && typeof this === 'object' ? validityRecords.get(this) : undefined; if (!r) throw new TypeError('Illegal invocation'); return isValid(r); });
+        Object.defineProperty(ValidityProto, Symbol.toStringTag, { value: 'ValidityState', configurable: true });
+        Object.defineProperty(g, 'ValidityState', { value: ValidityStateCtor, writable: true, configurable: true, enumerable: false });
+    }
+
+    var proto = ElementInternals.prototype;
+    define(proto, 'form', function () {
+        var r = recordOf(this); needAssociated(r, true, 'form'); return formOwner(r.el);
+    });
+    define(proto, 'labels', function () {
+        var r = recordOf(this); needAssociated(r, true, 'labels');
+        var el = r.el, id = el.getAttribute('id'), out = [];
+        Array.prototype.forEach.call(document.querySelectorAll('label'), function (l) {
+            var forId = l.getAttribute('for');
+            if (forId !== null ? forId === id && id !== '' : l.contains(el)) out.push(l);
+        });
+        return out;
+    });
+    define(proto, 'willValidate', function () {
+        var r = recordOf(this); needAssociated(r, true, 'willValidate'); return !isDisabled(r.el);
+    });
+    define(proto, 'validity', function () {
+        var r = recordOf(this); needAssociated(r, true, 'validity'); return r.validity;
+    });
+    define(proto, 'validationMessage', function () {
+        var r = recordOf(this); needAssociated(r, true, 'validationMessage');
+        return !isDisabled(r.el) && !isValid(r) ? r.message : '';
+    });
+    define(proto, 'shadowRoot', function () {
+        var r = recordOf(this);
+        return shadowHost ? shadowHost.node('root', r.el) || null : null;
+    });
+    define(proto, 'states', function () { return recordOf(this).states; });
+    method(proto, 'setFormValue', function setFormValue(value) {
+        var r = recordOf(this);
+        needAssociated(r, false, 'setFormValue');
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'setFormValue' on 'ElementInternals': 1 argument required, but only 0 present.");
+        if (value !== null && typeof value !== 'string' && !(g.File && value instanceof g.File) && !(g.FormData && value instanceof g.FormData)) value = String(value);
+        if (g.FormData && value instanceof g.FormData) {
+            var copy = new g.FormData();
+            value.forEach(function (v, k) { copy.append(k, v); });
+            value = copy;
+        }
+        r.value = value;
+    });
+    method(proto, 'setValidity', function setValidity(flags, message, anchor) {
+        var r = recordOf(this);
+        needAssociated(r, false, 'setValidity');
+        if (arguments.length < 1) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': 1 argument required, but only 0 present.");
+        var next = {}, any = false;
+        if (flags !== undefined && flags !== null) {
+            if (typeof flags !== 'object' && typeof flags !== 'function') throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': The provided value is not of type 'ValidityStateFlags'.");
+            FLAGS.forEach(function (k) { if (flags[k]) { next[k] = true; any = true; } });
+        }
+        if (any && (message === undefined || String(message) === '')) throw new TypeError("Failed to execute 'setValidity' on 'ElementInternals': The second argument should not be empty if one or more flags in the first argument are true.");
+        if (anchor !== undefined && anchor !== null && !(anchor && anchor.nodeType === 1 && shadowIncludingInclusive(r.el, anchor))) {
+            throw domError("Failed to execute 'setValidity' on 'ElementInternals': The Element argument should be a shadow-including inclusive descendant of the target element.", 'NotFoundError');
+        }
+        r.flags = next;
+        r.message = any ? String(message) : '';
+    });
+    function invalidEvent(r) {
+        var ev;
+        try { ev = __rk.make('Event', 'invalid', { cancelable: true }); __rk.trust(ev); } catch (_) { return; }
+        r.el.dispatchEvent(ev);
+    }
+    // The body of checkValidity, called by the prototype method and by a form's own check (`customForm`): a
+    // form never calls a method a page can replace with an element's internals as `this`.
+    function checkRecord(r) {
+        if (isDisabled(r.el) || isValid(r)) return true;
+        invalidEvent(r);
+        return false;
+    }
+    method(proto, 'checkValidity', function checkValidity() {
+        var r = recordOf(this); needAssociated(r, false, 'checkValidity');
+        return checkRecord(r);
+    });
+    method(proto, 'reportValidity', function reportValidity() {
+        var r = recordOf(this); needAssociated(r, false, 'reportValidity');
+        if (isDisabled(r.el) || isValid(r)) return true;
+        invalidEvent(r);
+        return false;
+    });
+    // ARIA defaults: nullable strings, never reflected to the element's own attributes.
+    ARIA_STRINGS.concat(['role']).forEach(function (k) {
+        define(proto, k, function () { var r = recordOf(this); return r.aria[k] === undefined ? null : r.aria[k]; },
+               function (v) { var r = recordOf(this); r.aria[k] = v === null || v === undefined ? null : String(v); });
+    });
+    ARIA_ELEMENT.forEach(function (k) {
+        define(proto, k, function () { var r = recordOf(this); return r.aria[k] === undefined ? null : r.aria[k]; },
+               function (v) { var r = recordOf(this); r.aria[k] = v === null || v === undefined ? null : v; });
+    });
+    ARIA_ELEMENTS.forEach(function (k) {
+        define(proto, k, function () { var r = recordOf(this); return r.aria[k] === undefined || r.aria[k] === null ? null : r.aria[k].slice(); },
+               function (v) { var r = recordOf(this); r.aria[k] = v === null || v === undefined ? null : Array.prototype.slice.call(v); });
+    });
+
+    // states: a set of strings, in insertion order.
+    var setOf = new WeakMap();
+    function members(self) {
+        var s = self !== null && typeof self === 'object' ? setOf.get(self) : undefined;
+        if (!s) throw new TypeError('Illegal invocation');
+        return s;
+    }
+    var sp = CustomStateSet.prototype;
+    method(sp, 'add', function add(v) { members(this).add(String(v)); return this; });
+    method(sp, 'has', function has(v) { return members(this).has(String(v)); });
+    method(sp, 'delete', function (v) { return members(this)['delete'](String(v)); });
+    method(sp, 'clear', function clear() { members(this).clear(); });
+    method(sp, 'forEach', function forEach(cb, thisArg) {
+        if (typeof cb !== 'function') throw new TypeError("Failed to execute 'forEach' on 'CustomStateSet': The callback provided as parameter 1 is not a function.");
+        var self = this;
+        members(this).forEach(function (v) { cb.call(thisArg, v, v, self); });
+    });
+    method(sp, 'entries', function entries() { return members(this).entries(); });
+    method(sp, 'keys', function keys() { return members(this).values(); });
+    method(sp, 'values', function values() { return members(this).values(); });
+    define(sp, 'size', function () { return members(this).size; });
+    Object.defineProperty(sp, Symbol.iterator, { value: sp.values, writable: true, configurable: true });
+
+    Object.defineProperty(g, 'ElementInternals', { value: ElementInternals, writable: true, configurable: true, enumerable: false });
+    Object.defineProperty(g, 'CustomStateSet', { value: CustomStateSet, writable: true, configurable: true, enumerable: false });
+
+    method(OldHTMLElement.prototype, 'attachInternals', function attachInternals() {
+        var st = this !== null && typeof this === 'object' ? stateGet(state, this) : undefined;
+        if (!st || st.failed || !st.def) {
+            throw domError("Failed to execute 'attachInternals' on 'HTMLElement': Unable to attach ElementInternals to non-custom elements.", 'NotSupportedError');
+        }
+        if (st.def.disableInternals) {
+            throw domError("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals is disabled by disabledFeature static field.", 'NotSupportedError');
+        }
+        if (internalsOf.has(this)) {
+            throw domError("Failed to execute 'attachInternals' on 'HTMLElement': ElementInternals for the specified element was already attached.", 'NotSupportedError');
+        }
+        var made = Object.create(ElementInternals.prototype);
+        var validity = Object.create(ValidityProto);
+        var states = Object.create(CustomStateSet.prototype);
+        var r = { el: this, def: st.def, flags: {}, message: '', value: null, aria: {}, validity: validity, states: states };
+        records.set(made, r);
+        validityRecords.set(validity, r);
+        setOf.set(states, new Set());
+        internalsOf.set(this, made);
+        return made;
+    });
+
+    // A form-associated element's owner changes when it is inserted or removed: formAssociatedCallback(form | null).
+    function syncOwner(el) {
+        var st = stateOf(el);
+        if (!st || st.failed || !st.def.formAssociated) return;
+        var owner = formOwner(el);
+        if ((st.owner || null) === owner) return;
+        st.owner = owner;
+        if (st.def.formAssociatedCb) call(st.def.formAssociatedCb, el, [owner]);
+    }
+    // What a form's own code (web_forms.js constraint validation, web_blob.js FormData) asks of its form-associated
+    // custom elements.
+    function associatedWith(form) {
+        if (!anyFormAssociated || !selector) return [];
+        var out = [];
+        Array.prototype.forEach.call(document.querySelectorAll(selector), function (el) {
+            var st = stateOf(el);
+            if (st && !st.failed && st.def.formAssociated && formOwner(el) === form) out.push(el);
+        });
+        return out;
+    }
+    var customForm = __rk.customForm = {
+        checkValidity: function (form) {
+            var ok = true;
+            associatedWith(form).forEach(function (el) {
+                var i = internalsOf.get(el), r = i && records.get(i);
+                if (r && !checkRecord(r)) ok = false;
+            });
+            return ok;
+        },
+        entries: function (form) {
+            var out = [];
+            associatedWith(form).forEach(function (el) {
+                var i = internalsOf.get(el), r = i && records.get(i), name = el.getAttribute('name');
+                if (!r || r.value === null || isDisabled(el)) return;
+                var mine = [];
+                if (g.FormData && r.value instanceof g.FormData) r.value.forEach(function (v, k) { mine.push([k, v]); });
+                else if (name) mine.push([name, r.value]);
+                if (mine.length) out.push({ el: el, entries: mine });
+            });
+            return out;
+        }
+    };
+    // The form's own controls' entries come from web_blob.js (`__rk.formEntries`, with the submitter's); the
+    // custom elements' groups are merged into them in tree order.
+    function merged(form, custom, submitter) {
+        var groups = __rk.formEntries(form, submitter).concat(custom);
+        groups.sort(function (a, b) { return a.el === b.el ? 0 : (a.el.compareDocumentPosition(b.el) & 4) ? -1 : 1; });
+        var out = [];
+        groups.forEach(function (gr) { gr.entries.forEach(function (e) { out.push(e); }); });
+        return out;
+    }
+    // `new FormData(form)` (web_blob.js, installed before this file) takes the form-associated elements' values from
+    // the first definition of one on: the constructor is replaced then, by one that builds the same object and
+    // appends them (same prototype, so `instanceof` and every method stay).
+    function wrapFormData() {
+        var Orig = g.FormData;
+        if (typeof Orig !== 'function' || WRAPPED.has(Orig)) return;
+        var append = Orig.prototype.append;
+        var Wrapped = function FormData(form, submitter) {
+            if (!new.target) return Orig.apply(this, arguments);
+            var fd = Reflect.construct(Orig, arguments, new.target === Wrapped ? Orig : new.target);
+            if (form !== undefined && form !== null) {
+                var custom = customForm.entries(form);
+                if (custom.length) {
+                    var del = Orig.prototype['delete'];
+                    Array.from(fd).forEach(function (e) { del.call(fd, e[0]); });
+                    merged(form, custom, submitter).forEach(function (e) { append.call(fd, e[0], e[1]); });
+                }
+            }
+            return fd;
+        };
+        Object.defineProperty(Wrapped, 'length', { value: Orig.length, configurable: true });
+        Wrapped.prototype = Orig.prototype;
+        Object.defineProperty(Orig.prototype, 'constructor', { value: Wrapped, writable: true, configurable: true });
+        WRAPPED.add(Wrapped);
+        Object.defineProperty(g, 'FormData', { value: Wrapped, writable: true, configurable: true, enumerable: false });
     }
 })(typeof globalThis === 'object' ? globalThis : this);

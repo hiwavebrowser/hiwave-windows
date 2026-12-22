@@ -74,7 +74,8 @@ impl CheckReturn {
         } else if !this.is_undefined() {
             this.clone()
         } else if !result.is_undefined() {
-            context.vm.pending_exception = Some(
+            // HIWAVE PATCH (using-runtime): record the frame that owns the pending throw.
+            context.vm.set_pending_exception(
                 // Avoid setting the realm here, since it needs to be set by the parent
                 // execution context.
                 JsNativeError::typ()
@@ -91,7 +92,7 @@ impl CheckReturn {
                     Err(err) => {
                         // Avoid setting the realm here, since it needs to be set by the parent
                         // execution context.
-                        context.vm.pending_exception = Some(err);
+                        context.vm.set_pending_exception(err);
                         return context.handle_throw();
                     }
                     Ok(Some(this)) => this,

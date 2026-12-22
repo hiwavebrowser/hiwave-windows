@@ -178,7 +178,7 @@ ARC_AA_MARGIN_PX = 1.0
 
 # Mirrors Gate A. The holdout scope is canary-only until the 26-case gate set
 # is green (plan §3.6): discovered and scored, never gating.
-NON_GATING_SCOPES = frozenset({"holdout"})
+NON_GATING_SCOPES = frozenset({"holdout", "coverage"})
 
 
 class PolicyError(Exception):

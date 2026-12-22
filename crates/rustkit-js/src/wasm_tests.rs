@@ -97,6 +97,93 @@ fn imports_their_errors_and_traps() {
     );
 }
 
+/// Runs `script` and returns the message of the panic that came out of it, or None when it returned.
+/// A panic is not turned into a JS error: the JS call it came out of stopped half way (a function's call
+/// frame is still pushed, the realm and the recursion depth are not restored), so the context cannot run
+/// more script. It goes on to the engine's own boundary, which retires the runtime; here that boundary is
+/// this test's `catch_unwind`. What must not happen is the abort ("panic in a function that cannot unwind")
+/// wasmi's `call_imported` gives when the panic is left to unwind through it.
+fn panic_out_of(rt: &mut JsRuntime, script: &str) -> Option<String> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.evaluate_script(script).map(|_| ())));
+    match outcome {
+        Ok(_) => None,
+        Err(payload) => Some(
+            payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_default(),
+        ),
+    }
+}
+
+/// A host function of the embedder that panics, reached through a wasm import that is itself a JS
+/// function (`f: x => hostPanics(x)`): the case where the panic leaves a JS call frame pushed.
+#[test]
+fn a_panic_under_a_js_function_import_reaches_the_caller_not_an_abort() {
+    let mut rt = rt();
+    rt.register_host_function("hostPanics", 1, Box::new(|_| panic!("boom from the host"))).expect("register");
+    let msg = panic_out_of(
+        &mut rt,
+        &format!("var m = new WebAssembly.Module({IMP}); \
+            var i = new WebAssembly.Instance(m, {{ env: {{ f: x => hostPanics(x) }} }}); \
+            try {{ i.exports.g(1); }} catch (e) {{ globalThis.leaked = 'the page caught it: ' + e.message; }}"),
+    );
+    assert_eq!(msg.as_deref(), Some("boom from the host"), "the panic reaches the caller with its own payload");
+}
+
+/// The import is the host function itself.
+#[test]
+fn a_panic_in_a_host_function_import_reaches_the_caller_not_an_abort() {
+    let mut rt = rt();
+    rt.register_host_function("hostPanics", 1, Box::new(|_| panic!("boom direct"))).expect("register");
+    let msg = panic_out_of(
+        &mut rt,
+        &format!("var m = new WebAssembly.Module({IMP}); \
+            new WebAssembly.Instance(m, {{ env: {{ f: hostPanics }} }}).exports.g(1);"),
+    );
+    assert_eq!(msg.as_deref(), Some("boom direct"));
+}
+
+/// Page script cannot catch it: a `try`/`catch` around the call does not run its handler.
+#[test]
+fn page_script_does_not_see_the_panic() {
+    let mut rt = rt();
+    rt.register_host_function("hostPanics", 1, Box::new(|_| panic!("boom hidden"))).expect("register");
+    let msg = panic_out_of(
+        &mut rt,
+        &format!("globalThis.seen = 'no'; var m = new WebAssembly.Module({IMP}); \
+            var i = new WebAssembly.Instance(m, {{ env: {{ f: x => hostPanics(x) }} }}); \
+            try {{ i.exports.g(1); }} catch (e) {{ globalThis.seen = e.message; }} finally {{ globalThis.seen += '+finally'; }}"),
+    );
+    assert_eq!(msg.as_deref(), Some("boom hidden"));
+}
+
+/// Nested: export -> JS import -> export -> JS import -> panic. The inner level's panic is stashed, its
+/// wasmi frames unwind, `call_func` raises it inside the outer import's JS call, and that unwinds the outer
+/// level the same way: one panic, its own payload, out of the outermost call.
+#[test]
+fn a_panic_two_levels_down_a_reentrant_call_reaches_the_caller_not_an_abort() {
+    let mut rt = rt();
+    rt.register_host_function("hostPanics", 1, Box::new(|_| panic!("boom two levels down"))).expect("register");
+    let msg = panic_out_of(
+        &mut rt,
+        &format!("var m = new WebAssembly.Module({REENTRY}), i; \
+            i = new WebAssembly.Instance(m, {{ env: {{ cb: x => x > 0 ? i.exports.outer(x - 1) : hostPanics(x) }} }}); \
+            try {{ i.exports.outer(3); }} catch (e) {{ globalThis.seen = e.message; }}"),
+    );
+    assert_eq!(msg.as_deref(), Some("boom two levels down"));
+}
+
+/// The same, through instantiation: a start function whose import panics.
+#[test]
+fn a_panic_in_a_start_functions_import_reaches_the_caller_not_an_abort() {
+    let mut rt = rt();
+    rt.register_host_function("hostPanics", 0, Box::new(|_| panic!("boom in start"))).expect("register");
+    let msg = panic_out_of(
+        &mut rt,
+        "var bytes = new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,2,7,1,1,101,1,102,0,0,3,2,1,0,8,1,1,10,6,1,4,0,16,0,11]); \
+            new WebAssembly.Instance(new WebAssembly.Module(bytes), { e: { f: () => hostPanics() } });",
+    );
+    assert_eq!(msg.as_deref(), Some("boom in start"));
+}
+
 /// Chrome: instantiate(bytes) resolves {module, instance}; instantiate(module)
 /// resolves an Instance; compile resolves a Module.
 #[test]

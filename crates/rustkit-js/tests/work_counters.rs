@@ -1,4 +1,4 @@
-//! P4 work counters (perf-measurement track, Pete 2026-12-02): with `RUSTKIT_WORK_COUNTERS=1` the
+//! P4 work counters (perf-measurement track, owner 2026-12-02): with `RUSTKIT_WORK_COUNTERS=1` the
 //! interpreter counts the bytecode ops it runs on each thread. The same script counts the same ops
 //! on every run and on any machine, so a gate can compare work, not wall-clock time. The counters
 //! cost nothing with the flag off (the default run loop does not count), and turning them on does

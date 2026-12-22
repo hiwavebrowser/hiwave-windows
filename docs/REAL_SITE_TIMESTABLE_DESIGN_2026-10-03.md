@@ -11,7 +11,7 @@
 
 Live real-site evaluations currently measure a single headless first frame captured after an arbitrary settlement delay (typically $5\text{ s}$ on Chrome, $30\text{ s}$ wall budget on RustKit).
 
-Pete's empirical testing on live web pages identified three critical instrumentation vulnerabilities inherent to single-shot live captures:
+The owner's empirical testing on live web pages identified three critical instrumentation vulnerabilities inherent to single-shot live captures:
 1. **Dynamic Temporal Mutation**: Live pages change moment-to-moment due to ad bidding, carousels, network latency fluctuations, and periodic polling. A single snapshot diff against Chrome conflates real layout rendering regressions with mere temporal drift.
 2. **Late Content Pop-in**: Content that loads or hydrates after the initial paint (e.g. client-side hydration, delayed subresources, or async image decodes) is invisible to an early snapshot, or conversely misclassified if one engine captures before hydration while the other captures after.
 3. **Network & Bot Detection Volatility**: WAFs and edge CDNs (Akamai, Cloudflare, DataDome, AWS WAF) trigger intermittent blocks and rate-limits that corrupt longitudinal tracking.

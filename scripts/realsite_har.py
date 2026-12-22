@@ -338,6 +338,17 @@ def compare_dirs(base_dir, cand_dir):
     return "differ", "%d pixels" % n
 
 
+def server_logs_requests(server) -> bool:
+    """Whether this replay server copy takes --request-log (an older copy refuses the flag and every capture fails;
+    without it the replay gate finds no request log and judges the site live)."""
+    try:
+        help_text = subprocess.run([sys.executable, str(server), "--help"], capture_output=True, text=True,
+                                   timeout=30, cwd=str(Path(server).parent), encoding="utf-8").stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--request-log" in help_text
+
+
 def replay_site(har_gz, url, capture_bin, out_dir, server=None, width=1280, height=800,
                 timeout_ms=30000, extra_args=()):
     """Load `url` with `capture_bin` through the loopback replay server serving `har_gz`."""
@@ -361,10 +372,14 @@ def replay_site(har_gz, url, capture_bin, out_dir, server=None, width=1280, heig
                 return _no_document(json.loads(text), out)
             url = doc[0]
         misses = out / "misses.txt"
+        requests = out / "requests.jsonl"   # what this build asked for (the replay gate compares two builds')
+        misses.unlink(missing_ok=True)
+        requests.unlink(missing_ok=True)
         server_log = open(out / "server.log", "w", encoding="utf-8")
         srv = subprocess.Popen(
             [sys.executable, str(server), str(har_path), "--port", "0", "--time-scale", "0",
-             "--miss-log", str(misses), "--no-tls"],
+             "--miss-log", str(misses), *(["--request-log", str(requests)] if server_logs_requests(server) else []),
+             "--no-tls"],
             stdout=subprocess.PIPE, stderr=server_log, text=True,
             cwd=str(server.parent), encoding="utf-8"
         )

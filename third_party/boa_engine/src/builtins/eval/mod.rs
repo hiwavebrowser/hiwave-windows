@@ -278,6 +278,9 @@ impl Eval {
         // flag of the code that made it.
         let _detail = crate::vm::ErrorDetailScope::enter(context.vm.frame().code_block.error_detail());
         // END HIWAVE PATCH
+        // HIWAVE PATCH (lazy-reparse): a direct eval can add bindings to the caller; indirect eval is global code.
+        let _eval_context = crate::bytecompiler::EvalContextGuard::enter(direct);
+        // END HIWAVE PATCH
         let mut compiler = ByteCompiler::new(
             js_string!("<eval>"),
             body.strict(),

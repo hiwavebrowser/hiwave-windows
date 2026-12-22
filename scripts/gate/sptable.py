@@ -13,7 +13,7 @@ records come from both sides of TOPLEVEL-CLOCK-REAL (report.py's `_pre_fix`: a h
 Prints markdown: each arm's scored runs and median score (higher is better) with how many records it left out and
 why, then one row per workload (median ms over the scored runs; change = arm / base - 1, negative is faster),
 sorted faster first. A workload an arm has no value for reads "missing". Extra `--arm` labels (e.g. a
-HIWAVE_GC_POLICY=upstream arm) get their own column. Pete's standing rule (2026-12-01): every batch result carries
+HIWAVE_GC_POLICY=upstream arm) get their own column. The owner's standing rule (2026-12-01): every batch result carries
 this full table, not a watch list.
 """
 from __future__ import annotations

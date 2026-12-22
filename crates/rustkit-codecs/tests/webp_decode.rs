@@ -3,7 +3,7 @@
 //! Before this, `detect_format` recognised WebP and `decode_any` returned
 //! `Unsupported`: detection without decoding, which reads in a log like a
 //! missing feature rather than a missing decoder. Every eBay listing photo
-//! failed this way (82 in one page of Pete's 2026-08-07 session).
+//! failed this way (82 in one page of the owner's 2026-08-07 session).
 //!
 //! Fixtures are REAL WebP bytes (lossless, VP8L) generated at authoring
 //! time, not hand-built headers — a fake fixture would prove the test

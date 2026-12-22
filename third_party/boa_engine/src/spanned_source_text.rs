@@ -92,6 +92,13 @@ impl SpannedSourceText {
         span_is_empty || self.source_text.is_empty()
     }
 
+    /// HIWAVE PATCH (lazy-reparse): where the span starts: its linear position and its line and column.
+    pub(crate) fn start(&self) -> Option<(usize, boa_ast::Position)> {
+        let span = self.span?;
+        let position = self.source_text.inner()?.function_start(span.start())?;
+        Some((span.start().pos(), position))
+    }
+
     /// Gets inner code points.
     #[must_use]
     pub fn to_code_points(&self) -> Option<&[u16]> {

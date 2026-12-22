@@ -29,7 +29,7 @@ Builds nothing. For every row of tools/parity_oracle/chrome_fixtures/board.json:
 
 The gate (PLAN-z CH0, docs/GATES.md): a row is green at <= 0.5 % pixel diff
 (PIXEL_GATE_PCT), OR at 0 geometry diffs with no join failures and <= 1.5 %
-pixel diff (GEOMETRY_PIXEL_GATE_PCT; Pete 2026-11-06: geometry that matches
+pixel diff (GEOMETRY_PIXEL_GATE_PCT; owner 2026-11-06: geometry that matches
 Chrome leaves only rasterisation). row_is_green() is the one place that
 decides. A row whose capture failed is listed as such, never scored. A case whose fixture is missing is a
 refusal before anything runs (scripts/tests/test_chrome_board.py).
@@ -57,7 +57,7 @@ ORACLE_DIR = REPO_ROOT / "tools" / "parity_oracle"
 CHROMIUM_ARM = ORACLE_DIR / "chrome_board.mjs"
 CENSUS_DIR = REPO_ROOT / "docs" / "census"
 PIXEL_GATE_PCT = 0.5
-# Pete 2026-11-06: "add the additional 0 geometry rule and less or equal to
+# owner 2026-11-06: "add the additional 0 geometry rule and less or equal to
 # 1.5% pixel". A row whose geometry matches Chrome (0 diffs, 0 join failures)
 # differs only by rasterisation (CoreText vs Skia anti-aliasing).
 GEOMETRY_PIXEL_GATE_PCT = 1.5

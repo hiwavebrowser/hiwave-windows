@@ -4,8 +4,7 @@
 //! (device-space triangles for a stencil-then-cover fill, a colour, a
 //! blend, the clip chain), done on the presenter's thread.
 //!
-//! Behind `HIWAVE_GPU_CANVAS=1` (or [`set_gpu_canvas`] on a thread), read
-//! when a context is created; off (the default), nothing here runs.
+//! On by default (tests can override per thread with [`set_gpu_canvas`]).
 //!
 //! What the GPU replay draws: fills and strokes with a solid colour or a
 //! linear or radial gradient (GPU-GRADIENT: at most [`MAX_GRADIENT_STOPS`]
@@ -19,22 +18,21 @@
 
 use crate::raster::{build_path, skia_stroke, transform, ClipLink, Op};
 use crate::{CanvasStyle, CompositeOperation, PathCommand};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tiny_skia::PathSegment;
 
 thread_local! {
     static OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether a context created now on this thread keeps a GPU picture: the
-/// thread's [`set_gpu_canvas`] if set, else `HIWAVE_GPU_CANVAS=1`.
+/// Whether a context created now on this thread keeps a GPU picture: on by
+/// default unless overridden on this thread via [`set_gpu_canvas`].
 pub fn gpu_canvas_enabled() -> bool {
-    static ENV: OnceLock<bool> = OnceLock::new();
-    OVERRIDE.with(|o| o.get()).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("HIWAVE_GPU_CANVAS").is_ok_and(|v| v == "1")))
+    OVERRIDE.with(|o| o.get()).unwrap_or(true)
 }
 
-/// Tests: the switch for contexts created on this thread from now on
-/// (`None`: back to the environment).
+/// Tests: override GPU canvas recording for contexts created on this thread
+/// (`None` restores the default `true`).
 pub fn set_gpu_canvas(on: Option<bool>) {
     OVERRIDE.with(|o| o.set(on));
 }

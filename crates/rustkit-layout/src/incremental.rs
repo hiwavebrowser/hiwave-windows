@@ -1458,7 +1458,7 @@ fn compare_into(
                 BoxType::LineBreak => "br",
             };
             let (c, d) = (da.content, db.content);
-            // Shapes only (Pete's rule): the path, the kind, what differs
+            // Shapes only (the owner's rule): the path, the kind, what differs
             // and the rects; never a line's text, which is compared above.
             shown.push(format!(
                 "{path:?} {kind} {} ({:.1},{:.1} {:.1}x{:.1} vs {:.1},{:.1} {:.1}x{:.1})",

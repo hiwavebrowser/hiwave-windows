@@ -20,3 +20,20 @@ def test_more_keys_fail():
 
 def test_a_new_key_fails_even_at_a_lower_count():
     assert not stages.warn_count_ok(1, 41, 42)
+
+
+if __name__ == "__main__":
+    # CI's guard loop runs `python3 <file>`: run every test_* function and
+    # fail loudly (see test_worst_first_is_worst.py).
+    failed = 0
+    for _name, _fn in sorted(globals().items()):
+        if _name.startswith("test_") and callable(_fn):
+            try:
+                _fn()
+                print(f"ok {_name}")
+            except AssertionError:
+                import traceback
+                traceback.print_exc()
+                print(f"FAIL {_name}")
+                failed = 1
+    raise SystemExit(failed)

@@ -541,7 +541,7 @@ fn layout_flex_container_at_run(
         Axis::Vertical
     };
     let cross_axis = main_axis.cross();
-    // Pete's option 2 (CH2.B19): an out-of-flow container whose main size
+    // The owner's option 2 (CH2.B19): an out-of-flow container whose main size
     // is `auto` and comes out 0 does not justify an overflowing line
     // unsafely (see `distribute_main_axis`).
     let zero_main_from_containing_block = matches!(container.position, crate::Position::Fixed | crate::Position::Absolute)
@@ -3208,7 +3208,7 @@ fn distribute_main_axis(
         free_space
     };
 
-    // Pete's option 2 (11-06), only for the case it covers: an out-of-flow
+    // The owner's option 2 (11-06), only for the case it covers: an out-of-flow
     // (fixed or absolute) container with an `auto` main size that came out
     // 0. A `position: fixed; inset: 0` overlay inside a zero-size fixed
     // wrapper is still sized against the wrapper here, not the viewport

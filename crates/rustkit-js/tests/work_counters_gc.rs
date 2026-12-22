@@ -1,4 +1,4 @@
-//! P4 work counters part 2 (perf-measurement track, Pete 2026-12-02): with `RUSTKIT_WORK_COUNTERS=1`
+//! P4 work counters part 2 (perf-measurement track, owner 2026-12-02): with `RUSTKIT_WORK_COUNTERS=1`
 //! the garbage collector's work is counted per thread: allocations, the bytes they took,
 //! collections, and what the collections kept. The same script allocates the same objects of the
 //! same sizes on every run and on any machine, so a gate can compare them. A leak shows in what

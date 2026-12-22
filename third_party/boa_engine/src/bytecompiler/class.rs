@@ -136,7 +136,16 @@ impl ByteCompiler<'_> {
 
             {
                 let mut compiler = compiler.position_guard(expr);
+                // HIWAVE PATCH (using-runtime)
+                let dispose =
+                    ByteCompiler::statement_list_has_sync_using(expr.body().statement_list());
+                if dispose {
+                    compiler.push_dispose_scope();
+                }
                 compiler.compile_statement_list(expr.body().statement_list(), false, false);
+                if dispose {
+                    compiler.pop_dispose_scope();
+                }
             }
 
             compiler.bytecode.emit_store_undefined(value.variable());
@@ -628,11 +637,21 @@ impl ByteCompiler<'_> {
 
                     {
                         let mut compiler = compiler.position_guard(block.statements());
+                        // HIWAVE PATCH (using-runtime)
+                        let dispose = ByteCompiler::statement_list_has_sync_using(
+                            block.statements().statement_list(),
+                        );
+                        if dispose {
+                            compiler.push_dispose_scope();
+                        }
                         compiler.compile_statement_list(
                             block.statements().statement_list(),
                             false,
                             false,
                         );
+                        if dispose {
+                            compiler.pop_dispose_scope();
+                        }
                     }
 
                     let code = Gc::new(compiler.finish());

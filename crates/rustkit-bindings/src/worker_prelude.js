@@ -211,10 +211,12 @@
         g.name = String(name);
         var loc = JSON.parse(locJson), ua = loc.ua || '';
         // `ua` carries the page's user agent for `navigator`; WorkerLocation has no such member.
+        var langs = Object.freeze(Array.isArray(loc.langs) && loc.langs.length ? loc.langs : ['en-US']);
         delete loc.ua;
+        delete loc.langs;
         loc.toString = function () { return loc.href; };
         hide('location', loc);
-        hide('navigator', { userAgent: ua, appVersion: ua.replace(/^Mozilla\//, ''), hardwareConcurrency: 1, onLine: true, language: 'en-US', languages: ['en-US'] });
+        hide('navigator', { userAgent: ua, appVersion: ua.replace(/^Mozilla\//, ''), hardwareConcurrency: 1, onLine: true, language: langs[0], languages: langs });
     });
     hide('__rk_worker_dispatch', function (json) {
         if (closing) return;

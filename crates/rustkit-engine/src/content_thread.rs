@@ -27,7 +27,9 @@ use tokio::sync::oneshot;
 use url::Url;
 
 use crate::nav_cancel::NavCanceller;
-use crate::page_protocol::{adopt, coalesce, runs_mid_load};
+use crate::page_protocol::adopt;
+#[cfg(test)]
+use crate::page_protocol::{coalesce, runs_mid_load};
 use crate::devtools_service::{
     ask_console as devtools_ask_console, ask_network as devtools_ask_network, watch as devtools_watch, DevtoolsCount, DevtoolsCounters,
 };
@@ -1922,7 +1924,7 @@ mod tests {
         );
     }
 
-    /// Z row S2 (Pete's hand test 11-03, reddit): a navigation typed while
+    /// Z row S2 (the owner's hand test 11-03, reddit): a navigation typed while
     /// the pointer moved waited 5.5 s behind eleven queued moves of the page
     /// being left, each a ~430 ms hover restyle there, and their 288
     /// listener calls were then cut by the navigation. Chromium dispatches
@@ -1969,7 +1971,7 @@ mod tests {
         assert!(matches!(out[1], PageCmd::Input(PageInput::MouseDown { .. })));
     }
 
-    /// SCROLL-LAG-2 A3 (Pete's frame log 12-10, autotrader): every trackpad
+    /// SCROLL-LAG-2 A3 (the owner's frame log 12-10, autotrader): every trackpad
     /// wheel step was its own `ScrollAt`, ~31 ms of page work each at ~120
     /// a second, so input-to-present grew to 3.6 s. Steps that queued while
     /// the page was busy are one scroll, the deltas summed, at the latest
@@ -2248,7 +2250,7 @@ mod tests {
         let _ = page.poll();
     }
 
-    /// Z row S2, reopened (Pete's hand test 11-04, reddit): a load held the
+    /// Z row S2, reopened (the owner's hand test 11-04, reddit): a load held the
     /// page thread for 11 s while the pointer moved; the user closed the
     /// tab; the thread then dispatched thirty queued moves, leaves, presses
     /// and clicks to the document being left (a ~100 ms hover restyle each,
@@ -2982,7 +2984,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "receipt: two heavy live pages loading at once in one process; run with HIWAVE_NET_RUNTIME on and =0"]
+    #[ignore = "receipt: two heavy live pages loading at once in one process"]
     fn two_heavy_tabs_receipt() {
         // T7a D1: both views' script requests share the one rustkit-net
         // thread. Wall clock from navigate to load complete, each view, and
@@ -3013,11 +3015,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let arm = std::env::var("HIWAVE_NET_RUNTIME").unwrap_or_else(|_| "on".into());
         for ((url, page), at) in sites.iter().zip(&pages).zip(&done) {
             let requests = read_network(page, Duration::from_secs(2)).map_or(0, |n| n.requests.len());
             eprintln!(
-                "two tabs HIWAVE_NET_RUNTIME={arm}: {url} load complete {} ({requests} network records listed)",
+                "two tabs net_runtime: {url} load complete {} ({requests} network records listed)",
                 at.map_or("not in 90 s".to_string(), |d| format!("{:.1} s", d.as_secs_f64()))
             );
         }

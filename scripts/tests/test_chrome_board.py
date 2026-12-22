@@ -360,7 +360,7 @@ def _row(pixel, geo, join=0, status="ok"):
 
 
 class GateTests(unittest.TestCase):
-    """Pete 2026-11-06: green at <= 0.5 % pixels, OR at 0 geometry diffs and
+    """owner 2026-11-06: green at <= 0.5 % pixels, OR at 0 geometry diffs and
     <= 1.5 % pixels. Geometry that matches Chrome leaves only rasterisation."""
 
     def test_constants(self):
