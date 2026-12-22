@@ -3139,6 +3139,195 @@ mod script_navigation_tests {
         assert_eq!(shell, half, "the shell's budget reaches what half of 16 MiB does (the fallback: {fallback})");
     }
 
+    /// Helpers for the deep scripts below: `source` finds the deepest nesting of a piece of
+    /// source that still compiles, `recursion` calls a function that calls itself until
+    /// something throws, and `sized` hands growing sizes to a function until it throws.
+    const DEEP_PRELUDE: &str = r#"
+var deep = {
+  n: 0,
+  tooDeep: function (e) { return /call stack|too deep|recursion|nest/i.test(String(e)); },
+  source: function (open, middle, close, tail) {
+    function fits(depth) {
+      try { (0, eval)(open.repeat(depth) + middle + close.repeat(depth) + (tail || '')); return true; }
+      catch (e) { return !deep.tooDeep(e); }
+    }
+    var depth = 128;
+    while (depth < (1 << 20) && fits(depth * 2)) depth *= 2;
+    for (var tenth = 19; tenth > 10; tenth--) {
+      var between = Math.floor(depth * tenth / 10);
+      if (fits(between)) return 'fits ' + between;
+    }
+    return 'fits ' + depth;
+  },
+  recursion: function (step) {
+    deep.n = 0;
+    try { step(); return 'returned at ' + deep.n; }
+    catch (e) { return (deep.tooDeep(e) ? 'too deep at ' : 'other error at ') + deep.n; }
+  },
+  sized: function (use) {
+    var took = 0;
+    for (var size = 256; size <= (1 << 20); size *= 2) {
+      try { use(size); took = size; } catch (e) { return 'threw at ' + size + ' after ' + took; }
+    }
+    return 'took ' + took;
+  },
+  nested: function (depth) { var a = []; for (var i = 0; i < depth; i++) a = [a]; return a; },
+  data: function (use) { return deep.sized(function (depth) { use(deep.nested(depth)); }); }
+};
+'ready'
+"#;
+
+    /// Page scripts that go as deep as the engine lets them, in source, in calls and in data.
+    ///
+    /// Not here yet: a chain of `new`. Its answer does not depend on this budget; it joins the list
+    /// with the engine refresh that brings hiwave-macos #2222 (`parse_depth_shapes.rs`).
+    const DEEP_SCRIPTS: &[(&str, &str)] = &[
+        ("source arrays", "deep.source('[', '0', ']')"),
+        ("source parentheses", "deep.source('(', '0', ')')"),
+        ("source blocks", "deep.source('{', '', '}')"),
+        ("source functions", "deep.source('function f(){', '', '}')"),
+        ("source arrows", "deep.source('(()=>', '0', ')')"),
+        ("source calls", "deep.source('String(', '0', ')')"),
+        ("source objects", "deep.source('({a:', '0', '})')"),
+        ("source unary", "deep.source('!', '0', '')"),
+        ("source ternaries", "deep.source('1?', '0', ':0')"),
+        ("source templates", "deep.source('`${', '0', '}`')"),
+        ("source else ifs", "deep.source('if(0){}else ', '{}', '')"),
+        ("source sums", "deep.source('', '1', '+1')"),
+        ("source commas", "deep.source('', '0', ',0')"),
+        ("source optional chain", "deep.source('', '({})', '?.a')"),
+        ("source classes", "deep.source('(class{m(){', '', '}})')"),
+        ("source array patterns", "deep.source('[', 'a', ']', '=[]')"),
+        ("source object patterns", "deep.source('({a:', 'b', '})', '={}')"),
+        ("calls plain", "deep.recursion(function f() { deep.n++; f(); })"),
+        ("calls getter", "deep.recursion(function () { var o = { get x() { deep.n++; return this.x; } }; o.x; })"),
+        (
+            "calls proxy",
+            "deep.recursion(function () { \
+             var p = new Proxy({}, { get: function (t, k, r) { deep.n++; return r[k]; } }); p.x; })",
+        ),
+        (
+            "calls toString",
+            "deep.recursion(function () { \
+             var o = { toString: function () { deep.n++; return '' + o; } }; '' + o; })",
+        ),
+        (
+            "calls valueOf",
+            "deep.recursion(function () { var o = { valueOf: function () { deep.n++; return +o; } }; +o; })",
+        ),
+        ("calls map", "deep.recursion(function f() { deep.n++; [1].map(f); })"),
+        ("calls replace", "deep.recursion(function f() { deep.n++; 'a'.replace(/a/, f); })"),
+        ("calls sort", "deep.recursion(function f() { deep.n++; [2, 1].sort(f); return 0; })"),
+        (
+            "calls toJSON",
+            "deep.recursion(function () { \
+             var o = { toJSON: function () { deep.n++; return JSON.stringify(o); } }; JSON.stringify(o); })",
+        ),
+        ("calls apply", "deep.recursion(function f() { deep.n++; f.apply(null, []); })"),
+        ("calls Reflect.apply", "deep.recursion(function f() { deep.n++; Reflect.apply(f, null, []); })"),
+        (
+            "calls bound",
+            "deep.recursion(function () { var g; function f() { deep.n++; g(); } g = f.bind(null); g(); })",
+        ),
+        ("calls new", "deep.recursion(function F() { deep.n++; new F(); })"),
+        ("calls eval", "deep.recursion(function f() { deep.n++; eval('f()'); })"),
+        ("calls spread", "deep.recursion(function f() { deep.n++; f(...[1]); })"),
+        (
+            "calls generator",
+            "deep.recursion(function () { function* g() { deep.n++; yield* g(); } g().next(); })",
+        ),
+        (
+            "calls dispatchEvent",
+            "deep.recursion(function () { var el = document.body; \
+             el.addEventListener('deep', function () { deep.n++; el.dispatchEvent(new Event('deep')); }); \
+             el.dispatchEvent(new Event('deep')); })",
+        ),
+        (
+            "calls click",
+            "deep.recursion(function () { var el = document.createElement('button'); \
+             document.body.appendChild(el); \
+             el.addEventListener('click', function () { deep.n++; el.click(); }); el.click(); })",
+        ),
+        ("data stringify", "deep.data(function (a) { JSON.stringify(a); })"),
+        ("data String", "deep.data(function (a) { String(a); })"),
+        ("data flat", "deep.data(function (a) { a.flat(Infinity); })"),
+        ("data structuredClone", "deep.data(function (a) { structuredClone(a); })"),
+        ("data postMessage", "deep.data(function (a) { window.postMessage(a, '*'); })"),
+        ("data console.log", "deep.data(function (a) { console.log(a); })"),
+        ("data pushState", "deep.data(function (a) { history.pushState(a, ''); })"),
+        ("data JSON.parse arrays", "deep.sized(function (d) { JSON.parse('['.repeat(d) + ']'.repeat(d)); })"),
+        (
+            "data JSON.parse objects",
+            "deep.sized(function (d) { JSON.parse('{\"a\":'.repeat(d) + '0' + '}'.repeat(d)); })",
+        ),
+        (
+            "data regexp groups",
+            "deep.sized(function (d) { new RegExp('('.repeat(d) + 'a' + ')'.repeat(d)).test('a'); })",
+        ),
+        (
+            "data prototype chain",
+            "deep.sized(function (d) { var o = {}; for (var i = 0; i < d; i++) o = Object.create(o); \
+             o.x; 'x' in o; o.x = 1; })",
+        ),
+        (
+            "data bound chain",
+            "deep.sized(function (d) { var f = function () {}; for (var i = 0; i < d; i++) f = f.bind(null); \
+             f(); ({}) instanceof f; })",
+        ),
+        (
+            "data proxy chain",
+            "deep.sized(function (d) { var p = {}; for (var i = 0; i < d; i++) p = new Proxy(p, {}); \
+             p.x; 'x' in p; Object.keys(p); })",
+        ),
+        (
+            "data class chain",
+            "deep.sized(function (d) { var C = class {}; \
+             for (var i = 0; i < d; i++) C = class extends C {}; new C(); })",
+        ),
+        (
+            "data error causes",
+            "deep.sized(function (d) { var e = new Error('a'); \
+             for (var i = 0; i < d; i++) e = new Error('a', { cause: e }); String(e); console.log(e); })",
+        ),
+        ("result nested", "deep.nested(1 << 15)"),
+    ];
+
+    /// The window thread's scripts get half of its 16 MiB. That half must still be small
+    /// enough that whatever the engine does not measure (the compiler behind the parser, a
+    /// built-in between two checks, the shell's own frames) fits in the other half: a page
+    /// that goes too deep gets an error, and the browser is still there.
+    ///
+    /// A native stack overflow cannot be caught: it ends this test process.
+    #[test]
+    fn a_deep_page_script_ends_in_an_error_and_not_in_a_crash() {
+        let answers = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                rustkit_engine::set_thread_native_stack_budget(super::window_thread_stack_budget());
+                let mut engine = engine_builder(&shield()).build().expect("engine");
+                let view = engine
+                    .create_headless_view(rustkit_viewhost::Bounds { x: 0, y: 0, width: 200, height: 100 })
+                    .expect("view");
+                engine.load_html(view, "<html><body></body></html>").expect("load");
+                engine.execute_script(view, DEEP_PRELUDE).expect("the helpers");
+                let mut answers = Vec::new();
+                for &(what, script) in DEEP_SCRIPTS {
+                    let started = std::time::Instant::now();
+                    let answer: String = match engine.execute_script(view, script) {
+                        Ok(value) => value.chars().take(60).collect(),
+                        Err(error) => format!("error: {error:?}").chars().take(100).collect(),
+                    };
+                    eprintln!("DEEP {what}: {answer} ({} ms)", started.elapsed().as_millis());
+                    answers.push((what, answer));
+                }
+                answers
+            })
+            .expect("thread")
+            .join()
+            .expect("the thread ended");
+        assert_eq!(answers.len(), DEEP_SCRIPTS.len(), "every script came back with an answer or an error");
+    }
+
     #[test]
     fn every_page_engine_uses_the_one_cookie_jar() {
         let jar = Arc::new(rustkit_net::CookieJar::new());
