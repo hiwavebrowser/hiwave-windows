@@ -2570,6 +2570,12 @@ fn find_state_payload(raw: &str, query: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "count": count, "index": index, "query": query }))
 }
 
+/// The native stack a script turn may use on the thread that calls this (the window thread, in
+/// `run_native`), for `rustkit_engine::set_thread_native_stack_budget`.
+fn window_thread_stack_budget() -> Option<usize> {
+    None
+}
+
 /// The engine settings every page engine here uses (the chrome's, and the content
 /// thread's when it is on).
 fn engine_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>) -> EngineBuilder {
@@ -2711,6 +2717,9 @@ fn install_panic_hook() {
 pub fn run_native() -> Result<(), String> {
     install_panic_hook();
     print_startup_banner();
+    // The window thread runs page script too: the chrome's own pages always, and a web page
+    // when the content thread is off (`HIWAVE_CONTENT_THREAD=0`, screenshot mode).
+    rustkit_engine::set_thread_native_stack_budget(window_thread_stack_budget());
 
     // The engine reads the flag once, at its first use: decide before anything starts.
     let screenshot = super::screenshot_harness::parse_screenshot_args();
@@ -3064,6 +3073,60 @@ mod script_navigation_tests {
     fn the_native_builder_follows_a_pages_own_navigation() {
         assert!(engine_builder(&shield()).config().follows_script_navigation);
         assert!(!rustkit_engine::EngineConfig::default().follows_script_navigation);
+    }
+
+    /// The builder reports the one network identity (`rustkit_engine::identity`): the user
+    /// agent the client hints and `navigator.userAgentData` are built for, as on macOS.
+    #[test]
+    fn the_native_builder_reports_the_one_network_identity() {
+        let builder = engine_builder(&shield());
+        assert_eq!(builder.config().user_agent, rustkit_engine::identity::user_agent());
+    }
+
+    /// How deep `JSON.stringify` gets into nested arrays on a 16 MiB thread (the window
+    /// thread's size, `.cargo/config.toml`) before the engine throws its native-stack
+    /// `RangeError`, with `budget()` handed to the engine first, as `run_native` does: the
+    /// budget is asked for on the thread it is for.
+    fn stringify_depth_reached(budget: fn() -> Option<usize>) -> u64 {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                rustkit_engine::set_thread_native_stack_budget(budget());
+                let mut engine = engine_builder(&shield()).build().expect("engine");
+                let view = engine
+                    .create_headless_view(rustkit_viewhost::Bounds { x: 0, y: 0, width: 200, height: 100 })
+                    .expect("view");
+                engine.load_html(view, "<html><body></body></html>").expect("load");
+                let reached = engine
+                    .execute_script(
+                        view,
+                        "(function () { var reached = 0; \
+                         for (var depth = 64; depth <= 16384; depth *= 2) { \
+                           var a = []; for (var i = 0; i < depth; i++) { a = [a]; } \
+                           try { JSON.stringify(a); reached = depth; } catch (e) { break; } \
+                         } return String(reached); })()",
+                    )
+                    .expect("script");
+                // The answer comes back as the value's debug form: `String("1024")`.
+                let digits: String = reached.chars().filter(char::is_ascii_digit).collect();
+                digits.parse::<u64>().unwrap_or_else(|_| panic!("a depth, not {reached:?}"))
+            })
+            .expect("thread")
+            .join()
+            .expect("the page did not overflow its thread")
+    }
+
+    /// The window thread has 16 MiB of stack and scripts get half of it, as the content
+    /// thread and macOS's window thread do. Left to the engine's 1 MiB fallback, a page whose
+    /// script nests deeper in a built-in than that throws a `RangeError` that Chrome does
+    /// not: two top-25 sites drew nothing, or only their skeleton, on this thread.
+    #[test]
+    fn the_window_thread_gives_scripts_half_its_real_stack() {
+        let fallback = stringify_depth_reached(|| None);
+        let half = stringify_depth_reached(|| Some(8 * 1024 * 1024));
+        assert!(fallback >= 64 && half >= 4 * fallback, "the probe measures the budget: {fallback} then {half}");
+        let shell = stringify_depth_reached(super::window_thread_stack_budget);
+        assert_eq!(shell, half, "the shell's budget reaches what half of 16 MiB does (the fallback: {fallback})");
     }
 
     #[test]
