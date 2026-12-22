@@ -1325,7 +1325,7 @@ fn handle_log(level: &str, message: &str) -> IpcResponse {
 /// A web or mail address, as the URL parser writes it. Nothing else goes to the system's opener,
 /// which would launch files and other apps' links too.
 fn external_address(url: &str) -> Option<String> {
-    Some(url.to_string())
+    Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "mailto")).map(String::from)
 }
 
 fn handle_open_external(url: &str) -> IpcResponse {
