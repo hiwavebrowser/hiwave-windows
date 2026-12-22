@@ -2571,9 +2571,22 @@ fn find_state_payload(raw: &str, query: &str) -> Option<serde_json::Value> {
 }
 
 /// The native stack a script turn may use on the thread that calls this (the window thread, in
-/// `run_native`), for `rustkit_engine::set_thread_native_stack_budget`.
+/// `run_native`), for `rustkit_engine::set_thread_native_stack_budget`: half the stack the
+/// thread really has, which leaves the other half to the shell's own frames. The content
+/// thread and macOS's window thread take the same half. The engine's fallback is 1 MiB,
+/// sized for a 2 MiB thread; this one is linked with 16 MiB (`.cargo/config.toml`), and the
+/// size is read from the OS so a binary linked otherwise still gets a budget that fits it.
 fn window_thread_stack_budget() -> Option<usize> {
-    None
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+    }
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: the call only writes the calling thread's own stack bounds into the two
+    // locals it is given.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    let stack = high.checked_sub(low).filter(|bytes| *bytes > 0)?;
+    Some(stack / 2)
 }
 
 /// The engine settings every page engine here uses (the chrome's, and the content
@@ -2582,15 +2595,12 @@ fn engine_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>) -
     let mut interceptor = rustkit_net::RequestInterceptor::new();
     interceptor.add_handler(shield.clone());
     EngineBuilder::new()
-        .user_agent(
-            // Finding 4 from the macOS live demo, ported: the bare
-            // "HiWave/1.0 RustKit/1.0" UA is scraper-shaped — Wikimedia
-            // 429'd it and eBay challenged it. Safari-shaped with an
-            // HONEST Windows platform string plus the HiWave token: sites
-            // get a recognisable engine family, and we stay identifiable
-            // rather than impersonating Chrome outright.
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/605.1.15                  (KHTML, like Gecko) Version/17.4 Safari/605.1.15 HiWave/1.0",
-        )
+        // The one network identity (`rustkit_engine::identity`): a Chromium-family
+        // compatibility string with HiWave as the product token, the same on the wire (with
+        // its client hints) and on `navigator`, as on macOS. The Safari 17.4 claim this
+        // replaces sent no client hints and matched neither how the engine connects nor
+        // what it runs: sites chose their script bundles for a browser this is not.
+        .user_agent(rustkit_engine::identity::user_agent())
         .javascript_enabled(true)
         .cookies_enabled(true)
         .script_budget_ms(script_budget_ms())
