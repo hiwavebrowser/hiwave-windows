@@ -2630,7 +2630,9 @@ fn thread_stack_bytes() -> usize {
 /// page's thread; a thread that sets none gets the engine's 1 MiB, and a script that Chrome
 /// runs can then fail here. Call it before the first engine is built. The budget, in bytes.
 fn give_this_thread_its_script_budget() -> usize {
-    thread_stack_bytes() / 2
+    let budget = thread_stack_bytes() / 2;
+    rustkit_engine::set_thread_native_stack_budget(Some(budget));
+    budget
 }
 
 fn install_panic_hook() {
