@@ -239,32 +239,9 @@ pub fn adopt_each<V: Copy>(
 
 /// The file the native shell keeps its workspaces and tabs in. Not `workspace_state.json`:
 /// that is the default (WebView2) build's session, which the native shell can neither
-/// restore nor has any business deleting.
+/// restore nor has any business deleting. One file whether or not pages run on the content
+/// thread: turning that on or off must not lose the open tabs.
 pub const NATIVE_STATE_FILE: &str = "workspace_state.native.json";
-
-/// The content-thread path (HIWAVE_CONTENT_THREAD=1) restores no tabs, so it keeps its own file:
-/// it can neither reopen the engine-view session nor erase it.
-pub const NATIVE_CT_STATE_FILE: &str = "workspace_state.native-ct.json";
-
-/// The state file for this run of the native shell.
-pub fn state_file(content_thread: bool) -> &'static str {
-    if content_thread {
-        NATIVE_CT_STATE_FILE
-    } else {
-        NATIVE_STATE_FILE
-    }
-}
-
-/// Forget every tab the model has. The content-thread path (HIWAVE_CONTENT_THREAD=1) cannot
-/// reopen saved tabs but still saves its own, so without this each such session would add its
-/// tabs to the native file for ever. Returns how many were dropped.
-pub fn drop_unreopenable_tabs(state: &mut AppState) -> usize {
-    let ids: Vec<TabId> = state.shell.list_tabs(None).iter().map(|t| t.id).collect();
-    for id in &ids {
-        let _ = state.shell.close_tab(*id);
-    }
-    ids.len()
-}
 
 /// What to do with a saved tab's address when its tab is first shown.
 #[derive(Debug, PartialEq, Eq)]
@@ -444,13 +421,6 @@ mod tests {
     }
 
     #[test]
-    fn both_page_paths_keep_one_session() {
-        // Turning the content thread on or off must not lose the open tabs.
-        assert_eq!(state_file(true), state_file(false));
-        assert_ne!(state_file(true), "workspace_state.json", "that one is the default build's");
-    }
-
-    #[test]
     fn a_saved_session_round_trips_and_nothing_is_wiped_before_it_is_adopted() {
         let dir = std::env::temp_dir().join(format!("hiwave_shell_tabs_roundtrip_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -568,10 +538,6 @@ mod tests {
         let mut mirrored = HashSet::new();
         let id = alloc_tab_id();
         reconcile(&mut s, &mut mirrored, &[tab(id, "https://n.test/", "N", true)]);
-        s.save_workspace_state().unwrap();
-        // The content-thread run, its drop and its save: the default file is still untouched.
-        s.workspace_state_file = state_file(true).to_string();
-        drop_unreopenable_tabs(&mut s);
         s.save_workspace_state().unwrap();
         assert_eq!(std::fs::read(&default).unwrap(), bytes);
     }

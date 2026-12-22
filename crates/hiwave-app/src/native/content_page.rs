@@ -1,7 +1,7 @@
-//! A web page hosted on the engine's content thread (`HIWAVE_CONTENT_THREAD=1`).
+//! A web page hosted on the engine's content thread: how this shell shows web pages.
 //!
-//! Without the flag the native shell loads pages with `block_on` on the window
-//! thread, so a heavy page freezes the whole window. With it, the page lives on a
+//! With `HIWAVE_CONTENT_THREAD=0` it loads them with `block_on` on the window
+//! thread instead, so a heavy page freezes the whole window. Here the page lives on a
 //! dedicated thread: the window sends commands and presents the frames the page
 //! publishes, and never waits for a load, a script or a fetch.
 //!
@@ -32,8 +32,11 @@ pub fn enabled() -> bool {
 /// window thread). Screenshot mode reads its pixels back from the engine's own content
 /// view, which only the window-thread path has, so it always takes that path.
 pub fn startup_setting(current: Option<&str>, screenshot: bool) -> Option<&'static str> {
-    let _ = (current, screenshot);
-    None
+    match (screenshot, current) {
+        (true, _) => Some("0"),
+        (false, None) => Some("1"),
+        (false, Some(_)) => None,
+    }
 }
 
 /// Back/forward history for a page that lives on another thread. The page does not

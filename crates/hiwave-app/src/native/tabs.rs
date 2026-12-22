@@ -89,15 +89,20 @@ impl<Id: TabId> TabModel<Id> {
     /// Append a tab without selecting it: a tab restored from the last session, which
     /// starts nothing until it is first shown.
     pub fn append(&mut self, view: Id) {
-        self.push(view);
+        self.views.push(view);
     }
 
     /// Close a tab that is not showing. The selection stays on the same tab, so there is
     /// no switch to apply. `None` for the active tab ([`Self::close_active`] decides what
     /// shows next) and for an index out of range.
     pub fn close_inactive(&mut self, index: usize) -> Option<Id> {
-        let _ = index;
-        None
+        if index >= self.views.len() || index == self.active {
+            return None;
+        }
+        if index < self.active {
+            self.active -= 1;
+        }
+        Some(self.views.remove(index))
     }
 
     /// Close the active tab.

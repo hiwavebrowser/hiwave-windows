@@ -159,9 +159,12 @@ pub struct NativeBrowser {
     /// and switch it off.
     shield: Arc<crate::shield_adapter::ShieldInterceptHandler>,
     shield_enabled: bool,
-    /// The page on the content thread (`HIWAVE_CONTENT_THREAD=1`). `None`: pages
-    /// load on the window thread, as before.
+    /// The pages on content threads, by tab id. A restored tab that has not been shown
+    /// has no page yet: each page costs a thread and an engine. Empty with
+    /// `HIWAVE_CONTENT_THREAD=0`: pages then load on the window thread.
     pages: HashMap<u64, ContentPage>,
+    /// The cookies of every page in `pages` (see `page_builder`).
+    page_cookies: Arc<rustkit_net::CookieJar>,
     /// Which page is which tab, in order, and the active one. `None` unless the
     /// content thread is on.
     page_tabs: Option<TabModel<u64>>,
@@ -192,21 +195,10 @@ impl NativeBrowser {
         // Initialize app state
         // The native shell keeps its own workspace file: it cannot restore the default build's
         // tabs, and must not delete them either.
-        let mut state = AppState::with_workspace_state_file(shell_tabs::state_file(content_page::enabled()))
-            .map_err(|e| format!("Failed to initialize app state: {}", e))?;
         // Tabs an earlier native session saved are reopened by `restore_session` once the
-        // views exist (their pages load when first shown). The content-thread path (an
-        // opt-in experiment) restores nothing but still saves its tabs, so it drops them
-        // instead, or every such session would add its tabs to the file for ever.
-        if content_page::enabled() {
-            let dropped = shell_tabs::drop_unreopenable_tabs(&mut state);
-            if dropped > 0 {
-                info!(dropped, "Dropped tabs saved by an earlier native session (content-thread path)");
-                if let Err(e) = state.save_workspace_state() {
-                    warn!(error = %e, "Failed to persist workspace state");
-                }
-            }
-        }
+        // views exist (their pages load when first shown).
+        let state = AppState::with_workspace_state_file(shell_tabs::NATIVE_STATE_FILE)
+            .map_err(|e| format!("Failed to initialize app state: {}", e))?;
         let app_state = Arc::new(Mutex::new(state));
 
         Ok(Self {
@@ -241,6 +233,7 @@ impl NativeBrowser {
             shield,
             shield_enabled: true,
             pages: HashMap::new(),
+            page_cookies: Arc::new(rustkit_net::CookieJar::new()),
             page_tabs: None,
             pending_find: RefCell::new(None),
             visits: chrome_data::VisitTracker::default(),
@@ -306,18 +299,51 @@ impl NativeBrowser {
         self.pages.values().find(|page| page.viewhost_id() == host_view)
     }
 
-    /// Start a page on its own thread at the content bounds.
+    /// Start a page on its own thread for a new tab.
     fn spawn_page(&mut self) -> Result<u64, String> {
+        let id = shell_tabs::alloc_tab_id();
+        self.start_page(id)?;
+        Ok(id)
+    }
+
+    /// Start the page of tab `id` on its own thread at the content bounds.
+    fn start_page(&mut self, id: u64) -> Result<(), String> {
         let parent = self.viewhost.get_main_hwnd().ok_or("no main window")?;
         let bounds = to_bounds(self.layout().content);
-        let page = ContentPage::spawn(parent, bounds, engine_builder(&self.shield), self.nav_guard())?;
-        let id = shell_tabs::alloc_tab_id();
+        let page = ContentPage::spawn(parent, bounds, page_builder(&self.shield, &self.page_cookies), self.nav_guard())?;
         self.pages.insert(id, page);
         // Child windows do not stack in creation order here: keep the chrome under them.
         if let Some(&chrome_id) = self.views.get(&ViewType::Chrome) {
             lower_view(&self.engine.borrow(), chrome_id);
         }
-        Ok(id)
+        Ok(())
+    }
+
+    /// Make sure tab `id` has a page, and load what a restored tab was saved with. When the
+    /// page cannot be started the saved address stays, so the tab is not lost and showing it
+    /// again retries.
+    fn wake_page(&mut self, id: u64) {
+        if !self.pages.contains_key(&id) {
+            if let Err(e) = self.start_page(id) {
+                error!(error = %e, id, "Failed to start a page for a restored tab");
+                return;
+            }
+        }
+        let Some(page) = self.pages.get(&id) else {
+            return;
+        };
+        let Some(saved) = self.pending_load.remove(&id) else {
+            return;
+        };
+        match shell_tabs::restore_action(&saved) {
+            shell_tabs::Restore::About => page.load_html(ABOUT_HTML),
+            // The page asks the blocklist itself.
+            shell_tabs::Restore::Page(url) => match url::Url::parse(&url) {
+                Ok(parsed) => page.navigate(parsed),
+                Err(e) => warn!(error = %e, "Invalid saved address"),
+            },
+            shell_tabs::Restore::Nothing => {}
+        }
     }
 
     /// Show the page that became active and hide the one that stopped being.
@@ -325,6 +351,7 @@ impl NativeBrowser {
         // A find still waiting was asked of the tab being left; its answer must not
         // reach the find bar for the new one.
         *self.pending_find.borrow_mut() = None;
+        self.wake_page(switch.current);
         if let Some(previous) = self.pages.get(&switch.previous) {
             previous.set_visible(false);
         }
@@ -358,7 +385,12 @@ impl NativeBrowser {
         // page is not an engine view of this engine: it runs on its own thread and
         // this window only shows what it publishes.
         let content_id = if content_page::enabled() {
-            let page = ContentPage::spawn(parent, content_bounds, engine_builder(&self.shield), self.nav_guard())?;
+            let page = ContentPage::spawn(
+                parent,
+                content_bounds,
+                page_builder(&self.shield, &self.page_cookies),
+                self.nav_guard(),
+            )?;
             let id = shell_tabs::alloc_tab_id();
             self.pages.insert(id, page);
             self.page_tabs = Some(TabModel::new(id));
@@ -1499,15 +1531,23 @@ impl NativeBrowser {
     /// Open a view for each tab of `workspace` that is in the shared model but not here
     /// (restored from a previous session), under the id the model already has. Pages load
     /// when their tab is first shown. Returns the workspace's own active tab, if restored.
-    /// The engine-view path only: the content-thread path (an experiment) restores nothing.
+    /// On the content thread a tab gets its place in the strip here and its page when shown.
     fn adopt_workspace_tabs(&mut self, workspace: hiwave_core::types::WorkspaceId) -> Option<u64> {
-        if self.page_tabs.is_some() {
-            return None;
-        }
         let (saved, active) = match self.app_state.lock() {
             Ok(state) => shell_tabs::unowned_tabs(&state, &self.mirrored_tabs, workspace),
             Err(_) => return None,
         };
+        if let Some(tabs) = self.page_tabs.as_mut() {
+            for tab in &saved {
+                tabs.append(tab.id);
+                self.mirrored_tabs.insert(tab.id);
+                self.pending_load.insert(tab.id, tab.url.clone());
+            }
+            if !saved.is_empty() {
+                info!(saved = saved.len(), "Restored tabs added; each loads when first shown");
+            }
+            return active.or_else(|| saved.first().map(|tab| tab.id));
+        }
         let mut opened: Vec<(EngineViewId, u64, String)> = Vec::new();
         let adopted = shell_tabs::adopt_each(
             &saved,
@@ -1558,6 +1598,10 @@ impl NativeBrowser {
         let Some(id) = self.active_native_id() else {
             return;
         };
+        if self.page_tabs.is_some() {
+            self.wake_page(id);
+            return;
+        }
         if let Some(url) = self.pending_load.remove(&id) {
             self.load_restored(&url);
         }
@@ -1570,6 +1614,18 @@ impl NativeBrowser {
         let Some(workspace) = self.app_state.lock().ok().and_then(|s| s.shell.get_active_workspace().map(|w| w.id)) else {
             return;
         };
+        if let Some(start) = self.page_tabs.as_ref().map(|t| t.active_view()) {
+            let Some(active) = self.adopt_workspace_tabs(workspace) else {
+                return;
+            };
+            // Show the restored tab first: closing the start page while it is the shown one
+            // would show, and so load, whichever tab is next to it.
+            if let Some(index) = self.tab_index_for_id(active) {
+                self.activate_tab_by_index(index);
+            }
+            self.close_tab_by_id(start);
+            return;
+        }
         let start_view = self.tabs.as_ref().map(|t| t.active_view());
         let Some(active) = self.adopt_workspace_tabs(workspace) else {
             return;
@@ -1640,6 +1696,14 @@ impl NativeBrowser {
         // A restored tab that was never shown is closed unloaded: activating it below must not
         // load its page first (a blocking load on the UI thread, just to close it).
         self.pending_load.remove(&id);
+        if let Some(tabs) = self.page_tabs.as_mut() {
+            if tabs.active_index() == index {
+                self.close_active_tab();
+            } else if let Some(page) = tabs.close_inactive(index).and_then(|closed| self.pages.remove(&closed)) {
+                page.close();
+            }
+            return;
+        }
         let active = self.tabs.as_ref().map(|t| t.active_index());
         if active != Some(index) {
             // Closing is defined on the active tab: make it the active one first.
@@ -1701,7 +1765,9 @@ impl NativeBrowser {
             let rows: Vec<TabRow> = tabs
                 .views()
                 .iter()
-                .filter_map(|id| self.pages.get(id).map(|page| (*id, page.state())))
+                // A restored tab with no page yet still has its row: `mirror_tabs` gives it the
+                // saved address and title, and would close a tab that is missing here.
+                .map(|id| (*id, self.pages.get(id).map(|page| page.state()).unwrap_or_default()))
                 .map(|(id, state)| TabRow {
                     id,
                     locked: false,
@@ -2536,8 +2602,7 @@ fn engine_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>) -
 /// to itself makes its own jar: signing in on one tab would not reach the next. The chrome's
 /// engine is not given this jar, so the app's own pages never carry a site's cookies.
 fn page_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>, jar: &Arc<rustkit_net::CookieJar>) -> EngineBuilder {
-    let _ = jar;
-    engine_builder(shield)
+    engine_builder(shield).cookie_jar(Arc::clone(jar))
 }
 
 /// A workspace or tab id as the chrome sends it: a number or a numeric string.
@@ -2574,11 +2639,10 @@ fn lower_view(engine: &Engine, id: EngineViewId) {
 
 /// How long a page's scripts may run, in milliseconds.
 ///
-/// Pages load on the window thread in this shell, so every millisecond a script
-/// runs is a millisecond the window is frozen. 5 s is the parity board's own
-/// budget. (macOS lets pages run for 60 s because its content thread keeps the
-/// window alive; this shell has no such thread yet.) `HIWAVE_SCRIPT_BUDGET_MS`
-/// overrides it.
+/// Chosen when pages loaded on the window thread, where every millisecond a script
+/// runs is a millisecond the window is frozen; `HIWAVE_CONTENT_THREAD=0` still does
+/// that. 5 s is the parity board's own budget. (macOS lets pages run for 60 s, on its
+/// content thread.) `HIWAVE_SCRIPT_BUDGET_MS` overrides it.
 fn script_budget_ms() -> u64 {
     parse_budget(std::env::var("HIWAVE_SCRIPT_BUDGET_MS").ok().as_deref())
 }
@@ -2648,8 +2712,15 @@ pub fn run_native() -> Result<(), String> {
     install_panic_hook();
     print_startup_banner();
 
+    // The engine reads the flag once, at its first use: decide before anything starts.
+    let screenshot = super::screenshot_harness::parse_screenshot_args();
+    let set = std::env::var_os("HIWAVE_CONTENT_THREAD").map(|v| v.to_string_lossy().into_owned());
+    if let Some(value) = content_page::startup_setting(set.as_deref(), screenshot.is_some()) {
+        std::env::set_var("HIWAVE_CONTENT_THREAD", value);
+    }
+
     // Check for screenshot test mode
-    if let Some(config) = super::screenshot_harness::parse_screenshot_args() {
+    if let Some(config) = screenshot {
         info!("Running in screenshot test mode");
         return run_screenshot_mode(config);
     }
