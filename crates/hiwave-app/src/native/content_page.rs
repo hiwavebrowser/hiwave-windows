@@ -25,6 +25,17 @@ pub fn enabled() -> bool {
     rustkit_engine::content_thread_enabled()
 }
 
+/// What `HIWAVE_CONTENT_THREAD` must be set to before the shell starts, if anything.
+/// `current` is the variable as the user left it.
+///
+/// Pages run on the content thread unless the user says otherwise (`0` keeps them on the
+/// window thread). Screenshot mode reads its pixels back from the engine's own content
+/// view, which only the window-thread path has, so it always takes that path.
+pub fn startup_setting(current: Option<&str>, screenshot: bool) -> Option<&'static str> {
+    let _ = (current, screenshot);
+    None
+}
+
 /// Back/forward history for a page that lives on another thread. The page does not
 /// report its session history, so the window keeps it, as the macOS app does.
 #[derive(Debug, Default)]
@@ -443,6 +454,16 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn pages_run_on_the_content_thread_unless_told_otherwise() {
+        assert_eq!(startup_setting(None, false), Some("1"));
+        for kept in ["0", "1", "", "off"] {
+            assert_eq!(startup_setting(Some(kept), false), None, "{kept:?} is the user's choice");
+        }
+        assert_eq!(startup_setting(None, true), Some("0"));
+        assert_eq!(startup_setting(Some("1"), true), Some("0"), "a screenshot needs the engine's view");
     }
 
     #[test]

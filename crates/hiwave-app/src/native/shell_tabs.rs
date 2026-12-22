@@ -432,18 +432,6 @@ mod tests {
     }
 
     #[test]
-    fn the_content_thread_path_drops_the_tabs_it_cannot_reopen() {
-        let mut s = state("drop_ct");
-        for n in 0..3 {
-            saved_tab(&mut s, &format!("https://old{n}.test/"));
-        }
-        assert_eq!(drop_unreopenable_tabs(&mut s), 3);
-        assert!(s.shell.list_tabs(None).is_empty());
-        assert!(s.shell.get_active_workspace().unwrap().tabs.is_empty());
-        assert_eq!(drop_unreopenable_tabs(&mut s), 0);
-    }
-
-    #[test]
     fn a_saved_address_is_parsed_not_typed() {
         assert_eq!(restore_action("hiwave://about"), Restore::About);
         assert_eq!(restore_action("https://a.test/x?y=1"), Restore::Page("https://a.test/x?y=1".into()));
@@ -456,19 +444,10 @@ mod tests {
     }
 
     #[test]
-    fn the_content_thread_path_never_touches_the_engine_view_session_file() {
-        assert_ne!(state_file(true), state_file(false));
-        assert_ne!(state_file(true), "workspace_state.json");
-        let mut s = state("ct_file");
-        s.workspace_state_file = state_file(false).to_string();
-        saved_tab(&mut s, "https://kept.test/");
-        s.save_workspace_state().unwrap();
-        let kept = std::fs::read(s.config.data_dir.join(state_file(false))).unwrap();
-        // A content-thread run drops its own tabs and saves to its own file.
-        s.workspace_state_file = state_file(true).to_string();
-        assert!(drop_unreopenable_tabs(&mut s) >= 1);
-        s.save_workspace_state().unwrap();
-        assert_eq!(std::fs::read(s.config.data_dir.join(state_file(false))).unwrap(), kept);
+    fn both_page_paths_keep_one_session() {
+        // Turning the content thread on or off must not lose the open tabs.
+        assert_eq!(state_file(true), state_file(false));
+        assert_ne!(state_file(true), "workspace_state.json", "that one is the default build's");
     }
 
     #[test]

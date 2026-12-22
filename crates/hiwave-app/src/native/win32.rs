@@ -2531,6 +2531,15 @@ fn engine_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>) -
         .request_interceptor(interceptor)
 }
 
+/// The settings of a web page's own engine on the content thread: the shell's, with the
+/// cookie jar every tab shares. Each tab there has an engine of its own, and an engine left
+/// to itself makes its own jar: signing in on one tab would not reach the next. The chrome's
+/// engine is not given this jar, so the app's own pages never carry a site's cookies.
+fn page_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>, jar: &Arc<rustkit_net::CookieJar>) -> EngineBuilder {
+    let _ = jar;
+    engine_builder(shield)
+}
+
 /// A workspace or tab id as the chrome sends it: a number or a numeric string.
 fn id_value(v: &serde_json::Value) -> Option<u64> {
     v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
@@ -2984,6 +2993,17 @@ mod script_navigation_tests {
     fn the_native_builder_follows_a_pages_own_navigation() {
         assert!(engine_builder(&shield()).config().follows_script_navigation);
         assert!(!rustkit_engine::EngineConfig::default().follows_script_navigation);
+    }
+
+    #[test]
+    fn every_page_engine_uses_the_one_cookie_jar() {
+        let jar = Arc::new(rustkit_net::CookieJar::new());
+        for _tab in 0..2 {
+            let builder = super::page_builder(&shield(), &jar);
+            let used = builder.config().cookie_jar.as_ref().expect("a tab's engine is given a jar");
+            assert!(Arc::ptr_eq(used, &jar));
+        }
+        assert!(engine_builder(&shield()).config().cookie_jar.is_none(), "the chrome's engine is not");
     }
 
     /// A page whose first script leaves, then adds an image the server holds for 2 s.
