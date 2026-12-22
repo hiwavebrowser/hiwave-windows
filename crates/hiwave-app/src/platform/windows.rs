@@ -72,7 +72,6 @@ extern "system" {
     fn CoInitializeEx(reserved: *mut std::ffi::c_void, mode: u32) -> i32;
     fn CoUninitialize();
 }
-const COINIT_MULTITHREADED: u32 = 0x0;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
 
@@ -86,7 +85,13 @@ struct ComForShell {
 
 impl ComForShell {
     fn start() -> Self {
-        Self { started: false }
+        // SAFETY: the reserved pointer is null as required. A success (also "already started in
+        // this mode") is matched by the `CoUninitialize` in `drop`; a refusal (the thread has
+        // COM in the other mode) is not.
+        let code = unsafe {
+            CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+        };
+        Self { started: code >= 0 }
     }
 }
 
@@ -273,6 +278,8 @@ mod tests {
         assert!(platform.should_open_as_tab("https://github.com/pureflow", None));
         assert!(platform.should_open_as_tab("https://example.com/page", None));
     }
+
+    const COINIT_MULTITHREADED: u32 = 0x0;
 
     /// Whether COM is started on this thread in single-threaded mode: Windows then refuses a
     /// start in the other mode.
