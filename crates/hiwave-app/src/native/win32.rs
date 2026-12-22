@@ -2594,6 +2594,10 @@ fn engine_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>) -
         // its queued fetches are not sent (LAT17). Without this the engine's leave-early
         // branches never fire: macOS sets it (webview_rustkit.rs), this builder did not.
         .follows_script_navigation(true)
+        // Copy and paste go through the Windows clipboard. Each tab on the content thread has
+        // an engine of its own, and so has the chrome: left to itself each would keep its own
+        // clipboard, and nothing copied would leave its tab.
+        .system_clipboard(true)
         .request_interceptor(interceptor)
 }
 
@@ -2717,6 +2721,9 @@ pub fn run_native() -> Result<(), String> {
     let set = std::env::var_os("HIWAVE_CONTENT_THREAD").map(|v| v.to_string_lossy().into_owned());
     if let Some(value) = content_page::startup_setting(set.as_deref(), screenshot.is_some()) {
         std::env::set_var("HIWAVE_CONTENT_THREAD", value);
+        // Read it here, so it is fixed from now on, and refuse to start if something above
+        // had already read it: pages would silently take the path the variable had then.
+        content_page::setting_took(value, content_page::enabled())?;
     }
 
     // Check for screenshot test mode

@@ -1,0 +1,402 @@
+Windows: EngineConfig::system_clipboard gives an in-memory clipboard off macOS, one for each engine.
+With a page on the content thread every tab has its own engine and the chrome has another, so text
+copied in one tab could not be pasted in the next, in the address bar or in another program.
+
+This patch is hiwave-macos #2237: on Windows the system clipboard is the Windows clipboard's text
+(CF_UNICODETEXT), shared by every engine in the process and by other programs. The shell turns it on
+in `engine_builder` (crates/hiwave-app/src/native/win32.rs).
+
+Remove when a refresh brings #2237 (the script then reports this file as landed upstream).
+
+diff --git a/crates/rustkit-engine/Cargo.toml b/crates/rustkit-engine/Cargo.toml
+index 25a9199d5..b110f2b30 100644
+--- a/crates/rustkit-engine/Cargo.toml
++++ b/crates/rustkit-engine/Cargo.toml
+@@ -68,9 +68,9 @@ serde_json = "1.0"
+ [target.'cfg(unix)'.dependencies]
+ libc = "0.2"
+ 
+-# Windows (conditional)
++# Windows (conditional). DataExchange and Memory: the system clipboard (text_input.rs).
+ [target.'cfg(target_os = "windows")'.dependencies]
+-windows = { version = "0.58", features = ["Win32_Foundation"] }
++windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
+ 
+ # The system clipboard (NSPasteboard, CH2.E3).
+ [target.'cfg(target_os = "macos")'.dependencies]
+diff --git a/crates/rustkit-engine/src/lib.rs b/crates/rustkit-engine/src/lib.rs
+index 70d2ba02b..3eea57745 100644
+--- a/crates/rustkit-engine/src/lib.rs
++++ b/crates/rustkit-engine/src/lib.rs
+@@ -2877,7 +2877,7 @@ pub struct EngineConfig {
+     /// one starts (load budget fix B, owner 2026-12-02).
+     pub live_script_stop_ms: Option<u64>,
+     /// Copy, cut and paste use the system clipboard (macOS `NSPasteboard`,
+-    /// CH2.E3) instead of an in-memory one. Off by default: tests and
++    /// CH2.E3; on Windows the Windows clipboard) instead of an in-memory one. Off by default: tests and
+     /// captures must not touch the user's clipboard. The app turns it on.
+     pub system_clipboard: bool,
+     /// The embedder loads the URL a page's script asks for
+@@ -5369,6 +5369,9 @@ mod incremental_restyle_tests;
+ // DisplayList::build, selector_matches, compute_style_for_element,
+ // load_html) on one Engine; `Engine::new` takes the GPU test guard
+ // (hiwave-windows #51).
++#[cfg(all(test, windows, feature = "headless"))]
++#[path = "tests/windows_clipboard_tests.rs"]
++mod windows_clipboard_tests;
+ #[cfg(test)]
+ #[path = "tests/windows_engine_pins.rs"]
+ mod windows_engine_pins;
+diff --git a/crates/rustkit-engine/src/tests/windows_clipboard_tests.rs b/crates/rustkit-engine/src/tests/windows_clipboard_tests.rs
+new file mode 100644
+index 000000000..85cacacb5
+--- /dev/null
++++ b/crates/rustkit-engine/src/tests/windows_clipboard_tests.rs
+@@ -0,0 +1,213 @@
++//! On Windows, an engine told to use the system clipboard (`EngineConfig::system_clipboard`) uses the
++//! Windows clipboard, as a macOS one uses `NSPasteboard`. Every engine in the process then shares one
++//! clipboard, and so do other programs: what is copied in one tab's engine can be pasted in another's.
++//!
++//! These tests write to the real clipboard. They put back the text that was there, and they do nothing
++//! (and say so) when the clipboard holds something that is not text, which they could not put back.
++//!
++//! Text on the Windows clipboard ends its lines with CR LF ("Standard Clipboard Formats",
++//! `CF_UNICODETEXT`: "Each line ends with a carriage return/linefeed (CR-LF) combination"); the engine's
++//! text ends them with LF.
++//!
++//! Run by `cargo test -p rustkit-engine --lib --features headless windows_clipboard` on Windows (the
++//! hiwave-windows engine suite).
++
++use super::*;
++use std::sync::Mutex;
++use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
++use windows::Win32::System::DataExchange::{
++    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
++    RegisterClipboardFormatW, SetClipboardData,
++};
++use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
++
++/// One test at a time: the clipboard is the whole machine's.
++static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
++
++const CF_TEXT: u32 = 1;
++const CF_OEMTEXT: u32 = 7;
++const CF_UNICODETEXT: u32 = 13;
++const CF_LOCALE: u32 = 16;
++
++fn opened() -> bool {
++    for _ in 0..100 {
++        // SAFETY: no window owns the clipboard for this call; it is closed by the caller.
++        if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
++            return true;
++        }
++        std::thread::sleep(std::time::Duration::from_millis(5));
++    }
++    false
++}
++
++/// The clipboard's text exactly as Windows holds it, and whether it holds anything that is not text.
++fn raw() -> (Option<String>, bool) {
++    assert!(opened(), "the clipboard opens");
++    let mut other = false;
++    let mut format = 0;
++    let mut text = None;
++    // SAFETY: the clipboard is open on this thread. The handle from `GetClipboardData` is the
++    // clipboard's own; it is locked only while it is read, and `GlobalSize` bounds the read.
++    unsafe {
++        loop {
++            format = EnumClipboardFormats(format);
++            match format {
++                0 => break,
++                CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT | CF_LOCALE => {}
++                _ => other = true,
++            }
++        }
++        if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
++            let memory = HGLOBAL(handle.0);
++            let start = GlobalLock(memory) as *const u16;
++            if !start.is_null() {
++                let units = std::slice::from_raw_parts(start, GlobalSize(memory) / 2);
++                let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
++                text = Some(String::from_utf16_lossy(&units[..len]));
++                let _ = GlobalUnlock(memory);
++            }
++        }
++        let _ = CloseClipboard();
++    }
++    (text, other)
++}
++
++/// Put `text` on the clipboard as it is, or empty the clipboard.
++fn set_raw(text: Option<&str>) {
++    assert!(opened(), "the clipboard opens");
++    // SAFETY: the clipboard is open on this thread. The memory is this function's until
++    // `SetClipboardData` takes it, and it holds every unit that is copied in.
++    unsafe {
++        let _ = EmptyClipboard();
++        if let Some(text) = text {
++            let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
++            let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).expect("memory");
++            let start = GlobalLock(memory) as *mut u16;
++            std::ptr::copy_nonoverlapping(units.as_ptr(), start, units.len());
++            let _ = GlobalUnlock(memory);
++            SetClipboardData(CF_UNICODETEXT, HANDLE(memory.0)).expect("the clipboard takes the text");
++        }
++        let _ = CloseClipboard();
++    }
++}
++
++/// Run `test` with the clipboard to itself, then put back the text that was there. Does nothing when
++/// the clipboard holds something that is not text.
++fn with_the_clipboard(test: impl FnOnce()) {
++    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
++    let (before, other) = raw();
++    if other {
++        eprintln!("NOT RUN: the clipboard holds something that is not text, which this test could not put back");
++        return;
++    }
++    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
++    set_raw(before.as_deref());
++    if let Err(panic) = outcome {
++        std::panic::resume_unwind(panic);
++    }
++}
++
++fn config() -> EngineConfig {
++    EngineConfig { system_clipboard: true, ..EngineConfig::default() }
++}
++
++const PAGE: &str =
++    r#"<html><body style="margin:0"><input id="q" value="copied in one tab"><input id="e"></body></html>"#;
++
++fn page() -> (Engine, EngineViewId) {
++    let mut engine = Engine::new_page(config(), None, Arc::new(AtomicU64::new(0))).expect("engine");
++    let id = engine.create_page_view(Bounds::new(0, 0, 800, 600)).expect("page view");
++    engine.load_html(id, PAGE).expect("load_html");
++    (engine, id)
++}
++
++fn focus(engine: &mut Engine, id: EngineViewId, el: &str) {
++    engine.execute_script(id, &format!("document.getElementById('{el}').focus()")).expect("script");
++    assert!(engine.focused_node(id).is_some(), "{el} focused");
++}
++
++/// The command key and a letter, as the window sends it.
++fn chord(engine: &mut Engine, id: EngineViewId, letter: &str) -> bool {
++    engine.handle_text_key(id, 0, letter, true, false, false)
++}
++
++#[test]
++fn text_copied_in_one_engine_is_pasted_in_another_on_another_thread() {
++    with_the_clipboard(|| {
++        set_raw(None);
++        let (mut first, id) = page();
++        focus(&mut first, id, "q");
++        assert!(chord(&mut first, id, "a"));
++        chord(&mut first, id, "c");
++        // A second tab: its own engine, on its own thread.
++        let pasted = std::thread::spawn(|| {
++            let (mut second, id) = page();
++            focus(&mut second, id, "e");
++            assert!(chord(&mut second, id, "v"), "paste is handled");
++            second.execute_script(id, "document.getElementById('e').value").expect("script")
++        })
++        .join()
++        .expect("the second tab's thread");
++        assert!(pasted.contains("copied in one tab"), "the second engine pasted {pasted}");
++        // And an engine with no page at all (the browser's own) reads the same text.
++        let third = Engine::new_page(config(), None, Arc::new(AtomicU64::new(0))).expect("engine");
++        assert_eq!(third.clipboard().read_text().as_deref(), Some("copied in one tab"));
++        assert_eq!(raw().0.as_deref(), Some("copied in one tab"), "and so does any other program");
++    });
++}
++
++#[test]
++fn text_is_on_the_windows_clipboard_with_windows_line_ends_and_comes_back_without() {
++    with_the_clipboard(|| {
++        let engine = Engine::new_page(config(), None, Arc::new(AtomicU64::new(0))).expect("engine");
++        let clipboard = engine.clipboard();
++        for (ours, windows) in [
++            ("one\ntwo\n", "one\r\ntwo\r\n"),
++            ("already\r\nright", "already\r\nright"),
++            ("caf\u{e9} \u{1f30a} \u{65e5}\u{672c}", "caf\u{e9} \u{1f30a} \u{65e5}\u{672c}"),
++            ("", ""),
++        ] {
++            clipboard.write_text(ours);
++            assert_eq!(raw().0.as_deref(), Some(windows), "what Windows holds for {ours:?}");
++            assert_eq!(clipboard.read_text().as_deref(), Some(ours.replace("\r\n", "\n").as_str()));
++        }
++        // Text another program put there, and a clipboard with no text.
++        set_raw(Some("from\r\nelsewhere"));
++        assert_eq!(clipboard.read_text().as_deref(), Some("from\nelsewhere"));
++        set_raw(None);
++        assert_eq!(clipboard.read_text(), None);
++    });
++}
++
++/// What another program copied may be on the clipboard in several forms (text, a picture, markup).
++/// Copying text replaces all of it: none of the old forms stays beside the new text.
++#[test]
++fn copying_replaces_everything_that_was_on_the_clipboard() {
++    with_the_clipboard(|| {
++        // SAFETY: the name is a zero-ended constant.
++        let other = unsafe { RegisterClipboardFormatW(windows::core::w!("HiWave clipboard test")) };
++        assert_ne!(other, 0, "a format of the test's own");
++        assert!(opened(), "the clipboard opens");
++        // SAFETY: the clipboard is open on this thread; the memory is the clipboard's once it is set.
++        unsafe {
++            let _ = EmptyClipboard();
++            let memory = GlobalAlloc(GMEM_MOVEABLE, 4).expect("memory");
++            SetClipboardData(other, HANDLE(memory.0)).expect("the clipboard takes the other form");
++            let _ = CloseClipboard();
++        }
++        assert!(raw().1, "something that is not text is on the clipboard");
++        let engine = Engine::new_page(config(), None, Arc::new(AtomicU64::new(0))).expect("engine");
++        engine.clipboard().write_text("new");
++        assert_eq!(raw(), (Some("new".to_string()), false), "only the new text is left");
++    });
++}
++
++#[test]
++fn an_engine_not_told_to_keeps_its_own_clipboard() {
++    with_the_clipboard(|| {
++        set_raw(Some("the user's"));
++        let engine = Engine::new_page(EngineConfig::default(), None, Arc::new(AtomicU64::new(0))).expect("engine");
++        engine.clipboard().write_text("a test's");
++        assert_eq!(raw().0.as_deref(), Some("the user's"));
++    });
++}
+diff --git a/crates/rustkit-engine/src/text_input.rs b/crates/rustkit-engine/src/text_input.rs
+index ca2d703a6..948575aeb 100644
+--- a/crates/rustkit-engine/src/text_input.rs
++++ b/crates/rustkit-engine/src/text_input.rs
+@@ -337,19 +337,126 @@ fn control_caret(
+ }
+ 
+ /// The system clipboard as the engine's [`rustkit_dom::clipboard::Clipboard`]:
+-/// macOS `NSPasteboard`'s general pasteboard, plain text (CH2.E3). On
+-/// another OS, an in-memory clipboard.
++/// macOS `NSPasteboard`'s general pasteboard, plain text (CH2.E3), and on
++/// Windows the Windows clipboard's text. On another OS, an in-memory
++/// clipboard.
+ pub(crate) fn system_clipboard() -> rustkit_dom::clipboard::SharedClipboard {
+     #[cfg(target_os = "macos")]
+     {
+         std::rc::Rc::new(Pasteboard)
+     }
+-    #[cfg(not(target_os = "macos"))]
++    #[cfg(target_os = "windows")]
++    {
++        std::rc::Rc::new(WindowsClipboard)
++    }
++    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+     {
+         rustkit_dom::clipboard::MemoryClipboard::shared()
+     }
+ }
+ 
++/// The Windows clipboard's text (`CF_UNICODETEXT`). The clipboard is the whole machine's and one
++/// thread at a time has it open, so each call opens it, does one thing and closes it; any thread
++/// may call, and every engine in the process (one a tab, on the content thread) shares it. Lines
++/// end with CR LF there ("Standard Clipboard Formats": "Each line ends with a carriage
++/// return/linefeed (CR-LF) combination") and with LF in the engine.
++#[cfg(target_os = "windows")]
++struct WindowsClipboard;
++
++/// The clipboard, open on this thread until dropped.
++#[cfg(target_os = "windows")]
++struct OpenWindowsClipboard;
++
++#[cfg(target_os = "windows")]
++impl OpenWindowsClipboard {
++    /// Another program may have the clipboard open for a moment: try for about a quarter of a
++    /// second, then give up (the copy or paste does nothing).
++    fn open() -> Option<Self> {
++        use windows::Win32::Foundation::HWND;
++        use windows::Win32::System::DataExchange::OpenClipboard;
++        for _ in 0..50 {
++            // SAFETY: the clipboard may be opened with no owner window; `Drop` closes it on this thread.
++            if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
++                return Some(Self);
++            }
++            std::thread::sleep(std::time::Duration::from_millis(5));
++        }
++        None
++    }
++}
++
++#[cfg(target_os = "windows")]
++impl Drop for OpenWindowsClipboard {
++    fn drop(&mut self) {
++        // SAFETY: this thread opened the clipboard in `open`.
++        unsafe {
++            let _ = windows::Win32::System::DataExchange::CloseClipboard();
++        }
++    }
++}
++
++#[cfg(target_os = "windows")]
++impl WindowsClipboard {
++    /// `CF_UNICODETEXT`: UTF-16 text ending in a zero unit.
++    const TEXT: u32 = 13;
++}
++
++#[cfg(target_os = "windows")]
++impl rustkit_dom::clipboard::Clipboard for WindowsClipboard {
++    fn read_text(&self) -> Option<String> {
++        use windows::Win32::Foundation::HGLOBAL;
++        use windows::Win32::System::DataExchange::GetClipboardData;
++        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
++        let _open = OpenWindowsClipboard::open()?;
++        // SAFETY: the clipboard is open on this thread, so the handle it gives stays valid until it
++        // is closed. The memory is locked while it is read, and `GlobalSize` bounds the read.
++        unsafe {
++            let memory = HGLOBAL(GetClipboardData(Self::TEXT).ok()?.0);
++            let start = GlobalLock(memory) as *const u16;
++            if start.is_null() {
++                return None;
++            }
++            let units = std::slice::from_raw_parts(start, GlobalSize(memory) / 2);
++            let len = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
++            let text = String::from_utf16_lossy(&units[..len]);
++            let _ = GlobalUnlock(memory);
++            Some(text.replace("\r\n", "\n"))
++        }
++    }
++
++    fn write_text(&self, text: &str) {
++        use windows::Win32::Foundation::{GlobalFree, HANDLE};
++        use windows::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
++        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
++        // CR LF line ends: an LF with no CR before it gains one.
++        let mut units: Vec<u16> = Vec::with_capacity(text.len() + 1);
++        for unit in text.encode_utf16() {
++            if unit == 0x0A && units.last() != Some(&0x0D) {
++                units.push(0x0D);
++            }
++            units.push(unit);
++        }
++        units.push(0);
++        let Some(_open) = OpenWindowsClipboard::open() else { return };
++        // SAFETY: the clipboard is open on this thread. The memory is this function's until
++        // `SetClipboardData` takes it (it is freed here if that fails), and it is as long as `units`.
++        unsafe {
++            let _ = EmptyClipboard();
++            let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) else { return };
++            let start = GlobalLock(memory) as *mut u16;
++            if start.is_null() {
++                let _ = GlobalFree(memory);
++                return;
++            }
++            std::ptr::copy_nonoverlapping(units.as_ptr(), start, units.len());
++            let _ = GlobalUnlock(memory);
++            if SetClipboardData(Self::TEXT, HANDLE(memory.0)).is_err() {
++                let _ = GlobalFree(memory);
++            }
++        }
++    }
++}
++
+ /// The general pasteboard's plain text. `NSPasteboard` may be used from
+ /// any thread; the page's engine runs on the content thread.
+ #[cfg(target_os = "macos")]

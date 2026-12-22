@@ -39,6 +39,17 @@ pub fn startup_setting(current: Option<&str>, screenshot: bool) -> Option<&'stat
     }
 }
 
+/// Whether the engine's reading of the flag (`enabled`) is what startup just set it to. The
+/// engine keeps its first reading, so a read made before startup decided would leave pages on
+/// the other path with nothing to show for it.
+pub fn setting_took(set_to: &str, enabled: bool) -> Result<(), String> {
+    if enabled == (set_to == "1") {
+        Ok(())
+    } else {
+        Err(format!("HIWAVE_CONTENT_THREAD was read before startup set it to {set_to}"))
+    }
+}
+
 /// Back/forward history for a page that lives on another thread. The page does not
 /// report its session history, so the window keeps it, as the macOS app does.
 #[derive(Debug, Default)]
@@ -467,6 +478,14 @@ mod tests {
         }
         assert_eq!(startup_setting(None, true), Some("0"));
         assert_eq!(startup_setting(Some("1"), true), Some("0"), "a screenshot needs the engine's view");
+    }
+
+    #[test]
+    fn a_reading_made_before_startup_decided_is_refused() {
+        assert_eq!(setting_took("1", true), Ok(()));
+        assert_eq!(setting_took("0", false), Ok(()));
+        assert!(setting_took("1", false).is_err(), "the default was set, but the flag had been read as off");
+        assert!(setting_took("0", true).is_err(), "a screenshot run, but the flag had been read as on");
     }
 
     #[test]
