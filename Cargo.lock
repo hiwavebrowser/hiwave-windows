@@ -2555,6 +2555,7 @@ dependencies = [
  "http",
  "log",
  "muda",
+ "percent-encoding",
  "rand 0.8.5",
  "rfd",
  "rustkit-bindings",

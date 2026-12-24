@@ -1408,7 +1408,10 @@ fn main() {
         })
         .with_download_started_handler(move |url, suggested_path| {
             if let Ok(mut s) = content_state_download_start.lock() {
-                let target_path = s.prepare_download_path(&url);
+                let Some(target_path) = s.prepare_download_path(&url) else {
+                    warn!("Download not started: the download folder's path is too long");
+                    return false;
+                };
                 *suggested_path = target_path.clone();
                 s.register_download(&url, &target_path);
                 if let Err(err) = s.save_workspace_state() {
