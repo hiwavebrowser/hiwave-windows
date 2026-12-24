@@ -1955,10 +1955,17 @@ fn name_limit(dir: &Path) -> usize {
     MAX_DOWNLOAD_PATH.saturating_sub(taken).clamp(32, MAX_DOWNLOAD_NAME)
 }
 
-/// `name` within `limit`, with its extension checked after the cut.
+/// `name` within `limit`, checked as it will be saved: a cut can change both its extension and
+/// whether Windows reads it as a device.
 fn name_within(name: &str, limit: usize) -> String {
     // Cut again: the new extension is longer than some it replaces.
-    fit_name(&rename_extension(fit_name(name, limit)), limit)
+    let checked = |name: &str| fit_name(&rename_extension(fit_name(name, limit)), limit);
+    let name = checked(name);
+    if is_device_name(&name) {
+        checked(&format!("_{name}"))
+    } else {
+        name
+    }
 }
 
 /// The file name for one segment of a download's address: percent-decoded when the result is
@@ -1978,11 +1985,7 @@ fn usable_file_name(segment: &str) -> Option<String> {
             c => c,
         })
         .collect();
-    let mut name = cleaned.trim_start().trim_end_matches([' ', '.']).to_string();
-    if is_device_name(&name) {
-        name.insert(0, '_');
-    }
-    name = name_within(&name, MAX_DOWNLOAD_NAME);
+    let name = name_within(cleaned.trim_start().trim_end_matches([' ', '.']), MAX_DOWNLOAD_NAME);
     (!name.is_empty()).then_some(name)
 }
 
@@ -2433,6 +2436,17 @@ mod download_name_tests {
             assert!(!path.ends_with(".lnk"), "{path}");
         }
         assert!(AppState::unique_file_path(dir, &format!("{}.txt", "a".repeat(251))).to_str().unwrap().ends_with(".txt"));
+    }
+
+    #[test]
+    fn a_device_name_left_by_a_cut_is_replaced() {
+        let spaces = "%20".repeat(300);
+        assert_eq!(name(&format!("dl/CON{spaces}x")), "_CON");
+        let com = name(&format!("dl/COM1{spaces}x.txt"));
+        assert!(com.starts_with("_COM1") && com.ends_with(".txt") && com.len() <= 255, "{com}");
+        let dir = Path::new(r"C:\Users\someone\Downloads");
+        let path = AppState::unique_file_path(dir, &format!("NUL{}x", " ".repeat(240)));
+        assert_eq!(path.file_name().unwrap(), "_NUL");
     }
 
     #[test]
