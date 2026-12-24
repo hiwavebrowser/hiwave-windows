@@ -1442,7 +1442,16 @@ impl AppState {
         format!("download-{}", idx)
     }
 
+    /// The name of the next copy of `base` + `extension`, within the length limit.
+    fn numbered_name(base: &str, counter: u32, extension: &str, limit: usize) -> String {
+        let suffix = format!("-{counter}{extension}");
+        let base = utf16_prefix(base, limit.saturating_sub(utf16_len(&suffix)));
+        format!("{base}{suffix}")
+    }
+
     fn unique_file_path(dir: &Path, file_name: &str) -> PathBuf {
+        let limit = name_limit(dir);
+        let file_name = &name_within(file_name, limit);
         let mut candidate = dir.join(file_name);
         if !candidate.exists() {
             return candidate;
@@ -1453,11 +1462,7 @@ impl AppState {
         };
         let mut counter = 1;
         loop {
-            let next_name = if extension.is_empty() {
-                format!("{}-{}", base, counter)
-            } else {
-                format!("{}-{}{}", base, counter, extension)
-            };
+            let next_name = Self::numbered_name(&base, counter, &extension, limit);
             candidate = dir.join(&next_name);
             if !candidate.exists() {
                 return candidate;
@@ -1938,8 +1943,23 @@ impl HiWaveExport {
     }
 }
 
-/// The longest name a download is given, in characters.
-const MAX_DOWNLOAD_NAME: usize = 150;
+/// The longest name a download is given, in UTF-16 units (what Windows counts).
+const MAX_DOWNLOAD_NAME: usize = 255;
+
+/// The longest full path Windows saves to by default, in UTF-16 units.
+const MAX_DOWNLOAD_PATH: usize = 259;
+
+/// The longest name that can be saved in `dir`.
+fn name_limit(dir: &Path) -> usize {
+    let taken = utf16_len(&dir.to_string_lossy()) + 1;
+    MAX_DOWNLOAD_PATH.saturating_sub(taken).clamp(32, MAX_DOWNLOAD_NAME)
+}
+
+/// `name` within `limit`, with its extension checked after the cut.
+fn name_within(name: &str, limit: usize) -> String {
+    // Cut again: the new extension is longer than some it replaces.
+    fit_name(&rename_extension(fit_name(name, limit)), limit)
+}
 
 /// The file name for one segment of a download's address: percent-decoded when the result is
 /// UTF-8, then kept to what Windows accepts as a single name. `None` when nothing is left.
@@ -1951,27 +1971,72 @@ fn usable_file_name(segment: &str) -> Option<String> {
         .chars()
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            // Controls, and the marks that reorder how a name is read.
-            c if c.is_control() || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') => '_',
+            // Controls, separators, and the marks that are not seen or reorder how a name is read.
+            c if c.is_control()
+                || matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}') => '_',
             c => c,
         })
         .collect();
     let mut name = cleaned.trim_start().trim_end_matches([' ', '.']).to_string();
-    if name.chars().count() > MAX_DOWNLOAD_NAME {
-        // Keep the extension: it decides what opens the file.
-        let extension = name.rfind('.').map(|i| name[i..].to_string());
-        let extension = extension.filter(|e| e.chars().count() <= 20).unwrap_or_default();
-        let room = MAX_DOWNLOAD_NAME - extension.chars().count();
-        name = name.chars().take(room).chain(extension.chars()).collect();
-    }
-    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let numbered = |prefix: &str| {
-        stem.strip_prefix(prefix).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
-    };
-    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT") {
+    if is_device_name(&name) {
         name.insert(0, '_');
     }
+    name = name_within(&name, MAX_DOWNLOAD_NAME);
     (!name.is_empty()).then_some(name)
+}
+
+/// Whether Windows reads `name` as a device and not as a file.
+fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            let mut chars = n.chars();
+            matches!((chars.next(), chars.next()), (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None))
+        })
+    };
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || numbered("COM")
+        || numbered("LPT")
+}
+
+/// The extensions Chromium saves as `download`.
+fn rename_extension(mut name: String) -> String {
+    if let Some(dot) = name.rfind('.') {
+        let extension = name[dot + 1..].to_ascii_lowercase();
+        if matches!(extension.as_str(), "lnk" | "scf" | "url" | "local")
+            || (extension.starts_with('{') && extension.ends_with('}'))
+        {
+            name.truncate(dot + 1);
+            name.push_str("download");
+        }
+    }
+    name
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
+}
+
+/// The longest prefix of `text` that is at most `units` UTF-16 units.
+fn utf16_prefix(text: &str, units: usize) -> &str {
+    let mut used = 0;
+    let end = text.char_indices().find(|(_, c)| {
+        used += c.len_utf16();
+        used > units
+    });
+    &text[..end.map_or(text.len(), |(i, _)| i)]
+}
+
+/// `name` cut to the length limit, keeping its extension, which decides what opens the file.
+fn fit_name(name: &str, limit: usize) -> String {
+    if utf16_len(name) <= limit {
+        return name.to_string();
+    }
+    let extension = name.rfind('.').map_or("", |i| &name[i..]);
+    let extension = if utf16_len(extension) <= 20 { extension } else { "" };
+    let stem = utf16_prefix(name, limit.saturating_sub(utf16_len(extension)));
+    format!("{stem}{extension}").trim_end_matches([' ', '.']).to_string()
 }
 
 #[cfg(test)]
@@ -2324,7 +2389,58 @@ mod download_name_tests {
         }
         assert_eq!(name("dl/console.txt"), "console.txt");
         assert_eq!(name("dl/a%E2%80%AEtxt.exe"), "a_txt.exe");
+        let units = |s: &str| s.encode_utf16().count();
         let long = name(&format!("dl/{}.tar.gz", "%C3%A9".repeat(400)));
-        assert!(long.chars().count() <= 150 && long.ends_with(".gz"), "{long}");
+        assert!(units(&long) == 255 && long.ends_with(".gz"), "{long}");
+        // Two UTF-16 units each.
+        let astral = name(&format!("dl/{}.gz", "%F0%9F%8C%8A".repeat(200)));
+        assert!(units(&astral) <= 255 && astral.ends_with(".gz"), "{astral}");
+        // The cut can leave a dot or a space last.
+        assert_eq!(name(&format!("dl/{}.{}", "a".repeat(254), "b".repeat(30))), "a".repeat(254));
+    }
+
+    #[test]
+    fn some_extensions_are_saved_as_download() {
+        assert_eq!(name("dl/readme.txt.%7B21EC2020-3AEA-1069-A2DD-08002B30309D%7D"), "readme.txt.download");
+        for (from, to) in [("a.LnK", "a.download"), ("a.Scf", "a.download"), ("a.URL", "a.download"),
+            ("a.LoCaL", "a.download"), ("a.lnk.%20.", "a.download"), (".lnk", ".download")] {
+            assert_eq!(name(&format!("dl/{from}")), to);
+        }
+        assert_eq!(name("dl/a.lnk.txt"), "a.lnk.txt");
+        // A cut that would end the name in one of them.
+        let cut = name(&format!("dl/{}.lnk{}.{}", "a".repeat(251), "b", "c".repeat(30)));
+        assert!(cut.ends_with(".download") && cut.len() <= 255, "{cut}");
+    }
+
+    #[test]
+    fn marks_and_device_names_are_replaced() {
+        for c in ["%D8%9C", "%E2%80%8B", "%E2%80%8C", "%E2%80%8D", "%E2%81%A0", "%EF%BB%BF", "%E2%80%A8", "%E2%80%A9"] {
+            assert_eq!(name(&format!("dl/a{c}b.txt")), "a_b.txt", "{c}");
+        }
+        for (from, to) in [("COM%C2%B9", "_COM\u{b9}"), ("lpt%C2%B3.txt", "_lpt\u{b3}.txt"),
+            ("CONIN$", "_CONIN$"), ("conout$.log", "_conout$.log")] {
+            assert_eq!(name(&format!("dl/{from}")), to);
+        }
+    }
+
+    #[test]
+    fn a_long_name_fits_the_folder_it_is_saved_in() {
+        let dir = Path::new(r"C:\Users\someone\Downloads");
+        for name in [format!("{}.txt", "a".repeat(251)), format!("{}.lnkx.{}", "a".repeat(220), "c".repeat(25))] {
+            let path = AppState::unique_file_path(dir, &name);
+            let path = path.to_str().unwrap();
+            assert!(path.len() <= 259, "{}", path.len());
+            assert!(!path.ends_with(".lnk"), "{path}");
+        }
+        assert!(AppState::unique_file_path(dir, &format!("{}.txt", "a".repeat(251))).to_str().unwrap().ends_with(".txt"));
+    }
+
+    #[test]
+    fn a_numbered_copy_stays_within_the_length_limit() {
+        let base = "a".repeat(251);
+        let next = AppState::numbered_name(&base, 12, ".txt", 255);
+        assert!(next.len() == 255 && next.ends_with("-12.txt"), "{next}");
+        assert_eq!(AppState::numbered_name("a", 1, ".txt", 255), "a-1.txt");
+        assert_eq!(AppState::numbered_name("a", 1, "", 255), "a-1");
     }
 }
