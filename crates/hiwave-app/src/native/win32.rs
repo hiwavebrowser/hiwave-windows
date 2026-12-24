@@ -2576,15 +2576,12 @@ fn engine_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>) -
     let mut interceptor = rustkit_net::RequestInterceptor::new();
     interceptor.add_handler(shield.clone());
     EngineBuilder::new()
-        .user_agent(
-            // Finding 4 from the macOS live demo, ported: the bare
-            // "HiWave/1.0 RustKit/1.0" UA is scraper-shaped — Wikimedia
-            // 429'd it and eBay challenged it. Safari-shaped with an
-            // HONEST Windows platform string plus the HiWave token: sites
-            // get a recognisable engine family, and we stay identifiable
-            // rather than impersonating Chrome outright.
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/605.1.15                  (KHTML, like Gecko) Version/17.4 Safari/605.1.15 HiWave/1.0",
-        )
+        // The one network identity (`rustkit_engine::identity`): a Chromium-family
+        // compatibility string with HiWave as the product token, the same on the wire (with
+        // its client hints) and on `navigator`, as on macOS. The Safari 17.4 claim this
+        // replaces sent no client hints and matched neither how the engine connects nor
+        // what it runs: sites chose their script bundles for a browser this is not.
+        .user_agent(rustkit_engine::identity::user_agent())
         .javascript_enabled(true)
         .cookies_enabled(true)
         .script_budget_ms(script_budget_ms())
@@ -2689,7 +2686,6 @@ fn print_startup_banner() {
     }
 }
 
-/// Install panic hook for structured crash logging.
 /// The calling thread's stack, in bytes, as Windows reports it.
 fn thread_stack_bytes() -> usize {
     #[link(name = "kernel32")]
@@ -2712,6 +2708,7 @@ fn give_this_thread_its_script_budget() -> usize {
     budget
 }
 
+/// Install panic hook for structured crash logging.
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
@@ -2735,10 +2732,11 @@ fn install_panic_hook() {
 ///
 /// This function is called from main.rs when the `native-win32` feature is enabled.
 pub fn run_native() -> Result<(), String> {
+    // The window thread runs page script too: the chrome's own pages always, and a web page
+    // when the content thread is off (`HIWAVE_CONTENT_THREAD=0`, screenshot mode).
     give_this_thread_its_script_budget();
     install_panic_hook();
     print_startup_banner();
-
     // The engine reads the flag once, at its first use: decide before anything starts.
     let screenshot = super::screenshot_harness::parse_screenshot_args();
     let set = std::env::var_os("HIWAVE_CONTENT_THREAD").map(|v| v.to_string_lossy().into_owned());
@@ -3151,6 +3149,246 @@ mod script_navigation_tests {
     fn the_native_builder_follows_a_pages_own_navigation() {
         assert!(engine_builder(&shield()).config().follows_script_navigation);
         assert!(!rustkit_engine::EngineConfig::default().follows_script_navigation);
+    }
+
+    /// The builder reports the one network identity (`rustkit_engine::identity`): the user
+    /// agent the client hints and `navigator.userAgentData` are built for, as on macOS.
+    #[test]
+    fn the_native_builder_reports_the_one_network_identity() {
+        let builder = engine_builder(&shield());
+        assert_eq!(builder.config().user_agent, rustkit_engine::identity::user_agent());
+    }
+
+    /// How deep `JSON.stringify` gets into nested arrays on a 16 MiB thread (the window
+    /// thread's size, `.cargo/config.toml`) before the engine throws its native-stack
+    /// `RangeError`, with `budget()` handed to the engine first, as `run_native` does: the
+    /// budget is asked for on the thread it is for.
+    fn stringify_depth_reached(budget: fn() -> Option<usize>) -> u64 {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                rustkit_engine::set_thread_native_stack_budget(budget());
+                let mut engine = engine_builder(&shield()).build().expect("engine");
+                let view = engine
+                    .create_headless_view(rustkit_viewhost::Bounds { x: 0, y: 0, width: 200, height: 100 })
+                    .expect("view");
+                engine.load_html(view, "<html><body></body></html>").expect("load");
+                let reached = engine
+                    .execute_script(
+                        view,
+                        "(function () { var reached = 0; \
+                         for (var depth = 64; depth <= 16384; depth *= 2) { \
+                           var a = []; for (var i = 0; i < depth; i++) { a = [a]; } \
+                           try { JSON.stringify(a); reached = depth; } catch (e) { break; } \
+                         } return String(reached); })()",
+                    )
+                    .expect("script");
+                // The answer comes back as the value's debug form: `String("1024")`.
+                let digits: String = reached.chars().filter(char::is_ascii_digit).collect();
+                digits.parse::<u64>().unwrap_or_else(|_| panic!("a depth, not {reached:?}"))
+            })
+            .expect("thread")
+            .join()
+            .expect("the page did not overflow its thread")
+    }
+
+    /// The window thread has 16 MiB of stack and scripts get half of it, as the content
+    /// thread and macOS's window thread do. Left to the engine's 1 MiB fallback, a page whose
+    /// script nests deeper in a built-in than that throws a `RangeError` that Chrome does
+    /// not: two top-25 sites drew nothing, or only their skeleton, on this thread.
+    #[test]
+    fn the_window_thread_gives_scripts_half_its_real_stack() {
+        let fallback = stringify_depth_reached(|| None);
+        let half = stringify_depth_reached(|| Some(8 * 1024 * 1024));
+        assert!(fallback >= 64 && half >= 4 * fallback, "the probe measures the budget: {fallback} then {half}");
+        let shell = stringify_depth_reached(|| Some(super::give_this_thread_its_script_budget()));
+        assert_eq!(shell, half, "the shell's budget reaches what half of 16 MiB does (the fallback: {fallback})");
+    }
+
+    /// Helpers for the deep scripts below: `source` finds the deepest nesting of a piece of
+    /// source that still compiles, `recursion` calls a function that calls itself until
+    /// something throws, and `sized` hands growing sizes to a function until it throws.
+    const DEEP_PRELUDE: &str = r#"
+var deep = {
+  n: 0,
+  tooDeep: function (e) { return /call stack|too deep|recursion|nest/i.test(String(e)); },
+  source: function (open, middle, close, tail) {
+    function fits(depth) {
+      try { (0, eval)(open.repeat(depth) + middle + close.repeat(depth) + (tail || '')); return true; }
+      catch (e) { return !deep.tooDeep(e); }
+    }
+    var depth = 128;
+    while (depth < (1 << 20) && fits(depth * 2)) depth *= 2;
+    for (var tenth = 19; tenth > 10; tenth--) {
+      var between = Math.floor(depth * tenth / 10);
+      if (fits(between)) return 'fits ' + between;
+    }
+    return 'fits ' + depth;
+  },
+  recursion: function (step) {
+    deep.n = 0;
+    try { step(); return 'returned at ' + deep.n; }
+    catch (e) { return (deep.tooDeep(e) ? 'too deep at ' : 'other error at ') + deep.n; }
+  },
+  sized: function (use) {
+    var took = 0;
+    for (var size = 256; size <= (1 << 20); size *= 2) {
+      try { use(size); took = size; } catch (e) { return 'threw at ' + size + ' after ' + took; }
+    }
+    return 'took ' + took;
+  },
+  nested: function (depth) { var a = []; for (var i = 0; i < depth; i++) a = [a]; return a; },
+  data: function (use) { return deep.sized(function (depth) { use(deep.nested(depth)); }); }
+};
+'ready'
+"#;
+
+    /// Page scripts that go deep in source, in calls and in data.
+    const DEEP_SCRIPTS: &[(&str, &str)] = &[
+        ("source arrays", "deep.source('[', '0', ']')"),
+        ("source parentheses", "deep.source('(', '0', ')')"),
+        ("source blocks", "deep.source('{', '', '}')"),
+        ("source functions", "deep.source('function f(){', '', '}')"),
+        ("source arrows", "deep.source('(()=>', '0', ')')"),
+        ("source calls", "deep.source('String(', '0', ')')"),
+        ("source objects", "deep.source('({a:', '0', '})')"),
+        ("source unary", "deep.source('!', '0', '')"),
+        ("source ternaries", "deep.source('1?', '0', ':0')"),
+        ("source templates", "deep.source('`${', '0', '}`')"),
+        ("source else ifs", "deep.source('if(0){}else ', '{}', '')"),
+        ("source sums", "deep.source('', '1', '+1')"),
+        ("source commas", "deep.source('', '0', ',0')"),
+        ("source optional chain", "deep.source('', '({})', '?.a')"),
+        ("source classes", "deep.source('(class{m(){', '', '}})')"),
+        ("source array patterns", "deep.source('[', 'a', ']', '=[]')"),
+        ("source object patterns", "deep.source('({a:', 'b', '})', '={}')"),
+        ("calls plain", "deep.recursion(function f() { deep.n++; f(); })"),
+        ("calls getter", "deep.recursion(function () { var o = { get x() { deep.n++; return this.x; } }; o.x; })"),
+        (
+            "calls proxy",
+            "deep.recursion(function () { \
+             var p = new Proxy({}, { get: function (t, k, r) { deep.n++; return r[k]; } }); p.x; })",
+        ),
+        (
+            "calls toString",
+            "deep.recursion(function () { \
+             var o = { toString: function () { deep.n++; return '' + o; } }; '' + o; })",
+        ),
+        (
+            "calls valueOf",
+            "deep.recursion(function () { var o = { valueOf: function () { deep.n++; return +o; } }; +o; })",
+        ),
+        ("calls map", "deep.recursion(function f() { deep.n++; [1].map(f); })"),
+        ("calls replace", "deep.recursion(function f() { deep.n++; 'a'.replace(/a/, f); })"),
+        ("calls sort", "deep.recursion(function f() { deep.n++; [2, 1].sort(f); return 0; })"),
+        (
+            "calls toJSON",
+            "deep.recursion(function () { \
+             var o = { toJSON: function () { deep.n++; return JSON.stringify(o); } }; JSON.stringify(o); })",
+        ),
+        ("calls apply", "deep.recursion(function f() { deep.n++; f.apply(null, []); })"),
+        ("calls Reflect.apply", "deep.recursion(function f() { deep.n++; Reflect.apply(f, null, []); })"),
+        (
+            "calls bound",
+            "deep.recursion(function () { var g; function f() { deep.n++; g(); } g = f.bind(null); g(); })",
+        ),
+        ("calls new", "deep.recursion(function F() { deep.n++; new F(); })"),
+        ("calls eval", "deep.recursion(function f() { deep.n++; eval('f()'); })"),
+        ("calls spread", "deep.recursion(function f() { deep.n++; f(...[1]); })"),
+        (
+            "calls generator",
+            "deep.recursion(function () { function* g() { deep.n++; yield* g(); } g().next(); })",
+        ),
+        (
+            "calls dispatchEvent",
+            "deep.recursion(function () { var el = document.body; \
+             el.addEventListener('deep', function () { deep.n++; el.dispatchEvent(new Event('deep')); }); \
+             el.dispatchEvent(new Event('deep')); })",
+        ),
+        (
+            "calls click",
+            "deep.recursion(function () { var el = document.createElement('button'); \
+             document.body.appendChild(el); \
+             el.addEventListener('click', function () { deep.n++; el.click(); }); el.click(); })",
+        ),
+        ("data stringify", "deep.data(function (a) { JSON.stringify(a); })"),
+        ("data String", "deep.data(function (a) { String(a); })"),
+        ("data flat", "deep.data(function (a) { a.flat(Infinity); })"),
+        ("data structuredClone", "deep.data(function (a) { structuredClone(a); })"),
+        ("data postMessage", "deep.data(function (a) { window.postMessage(a, '*'); })"),
+        ("data console.log", "deep.data(function (a) { console.log(a); })"),
+        ("data pushState", "deep.data(function (a) { history.pushState(a, ''); })"),
+        ("data JSON.parse arrays", "deep.sized(function (d) { JSON.parse('['.repeat(d) + ']'.repeat(d)); })"),
+        (
+            "data JSON.parse objects",
+            "deep.sized(function (d) { JSON.parse('{\"a\":'.repeat(d) + '0' + '}'.repeat(d)); })",
+        ),
+        (
+            "data regexp groups",
+            "deep.sized(function (d) { new RegExp('('.repeat(d) + 'a' + ')'.repeat(d)).test('a'); })",
+        ),
+        (
+            "data prototype chain",
+            "deep.sized(function (d) { var o = {}; for (var i = 0; i < d; i++) o = Object.create(o); \
+             o.x; 'x' in o; o.x = 1; })",
+        ),
+        (
+            "data bound chain",
+            "deep.sized(function (d) { var f = function () {}; for (var i = 0; i < d; i++) f = f.bind(null); \
+             f(); ({}) instanceof f; })",
+        ),
+        (
+            "data proxy chain",
+            "deep.sized(function (d) { var p = {}; for (var i = 0; i < d; i++) p = new Proxy(p, {}); \
+             p.x; 'x' in p; Object.keys(p); })",
+        ),
+        (
+            "data class chain",
+            "deep.sized(function (d) { var C = class {}; \
+             for (var i = 0; i < d; i++) C = class extends C {}; new C(); })",
+        ),
+        (
+            "data error causes",
+            "deep.sized(function (d) { var e = new Error('a'); \
+             for (var i = 0; i < d; i++) e = new Error('a', { cause: e }); String(e); console.log(e); })",
+        ),
+        ("result nested", "deep.nested(1 << 15)"),
+    ];
+
+    /// The window thread's scripts get half of its 16 MiB. That half must still be small
+    /// enough that whatever the engine does not measure (the compiler behind the parser, a
+    /// built-in between two checks, the shell's own frames) fits in the other half: a page
+    /// that goes too deep gets an error, and the browser is still there.
+    ///
+    /// A native stack overflow cannot be caught: it ends this test process.
+    #[test]
+    fn a_deep_page_script_ends_in_an_error_and_not_in_a_crash() {
+        let answers = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                super::give_this_thread_its_script_budget();
+                let mut engine = engine_builder(&shield()).build().expect("engine");
+                let view = engine
+                    .create_headless_view(rustkit_viewhost::Bounds { x: 0, y: 0, width: 200, height: 100 })
+                    .expect("view");
+                engine.load_html(view, "<html><body></body></html>").expect("load");
+                engine.execute_script(view, DEEP_PRELUDE).expect("the helpers");
+                let mut answers = Vec::new();
+                for &(what, script) in DEEP_SCRIPTS {
+                    let started = std::time::Instant::now();
+                    let answer: String = match engine.execute_script(view, script) {
+                        Ok(value) => value.chars().take(60).collect(),
+                        Err(error) => format!("error: {error:?}").chars().take(100).collect(),
+                    };
+                    eprintln!("DEEP {what}: {answer} ({} ms)", started.elapsed().as_millis());
+                    answers.push((what, answer));
+                }
+                answers
+            })
+            .expect("thread")
+            .join()
+            .expect("the thread ended");
+        assert_eq!(answers.len(), DEEP_SCRIPTS.len(), "every script came back with an answer or an error");
     }
 
     #[test]
