@@ -27,6 +27,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from layout_oracle_gate import (  # noqa: E402
     GEOMETRY_TOLERANCE_PX,
+    NON_GATING_SCOPES,
     baselines_dir,
     chrome_rects_path,
     compare_case,
@@ -92,7 +93,7 @@ def gate_cases():
     return [
         (cid, case)
         for cid, case in sorted(load_case_registry().items())
-        if case["scope"] != "holdout"
+        if case["scope"] not in NON_GATING_SCOPES
     ]
 
 
@@ -652,7 +653,8 @@ def test_the_holdout_scope_does_not_gate():
         gating = run_gate(Path(empty))
         with_holdout = run_gate(Path(empty), include_non_gating=True)
     assert gating["summary"]["total_cases"] == 26
-    assert with_holdout["summary"]["total_cases"] == 35
+    # Every registry case: the 26 gating, the 9 holdout, and the coverage page (not in the 26).
+    assert with_holdout["summary"]["total_cases"] == len(load_case_registry())
 
 
 if __name__ == "__main__":

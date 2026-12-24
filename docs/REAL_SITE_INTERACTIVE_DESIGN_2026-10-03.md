@@ -1,9 +1,9 @@
 # Real-Site Board 'interactive' Column Design Specification
 
 **Document Date**: 2026-10-03  
-**Package**: **Z2-M3** (PLAN-z.md Next-Phase Queue, Pete 2026-10-02)  
+**Package**: **Z2-M3** (PLAN-z.md Next-Phase Queue, owner 2026-10-02)  
 **Author**: `pollux` (Windows Seat)  
-**Scope**: **Design Only** this phase; any scoring change remains an A3 determination by Pete.
+**Scope**: **Design Only** this phase; any scoring change remains an A3 determination by the owner.
 
 ---
 
@@ -29,7 +29,7 @@ Under **Rule A3** ratified for the Z Phase:
 - **Thresholds, baselines, and scoring definitions do not move.**
 - The existing 3-point scoring scale ($20 \text{ sites} \times 3 \text{ points} = 60 \text{ max points}$) remains the authoritative gating scoreboard.
 - The `interactive` column is introduced as an **un-scored diagnostic column** published *beside* the 3 points, exactly as Scorer v2 (`scorer_v2.py`) and the second holdout set (`holdout_board.py`) publish beside the legacy board.
-- Any future inclusion of interactive responsiveness into the numerical scoreboard (e.g. promoting the scale to 0–4 points per site / 80 points total) is strictly an **A3 decision** reserved for Pete.
+- Any future inclusion of interactive responsiveness into the numerical scoreboard (e.g. promoting the scale to 0–4 points per site / 80 points total) is strictly an **A3 decision** reserved for the owner.
 
 ---
 

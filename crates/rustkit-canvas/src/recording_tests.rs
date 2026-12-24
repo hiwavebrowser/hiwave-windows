@@ -241,6 +241,82 @@ fn nested_clips_with_save_and_restore_record_and_replay_the_same_pixels() {
     });
 }
 
+/// A sprite sheet can back many drawImage calls before any pixel changes.
+/// Keeping both handles alive rules out allocator reuse in the pointer check.
+#[test]
+fn unchanged_canvas_snapshots_share_their_pixels_until_a_write() {
+    let mut source = cpu_ctx(512, 512);
+    source.set_fill_style(color(255, 0, 0, 1.0));
+    source.fill_rect(0.0, 0.0, 512.0, 512.0);
+    let first = source.bitmap().expect("painted");
+    let second = source.bitmap().expect("same pixels");
+    assert_eq!(first.0.data().as_ptr(), second.0.data().as_ptr());
+    assert_eq!(first.0.data().as_ptr(), first.clone().0.data().as_ptr());
+
+    source.clear_rect(0.0, 0.0, 1.0, 1.0);
+    let changed = source.bitmap().expect("partly cleared");
+    assert_ne!(first.0.data().as_ptr(), changed.0.data().as_ptr());
+    assert_eq!(&first.0.data()[..4], &[255, 0, 0, 255]);
+    assert_eq!(&changed.0.data()[..4], &[0, 0, 0, 0]);
+}
+
+/// Chrome 159 reads red, blue, green, green after these two draws, even
+/// though the source is changed before the destination is first read.
+#[test]
+fn queued_draws_keep_the_source_pixels_at_each_call() {
+    let mut source = cpu_ctx(2, 1);
+    source.set_fill_style(color(255, 0, 0, 1.0));
+    source.fill_rect(0.0, 0.0, 1.0, 1.0);
+    source.set_fill_style(color(0, 0, 255, 1.0));
+    source.fill_rect(1.0, 0.0, 1.0, 1.0);
+    let mut out = cpu_ctx(4, 1);
+    let rect = [0.0, 0.0, 2.0, 1.0];
+    out.draw_bitmap(source.bitmap().unwrap(), rect, rect);
+    source.set_fill_style(color(0, 255, 0, 1.0));
+    source.fill_rect(0.0, 0.0, 2.0, 1.0);
+    out.draw_bitmap(source.bitmap().unwrap(), rect, [2.0, 0.0, 2.0, 1.0]);
+    source.reset_bitmap(1, 1);
+    assert_eq!(out.pending_ops(), 2);
+    assert_eq!(
+        out.get_image_data(0, 0, 4, 1).data,
+        [255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 0, 255, 0, 255]
+    );
+}
+
+/// Negative extents move the start of a draw without mirroring pixels.
+/// Chrome 159 kept this four-color grid in row order for all four cases.
+#[test]
+fn negative_draw_image_extents_keep_pixel_order() {
+    let pixels = [
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let image = CanvasBitmap::from_rgba(2, 2, &pixels).unwrap();
+    let full = [0.0, 0.0, 2.0, 2.0];
+    for reversed in [[2.0, 0.0, -2.0, 2.0], [0.0, 2.0, 2.0, -2.0]] {
+        for (src, dst) in [(reversed, full), (full, reversed)] {
+            let mut canvas = cpu_ctx(2, 2);
+            canvas.draw_bitmap(image.clone(), src, dst);
+            assert_eq!(canvas.get_image_data(0, 0, 2, 2).data, pixels, "{src:?} to {dst:?}");
+        }
+    }
+}
+
+/// The second source pixel must survive the overlapping first write.
+#[test]
+fn overlapping_self_draw_reads_the_original_row() {
+    let mut c = cpu_ctx(4, 1);
+    c.set_fill_style(color(255, 0, 0, 1.0));
+    c.fill_rect(0.0, 0.0, 1.0, 1.0);
+    c.set_fill_style(color(0, 0, 255, 1.0));
+    c.fill_rect(1.0, 0.0, 1.0, 1.0);
+    c.draw_bitmap(c.bitmap().unwrap(), [0.0, 0.0, 2.0, 1.0], [1.0, 0.0, 2.0, 1.0]);
+    assert_eq!(
+        c.get_image_data(0, 0, 4, 1).data,
+        [255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0]
+    );
+}
+
 #[test]
 fn draw_image_of_a_bitmap_and_of_the_canvas_itself_records_and_replays_the_same_pixels() {
     both(90, 70, |c| {

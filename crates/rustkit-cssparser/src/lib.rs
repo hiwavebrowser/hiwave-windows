@@ -59,7 +59,7 @@ pub struct StylesheetAst {
     /// Layer order is the order names are FIRST declared (CSS Cascade 5
     /// §6.4.3), and a statement can declare a layer before any rule is in it.
     pub layer_statements: Vec<LayerStatementAst>,
-    /// What each `@keyframes` says about `opacity`, in source order.
+    /// Animation definitions in source order, with their media conditions.
     pub keyframes: Vec<KeyframesAst>,
 }
 
@@ -70,6 +70,9 @@ pub struct StylesheetAst {
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyframesAst {
     pub name: String,
+    /// Enclosing media query lists, outermost first. All must match for
+    /// this definition to compete with others of the same name.
+    pub media: Vec<String>,
     pub first: Option<f32>,
     pub last: Option<f32>,
     pub frames: Vec<KeyframeAst>,
@@ -164,6 +167,7 @@ fn at_block_kind(prelude: &str) -> AtBlock {
 fn keyframes_opacity(name: String, body: &str) -> Option<KeyframesAst> {
     let mut frames = KeyframesAst {
         name,
+        media: Vec::new(),
         first: None,
         last: None,
         frames: Vec::new(),
@@ -941,9 +945,12 @@ fn merge_block(
     layer: Option<String>,
 ) {
     let base = out.rules.len();
-    // An `@keyframes` is carried whatever `@media` it sits in: only a box that
-    // names it reads it, and a wrong width costs less than a lost rule.
-    out.keyframes.extend(inner.keyframes);
+    for mut keyframes in inner.keyframes {
+        if let Some(m) = &media {
+            keyframes.media.insert(0, m.clone());
+        }
+        out.keyframes.push(keyframes);
+    }
     if let Some(name) = &layer {
         // The block declares its layer where it opens, even when it is empty.
         out.layer_statements.push(LayerStatementAst {
@@ -1945,6 +1952,22 @@ mod tests {
             frames("@-webkit-keyframes w { to { opacity: .25 } }"),
             vec![("w".to_string(), None, Some(0.25))]
         );
+    }
+
+    #[test]
+    fn keyframes_keep_nested_media_queries_in_source_order() {
+        let sheet = parse_stylesheet(
+            "@media screen {
+                @media (min-width: 500px) { @-webkit-keyframes x { to { opacity: 0 } } }
+                @keyframes x { to { opacity: .5 } }
+            }
+            @keyframes x { to { opacity: 1 } }",
+        )
+        .expect("parse");
+        assert_eq!(sheet.keyframes.len(), 3);
+        assert_eq!(sheet.keyframes[0].media, ["screen", "(min-width: 500px)"]);
+        assert_eq!(sheet.keyframes[1].media, ["screen"]);
+        assert!(sheet.keyframes[2].media.is_empty());
     }
 
     /// S13b: the engine runs `@keyframes`, so every block is kept with its

@@ -1,8 +1,8 @@
 Windows adapter: hiwave-macos #641. Return default navigation to the native shell.
 
---- a/crates/rustkit-engine/src/lib.rs
-+++ b/crates/rustkit-engine/src/lib.rs
-@@ -13904,8 +13904,9 @@
+--- a/crates/rustkit-engine/src/engine_input.rs
++++ b/crates/rustkit-engine/src/engine_input.rs
+@@ -2125,8 +2125,9 @@ impl Engine {
      }
  
      /// Handle a view event from the viewhost.
@@ -13,7 +13,7 @@ Windows adapter: hiwave-macos #641. Return default navigation to the native shel
          use rustkit_viewhost::ViewEvent;
  
          match event {
-@@ -13921,7 +13922,7 @@
+@@ -2142,7 +2143,7 @@ impl Engine {
                      .find(|(_, v)| v.viewhost_id == viewhost_id)
                  {
                      let id = *id;
@@ -22,7 +22,7 @@ Windows adapter: hiwave-macos #641. Return default navigation to the native shel
                          id,
                          rustkit_viewhost::Bounds::new(
                              bounds.x,
-@@ -13961,15 +13962,16 @@
+@@ -2193,15 +2194,16 @@ impl Engine {
                  view_id: viewhost_id,
                  event: input_event,
              } => {
@@ -36,12 +36,12 @@ Windows adapter: hiwave-macos #641. Return default navigation to the native shel
  
      /// Handle an input event.
      #[cfg(windows)]
--    fn handle_input_event(&mut self, viewhost_id: ViewId, event: rustkit_core::InputEvent) {
-+    fn handle_input_event(&mut self, viewhost_id: ViewId, event: rustkit_core::InputEvent) -> Option<(EngineViewId, String)> {
+-    pub(crate) fn handle_input_event(&mut self, viewhost_id: ViewId, event: rustkit_core::InputEvent) {
++    pub(crate) fn handle_input_event(&mut self, viewhost_id: ViewId, event: rustkit_core::InputEvent) -> Option<(EngineViewId, String)> {
          use rustkit_core::InputEvent;
  
          // Find the view
-@@ -13980,12 +13982,12 @@
+@@ -2212,12 +2214,12 @@ impl Engine {
              .map(|(id, _)| *id);
  
          let Some(engine_id) = engine_id else {
@@ -56,21 +56,19 @@ Windows adapter: hiwave-macos #641. Return default navigation to the native shel
              }
              InputEvent::Key(key_event) => {
                  self.handle_key_event(engine_id, key_event);
-@@ -13995,83 +13997,36 @@
+@@ -2227,83 +2229,36 @@ impl Engine {
                  let _ = focus_event;
              }
          }
--    }
--
--    /// Handle a mouse event.
 +        None
-+    }
-+
+     }
+ 
+-    /// Handle a mouse event.
 +    /// Route native pointer input through the same page APIs as the macOS
 +    /// embedder. Return default navigation to the shell; never load while
 +    /// dispatching an input event (the shell owns the async runtime).
      #[cfg(windows)]
--    fn handle_mouse_event(&mut self, view_id: EngineViewId, event: rustkit_core::MouseEvent) {
+-    pub(crate) fn handle_mouse_event(&mut self, view_id: EngineViewId, event: rustkit_core::MouseEvent) {
 -        use rustkit_core::MouseEventType;
 -        use rustkit_dom::MouseEventData;
 -
@@ -142,8 +140,7 @@ Windows adapter: hiwave-macos #641. Return default navigation to the native shel
 -                ?view_id,
 -                "Click focus change pending layout node_id tracking"
 -            );
--        }
-+    fn handle_mouse_event(&mut self, view_id: EngineViewId, event: rustkit_core::MouseEvent) -> Option<String> {
++    pub(crate) fn handle_mouse_event(&mut self, view_id: EngineViewId, event: rustkit_core::MouseEvent) -> Option<String> {
 +        use rustkit_core::{MouseButton, MouseEventType};
 +        let x = event.position.x as f32;
 +        let y = event.position.y as f32;
@@ -164,15 +161,36 @@ Windows adapter: hiwave-macos #641. Return default navigation to the native shel
 +                let _ = self.scroll_view(view_id, event.delta.x as f32 * 120.0, event.delta.y as f32 * 120.0);
 +            }
 +            _ => {}
-+        }
+         }
 +        None
      }
  
      /// Handle a keyboard event.
-@@ -36087,3 +36042,6 @@
-         );
-     }
+--- a/crates/rustkit-engine/src/lib.rs
++++ b/crates/rustkit-engine/src/lib.rs
+@@ -68,6 +68,18 @@ pub(crate) fn test_compositor() -> Result<Compositor, rustkit_compositor::Compos
+     Ok(shared.share_device())
  }
+ 
++/// The adapter the engine's tests draw with, as one line for the CI runner: on a software adapter
++/// `scripts/collect_metrics.py` does not run the engine's lib tests (see `SOFTWARE_ADAPTER_SKIP`
++/// there); the full suite runs on a hardware GPU with every sync.
++#[cfg(test)]
++#[test]
++fn test_adapter_report() {
++    match test_compositor() {
++        Ok(compositor) => println!("TEST ADAPTER: {:?}", compositor.adapter_info().device_type),
++        Err(e) => println!("TEST ADAPTER: none ({e})"),
++    }
++}
++
+ /// Test-only GPU guard: at most one unit test at a time owns GPU devices.
+ ///
+ /// The first device a test thread creates takes the guard; a thread-local
+@@ -5575,3 +5587,6 @@ mod clip_path_pins;
+ #[cfg(test)]
+ #[path = "tests/filter_pins.rs"]
+ mod filter_pins;
 +
 +#[cfg(all(test, windows))]
 +mod windows_live_input_tests;

@@ -14,7 +14,7 @@
 //!
 //! [`avf`] (macOS) is the glue to AVFoundation that MEDIA-AVF builds on
 //! (`docs/design/MEDIA_AVF.md`). [`host`] is the contract with the main-thread
-//! `MediaHost` that owns the players, and `avf_host` (feature `media-avf`) is that host.
+//! `MediaHost` that owns the players, and [`avf_host`] (macOS) is that host.
 //!
 //! ## Architecture
 //!
@@ -31,8 +31,8 @@
 pub mod audio_sync;
 #[cfg(target_os = "macos")]
 pub mod avf;
-/// The main-thread `MediaHost` on AVFoundation (MEDIA-AVF step 3), behind `media-avf`.
-#[cfg(all(target_os = "macos", feature = "media-avf"))]
+/// The main-thread `MediaHost` on AVFoundation (MEDIA-AVF step 3).
+#[cfg(target_os = "macos")]
 pub mod avf_host;
 /// The fragmented-MP4 demuxer behind MediaSource (MEDIA-AVF Milestone 2).
 pub mod fmp4;

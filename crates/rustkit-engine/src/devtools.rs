@@ -283,13 +283,13 @@ fn classes_of(node: &Node) -> Vec<String> {
 }
 
 /// A text or comment node as the panel shows it: its length, not the
-/// page's words (Pete 2026-10-23, the Inspector is shape-only).
+/// page's words (owner 2026-10-23, the Inspector is shape-only).
 fn text_shape(text: &str) -> String {
     format!("<text len={}>", text.chars().count())
 }
 
 /// A URL as the panel shows it: no query, fragment or credentials, whatever
-/// the Inspector's own setting keeps (Pete 2026-10-23).
+/// the Inspector's own setting keeps (owner 2026-10-23).
 fn url_shape(text: &str) -> String {
     match Url::parse(text) {
         Ok(url) => crate::inspector::scrub_url(&url, false),

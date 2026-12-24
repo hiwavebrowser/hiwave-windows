@@ -54,9 +54,14 @@ def test_the_inspector_case_asks_for_its_script():
     assert parity_lib.capture_args_for(INSPECTOR_HTML) == ["--run-inline-scripts"]
 
 
-def test_other_cases_ask_for_nothing():
+def test_other_cases_ask_for_exactly_what_their_registry_entry_says():
+    """Each real case gets its own `capture_args` (none for most) and never another case's: the
+    lookup is by fixture path, and the Inspector's `--run-inline-scripts` must not reach a page that
+    asked for nothing."""
     for case_id, case in REAL_CASES.items():
-        assert parity_lib.capture_args_for(case["html"]) == [], case_id
+        assert parity_lib.capture_args_for(case["html"]) == list(case.get("capture_args", [])), case_id
+        if "capture_args" not in case:
+            assert parity_lib.capture_args_for(case["html"]) == [], case_id
     assert parity_lib.capture_args_for("not/a/case.html") == []
 
 

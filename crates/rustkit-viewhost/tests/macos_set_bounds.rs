@@ -1,7 +1,7 @@
 //! `ViewHost::set_bounds` must move and size the content NSView (Z lane I0,
 //! 2026-10-03).
 //!
-//! Pete's live testing: a bigger window made the page smaller and a small
+//! The owner's live testing: a bigger window made the page smaller and a small
 //! window made the text huge. The engine resized its drawable and laid out
 //! at the new size, but the NSView it draws into kept its first frame, so
 //! the new drawable was stretched into the old rectangle.

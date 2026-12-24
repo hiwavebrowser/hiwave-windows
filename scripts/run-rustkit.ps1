@@ -1,13 +1,7 @@
 # run-rustkit.ps1 - Run HiWave with RustKit hybrid mode
 #
-# This script builds and runs HiWave using RustKit for content rendering
-# with WRY (WebView2) for Chrome UI and Shelf components.
-#
-# Features:
-# - RustKit: Pure Rust browser engine for content rendering
-# - WRY: System WebView2 for Chrome UI (tabs, address bar)
-# - Engine-level ad blocking via shield adapter
-# - Hardware-accelerated GPU rendering via wgpu
+# This script builds and runs the default Windows build. WebView2 draws the web pages and the
+# browser UI; the RustKit crates are linked but do not draw. For RustKit use run-native-win32.ps1.
 #
 # Usage:
 #   .\scripts\run-rustkit.ps1 [cargo-args...]

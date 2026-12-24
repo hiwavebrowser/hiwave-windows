@@ -30,6 +30,7 @@ from parity_lib import BUILTINS, WEBSUITE, MICRO_TESTS, _cases_for_scope  # noqa
 
 MICRO = MICRO_TESTS
 HOLDOUT = _cases_for_scope("holdout")
+COVERAGE = _cases_for_scope("coverage")
 
 REPO_ROOT = Path(__file__).parent.parent
 # Campaign pin (trench/BASELINE-macos.md): Chrome for Testing 148. Keep in
@@ -149,6 +150,7 @@ def main():
         ("websuite", WEBSUITE),
         ("micro", MICRO),
         ("holdout", HOLDOUT),
+        ("coverage", COVERAGE),
     ]
     cases = []
     if single_case:

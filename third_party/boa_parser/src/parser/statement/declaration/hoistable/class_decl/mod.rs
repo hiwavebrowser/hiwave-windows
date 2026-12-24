@@ -546,8 +546,9 @@ where
                 cursor.advance(interner);
                 return Ok((None, None));
             }
-            TokenKind::IdentifierName((Sym::STATIC, ContainsEscapeSequence(contains_escape))) => {
-                let contains_escape = *contains_escape;
+            // HIWAVE PATCH (escaped-class-modifiers): an escaped `static` is not the modifier; it falls through
+            // to the field or method name below, as in Chrome 148.
+            TokenKind::IdentifierName((Sym::STATIC, ContainsEscapeSequence(false))) => {
                 let token = cursor.peek(1, interner).or_abrupt()?;
                 match token.kind() {
                     TokenKind::IdentifierName(_)
@@ -560,12 +561,6 @@ where
                     | TokenKind::Punctuator(
                         Punctuator::OpenBracket | Punctuator::Mul | Punctuator::OpenBlock,
                     ) => {
-                        if contains_escape {
-                            return Err(Error::general(
-                                "keyword must not contain escaped characters",
-                                token.span().start(),
-                            ));
-                        }
                         // this "static" is a keyword.
                         cursor.advance(interner);
                         true
@@ -756,12 +751,8 @@ where
                     start_linear_pos,
                 ))
             }
-            TokenKind::Keyword((Keyword::Async, true)) if is_keyword => {
-                return Err(Error::general(
-                    "Keyword must not contain escaped characters",
-                    token.span().start(),
-                ));
-            }
+            // HIWAVE PATCH (escaped-class-modifiers): an escaped `async` is a field or method name, not the
+            // modifier. `a\u0073ync value() {}` on one line is still a SyntaxError (no `;` between two elements).
             TokenKind::Keyword((Keyword::Async, false)) if is_keyword => {
                 cursor.advance(interner);
                 cursor.peek_expect_no_lineterminator(0, "Async object methods", interner)?;
@@ -866,14 +857,9 @@ where
                     }
                 }
             }
-            TokenKind::IdentifierName((Sym::GET | Sym::SET, ContainsEscapeSequence(true)))
-                if is_keyword =>
-            {
-                return Err(Error::general(
-                    "keyword must not contain escaped characters",
-                    token.span().start(),
-                ));
-            }
+            // HIWAVE PATCH (escaped-get-set-fields): an escaped `get`/`set` is a PropertyName, not the
+            // getter or setter keyword. It falls through to the field or method name below. Unescaped
+            // `get`/`set` still start a getter or setter when the next token can begin a ClassElementName.
             TokenKind::IdentifierName((Sym::GET, ContainsEscapeSequence(false))) if is_keyword => {
                 cursor.advance(interner);
                 let token = cursor.peek(0, interner).or_abrupt()?;

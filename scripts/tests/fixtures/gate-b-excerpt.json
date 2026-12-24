@@ -2,7 +2,7 @@
  "gate": "B-paint",
  "aa_tolerance": 5,
  "pass_fraction": 0.99,
- "capture_root": "/tmp/claude-501/-Users-petecopeland-Repos/e5f5ca9e-83a3-4570-b688-b19e6a173177/scratchpad/master-receipt/parity-commit",
+ "capture_root": "/tmp/claude-501/-Users-<user>-Repos/e5f5ca9e-83a3-4570-b688-b19e6a173177/scratchpad/master-receipt/parity-commit",
  "cases": [
   {
    "case_id": "about",

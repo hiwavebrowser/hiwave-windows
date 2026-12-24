@@ -457,12 +457,6 @@ fn mark_float(frames: &mut [Frame]) {
     }
 }
 
-/// Whether the walk is running (a viewport and some `@container` rule), so
-/// that callers can skip work done only for it.
-pub(crate) fn active() -> bool {
-    STATE.with(|s| s.borrow().is_some())
-}
-
 /// Whether a sibling built now, before the element whose frame comes next,
 /// can still change what the walk answers under that element: the walk is
 /// running and no float is on record yet in the innermost frame's

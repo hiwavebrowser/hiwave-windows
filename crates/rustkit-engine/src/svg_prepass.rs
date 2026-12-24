@@ -9,7 +9,8 @@
 //! sprite-icon page paid icons x nodes on every relayout, a hover
 //! restyle's included.
 //!
-//! Kept here, per layout context:
+//! Kept here, per layout context (the svg custom-property fold cache is per thread, keyed by node,
+//! swept of dead nodes once per doubling and emptied by `clear_custom` when a document is replaced):
 //! - an id index per tree root, built once per DOM mutation generation
 //!   (`rustkit_dom::mutation_generation`), so a `<use>` resolves with one
 //!   lookup;
@@ -38,6 +39,209 @@ use rustkit_css::Stylesheet;
 use rustkit_dom::Node;
 
 use crate::{SvgPaintRules, SvgPaintStyle};
+use rustkit_css::CustomProperties;
+use rustkit_dom::AttrMap;
+use std::cell::RefCell;
+use std::sync::Arc;
+
+/// SVG-CUSTOM-PROPS-MEMO: what an svg `var()` read folded for one element, kept across passes.
+/// The DOM generation moves with every script write anywhere, so a memo keyed on it was dropped
+/// each turn; this one is checked per element instead: the node is the same, its attributes are
+/// the same, it was folded under the same custom-property rules, and its parent's fold is the
+/// one it was folded from. `stamp` names one fold (a refolded ancestor gets a new one, though
+/// the folded value may be the same `Arc`), so a change anywhere above reaches every element
+/// under it. Only for rules that read nothing but an element and its ancestors
+/// (`SvgPaintRules::vars_local`).
+/// A rule that reads more than siblings (by order) that matched an element, and the specificity of the
+/// selector-list member that matched it: which member does can change the winner.
+pub(crate) type Reading = (usize, (usize, usize, usize));
+
+struct CustomEntry {
+    node: Weak<Node>,
+    attrs: AttrMap,
+    rules: u64,
+    /// The rules that read more than siblings (`SvgPaintRules::opaque_vars`, by order) that matched it.
+    reading: Vec<Reading>,
+    /// The attributes of its siblings and of its own children (`neighbourhood`).
+    sig: u64,
+    parent: u64,
+    stamp: u64,
+    result: Arc<CustomProperties>,
+}
+
+#[derive(Default)]
+struct CustomMemo {
+    entries: HashMap<usize, CustomEntry>,
+    next: u64,
+    /// The size at which dead nodes' entries are next swept: twice what survived the last sweep.
+    sweep_at: usize,
+}
+
+/// The fewest entries before the first sweep for dead nodes.
+const SWEEP_FLOOR: usize = 8192;
+
+#[cfg(test)]
+thread_local! {
+    static PRUNES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many nodes the fold cache holds (tests).
+#[cfg(test)]
+pub(crate) fn custom_entries() -> usize {
+    CUSTOM.with(|m| m.borrow().entries.len())
+}
+
+/// How many full scans of the fold cache this thread has made (tests).
+#[cfg(test)]
+pub(crate) fn custom_prunes() -> usize {
+    PRUNES.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static CUSTOM: RefCell<CustomMemo> = RefCell::new(CustomMemo::default());
+    static RULES_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// The element state the last paint pass matched against, and a number that moves when it does.
+    static STATE: RefCell<(Option<crate::SvgElementState>, u64)> = const { RefCell::new((None, 0)) };
+}
+
+/// The paint pass is about to match against `state`.
+pub(crate) fn note_state(state: &crate::SvgElementState) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.0.as_ref() != Some(state) {
+            *s = (Some(state.clone()), s.1 + 1);
+        }
+    });
+}
+
+/// A number that moves whenever the element state a paint pass matched against does.
+pub(crate) fn state_epoch() -> u64 {
+    STATE.with(|s| s.borrow().1)
+}
+
+thread_local! {
+    /// Per DOM generation: a hash of each element's children (by node), as `neighbourhood` asks.
+    static CHILD_SIGS: RefCell<(u64, HashMap<usize, u64>)> = RefCell::new((0, HashMap::new()));
+}
+
+fn children_sig(node: &Rc<Node>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let gen = rustkit_dom::mutation_generation();
+    let at = Rc::as_ptr(node) as usize;
+    if let Some(known) = CHILD_SIGS.with(|c| {
+        let c = c.borrow();
+        (c.0 == gen).then(|| c.1.get(&at).copied()).flatten()
+    }) {
+        return known;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for child in node.children() {
+        (Rc::as_ptr(&child) as usize).hash(&mut h);
+        if let rustkit_dom::NodeType::Element { tag_name, attributes, .. } = &child.node_type {
+            tag_name.hash(&mut h);
+            for (name, value) in attributes.iter() {
+                name.hash(&mut h);
+                value.hash(&mut h);
+            }
+        }
+    }
+    let sig = h.finish();
+    CHILD_SIGS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.0 != gen {
+            *c = (gen, HashMap::new());
+        }
+        c.1.insert(at, sig);
+    });
+    sig
+}
+
+/// What a rule that reads siblings, or the children of an element, can see of `node`: its
+/// siblings and its own children, with their attributes.
+pub(crate) fn neighbourhood(node: &Rc<Node>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    node.parent().map(|p| children_sig(&p)).hash(&mut h);
+    children_sig(node).hash(&mut h);
+    h.finish()
+}
+
+/// A new document: the fold cache's entries (and the sibling signatures) belong to the old one.
+pub(crate) fn clear_custom() {
+    CUSTOM.with(|m| *m.borrow_mut() = CustomMemo::default());
+    CHILD_SIGS.with(|c| *c.borrow_mut() = (0, HashMap::new()));
+    STATE.with(|s| *s.borrow_mut() = (None, 0));
+}
+
+/// A number no other set of paint rules on this thread has.
+pub(crate) fn next_rules_id() -> u64 {
+    RULES_IDS.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    })
+}
+
+/// The stamp of `node`'s kept fold, if it has one.
+pub(crate) fn custom_stamp(node: &Rc<Node>) -> Option<u64> {
+    CUSTOM.with(|m| {
+        let m = m.borrow();
+        let e = m.entries.get(&(Rc::as_ptr(node) as usize))?;
+        std::ptr::eq(e.node.as_ptr(), Rc::as_ptr(node)).then_some(e.stamp)
+    })
+}
+
+/// The kept fold of `node` if it is still the one `attrs`, `rules` and `parent` would give.
+pub(crate) fn custom_kept(
+    node: &Rc<Node>,
+    attrs: &AttrMap,
+    rules: u64,
+    reading: &[Reading],
+    sig: u64,
+    parent: u64,
+) -> Option<(u64, Arc<CustomProperties>)> {
+    CUSTOM.with(|m| {
+        let m = m.borrow();
+        let e = m.entries.get(&(Rc::as_ptr(node) as usize))?;
+        let same = std::ptr::eq(e.node.as_ptr(), Rc::as_ptr(node))
+            && e.rules == rules
+            && e.parent == parent
+            && e.reading == reading
+            && e.sig == sig
+            && e.attrs == *attrs;
+        same.then(|| (e.stamp, e.result.clone()))
+    })
+}
+
+/// Keep `result` as `node`'s fold; the new stamp.
+pub(crate) fn custom_keep(
+    node: &Rc<Node>,
+    attrs: &AttrMap,
+    rules: u64,
+    reading: Vec<Reading>,
+    sig: u64,
+    parent: u64,
+    result: Arc<CustomProperties>,
+) -> u64 {
+    CUSTOM.with(|m| {
+        let mut m = m.borrow_mut();
+        m.next += 1;
+        let stamp = m.next;
+        if m.entries.len() >= m.sweep_at.max(SWEEP_FLOOR) {
+            m.entries.retain(|_, e| e.node.strong_count() > 0);
+            m.sweep_at = m.entries.len() * 2;
+            #[cfg(test)]
+            PRUNES.with(|p| p.set(p.get() + 1));
+        }
+        m.entries.insert(
+            Rc::as_ptr(node) as usize,
+            CustomEntry { node: Rc::downgrade(node), attrs: attrs.clone(), rules, reading, sig, parent, stamp, result },
+        );
+        stamp
+    })
+}
 
 pub(crate) type PaintMap = HashMap<usize, SvgPaintStyle>;
 

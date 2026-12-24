@@ -1,0 +1,161 @@
+{
+ "chrome": "Chrome/148.0.7778.216",
+ "page": "<!doctype html><html><head><title>t</title></head><body><p id=a>x</p><p name=n>y</p></body></html>",
+ "cases": [
+  {
+   "name": "typeofAll",
+   "src": "typeof document.all",
+   "value": "undefined"
+  },
+  {
+   "name": "falsy",
+   "src": "String(!document.all)",
+   "value": "true"
+  },
+  {
+   "name": "eqUndefined",
+   "src": "String(document.all === undefined)",
+   "value": "false"
+  },
+  {
+   "name": "looseNull",
+   "src": "String(document.all == null)",
+   "value": "true"
+  },
+  {
+   "name": "looseUndef",
+   "src": "String(document.all == undefined)",
+   "value": "true"
+  },
+  {
+   "name": "strictNull",
+   "src": "String(document.all === null)",
+   "value": "false"
+  },
+  {
+   "name": "sameObject",
+   "src": "String(document.all === document.all)",
+   "value": "true"
+  },
+  {
+   "name": "length",
+   "src": "String(document.all.length)",
+   "value": "6"
+  },
+  {
+   "name": "item0",
+   "src": "document.all.item(0).tagName",
+   "value": "HTML"
+  },
+  {
+   "name": "namedItem",
+   "src": "document.all.namedItem('a').id",
+   "value": "a"
+  },
+  {
+   "name": "tag",
+   "src": "Object.prototype.toString.call(document.all)",
+   "value": "[object HTMLAllCollection]"
+  },
+  {
+   "name": "ctorName",
+   "src": "document.all.constructor.name",
+   "value": "HTMLAllCollection"
+  },
+  {
+   "name": "hasProto",
+   "src": "String(Object.getPrototypeOf(document.all) === HTMLAllCollection.prototype)",
+   "value": "true"
+  },
+  {
+   "name": "viaIf",
+   "src": "document.all ? 'truthy' : 'falsy'",
+   "value": "falsy"
+  },
+  {
+   "name": "orFallback",
+   "src": "String(undefined || document.all === undefined)",
+   "value": "false"
+  },
+  {
+   "name": "resinShape",
+   "src": "String((function(d){return d||d===document.all})(undefined))",
+   "value": "false"
+  },
+  {
+   "name": "nullish",
+   "src": "String(document.all ?? 'fb')",
+   "value": "[object HTMLAllCollection]"
+  },
+  {
+   "name": "qMark",
+   "src": "String(document.all?.length)",
+   "value": "6"
+  },
+  {
+   "name": "iter",
+   "src": "String([...document.all].length)",
+   "value": "6"
+  },
+  {
+   "name": "live",
+   "src": "(function(){var n=document.all.length; document.body.appendChild(document.createElement('i')); return String(document.all.length-n)})()",
+   "value": "1"
+  },
+  {
+   "name": "inOp",
+   "src": "String('length' in document.all)",
+   "value": "true"
+  },
+  {
+   "name": "hasOwnAll",
+   "src": "String(Object.getOwnPropertyNames(Document.prototype).includes('all'))",
+   "value": "true"
+  },
+  {
+   "name": "allDesc",
+   "src": "(function(){var d=Object.getOwnPropertyDescriptor(Document.prototype,'all'); return String(typeof d.get)+String(d.set)+String(d.enumerable)})()",
+   "value": "functionundefinedtrue"
+  },
+  {
+   "name": "index",
+   "src": "document.all[0].tagName",
+   "value": "HTML"
+  },
+  {
+   "name": "byNameProp",
+   "src": "document.all.a.id",
+   "value": "a"
+  },
+  {
+   "name": "call0",
+   "src": "document.all(0).tagName",
+   "value": "HTML"
+  },
+  {
+   "name": "callStr",
+   "src": "document.all('a').id",
+   "value": "a"
+  },
+  {
+   "name": "htmlAllCtor",
+   "src": "typeof HTMLAllCollection",
+   "value": "function"
+  },
+  {
+   "name": "illegalNew",
+   "src": "(function(){try{new HTMLAllCollection()}catch(e){return e.name}})()",
+   "value": "TypeError"
+  },
+  {
+   "name": "jsonStr",
+   "src": "String(JSON.stringify(document.all))",
+   "value": "undefined"
+  },
+  {
+   "name": "strOf",
+   "src": "String(document.all)",
+   "value": "[object HTMLAllCollection]"
+  }
+ ]
+}

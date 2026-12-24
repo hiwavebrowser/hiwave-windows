@@ -285,6 +285,24 @@
             throw typeError("Failed to construct 'Request': Failed to parse URL from " + String(input));
         }
     }
+    var REFERRER_POLICIES = ['', 'no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin', 'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'];
+    function isReferrerPolicy(value) {
+        for (var i = 0; i < REFERRER_POLICIES.length; i++) if (REFERRER_POLICIES[i] === value) return true;
+        return false;
+    }
+    // RequestInit.referrer (Fetch §5.4): '' is none; a URL of the page's own origin stays;
+    // `about:client` and any other origin's URL are the page (Chrome 148). The engine applies it.
+    function resolveReferrer(value) {
+        if (value === '') return '';
+        var u;
+        try {
+            u = new g.URL(value, g.document && g.document.baseURI ? g.document.baseURI : g.location.href);
+        } catch (_) {
+            throw typeError("Failed to construct 'Request': Referrer '" + value + "' is not a valid URL.");
+        }
+        if (u.href === 'about:client') return 'about:client';
+        return u.origin === new g.URL(g.location.href).origin ? u.href : 'about:client';
+    }
     function Request(input, init) {
         if (!(this instanceof Request)) throw typeError("Failed to construct 'Request': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
         if (arguments.length < 1) throw typeError("Failed to construct 'Request': 1 argument required, but only 0 present.");
@@ -317,7 +335,13 @@
             if (!REDIRECTS[init.redirect]) throw typeError("Failed to construct 'Request': The provided value '" + init.redirect + "' is not a valid enum value of type RequestRedirect.");
             s.redirect = init.redirect;
         }
-        ['cache', 'referrer', 'referrerPolicy', 'integrity'].forEach(function (k) { if (init[k] !== undefined) s[k] = String(init[k]); });
+        ['cache', 'integrity'].forEach(function (k) { if (init[k] !== undefined) s[k] = String(init[k]); });
+        if (init.referrer !== undefined) s.referrer = resolveReferrer(String(init.referrer));
+        if (init.referrerPolicy !== undefined) {
+            var policy = String(init.referrerPolicy);
+            if (!isReferrerPolicy(policy)) throw typeError("Failed to construct 'Request': The provided value '" + policy + "' is not a valid enum value of type ReferrerPolicy.");
+            s.referrerPolicy = policy;
+        }
         if (init.keepalive !== undefined) s.keepalive = !!init.keepalive;
         if (init.signal !== undefined) {
             if (init.signal !== null && !(g.AbortSignal && init.signal instanceof g.AbortSignal)) throw typeError("Failed to construct 'Request': member signal is not of type AbortSignal.");
@@ -534,7 +558,8 @@
                 id = net.request({
                     method: s.method, url: s.url, headers: headers,
                     body_b64: body.bytes && body.bytes.length ? U.toBase64(body.bytes) : (body.bytes ? '' : null),
-                    mode: s.mode, credentials: s.credentials, redirect: s.redirect, destination: 'fetch'
+                    mode: s.mode, credentials: s.credentials, redirect: s.redirect, destination: 'fetch',
+                    referrer: s.referrer, referrer_policy: s.referrerPolicy
                 }, function (r) {
                     if (settled) return;
                     done();

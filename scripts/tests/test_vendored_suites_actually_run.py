@@ -75,9 +75,11 @@ def test_the_lane_is_blocking_and_reports():
     assert "DID NOT RUN" in run and "^test result:" in run, "the did-not-run guard is missing"
 
 
-def test_the_lane_is_not_skipped_on_pull_requests():
+def test_the_lane_condition_is_the_tip_report_rule():
     cond = str(_lane().get("if", "")).strip()
-    allowed = "github.event_name != 'pull_request' || startsWith(github.head_ref, 'batch/')"
+    # TIP-REPORT (review/gate redesign, 2026-12-21): batches ended; the lane runs on develop's tip, master/main,
+    # the schedule and dispatch, never on a PR.
+    allowed = "github.event_name != 'pull_request'"
     assert cond in ("", allowed), f"lane condition changed from the batch-level rule (if: {cond})"
 
 

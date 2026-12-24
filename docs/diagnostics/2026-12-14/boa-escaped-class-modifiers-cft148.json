@@ -1,0 +1,18 @@
+{
+  "get_as_field_name": "get",
+  "get_field_asi_before_method": "get|function",
+  "get_field_initialiser": "1",
+  "set_field_then_name_same_line": "SyntaxError",
+  "set_as_static_field": "set",
+  "static_get_then_method_same_line": "SyntaxError",
+  "async_as_field_name": "async",
+  "async_field_asi_before_method": "async|function",
+  "async_then_method_same_line": "SyntaxError",
+  "static_as_field_name": "static",
+  "static_then_name_same_line": "SyntaxError",
+  "plain_keywords_still_work": "1,2,function",
+  "static_field_asi_before_method": "static|static|function",
+  "get_field_before_generator": "get|function",
+  "set_field_before_generator": "set|function",
+  "get_then_generator_same_line": "SyntaxError"
+}

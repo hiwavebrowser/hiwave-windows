@@ -154,7 +154,7 @@ fn a_static_binding_script_is_installed_not_evaluated() {
 
 /// The cost of one realm build after the first (what a frame or a spare
 /// pays), median of 30, printed. Measurement only: run in release with
-/// `--ignored --nocapture`, with and without `HIWAVE_BINDINGS_PARSE_ONCE=0`.
+/// `--ignored --nocapture`.
 #[test]
 #[ignore]
 fn realm_build_cost() {
@@ -169,12 +169,11 @@ fn realm_build_cost() {
     }
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     println!(
-        "REALM_BUILD median={:.2} ms min={:.2} max={:.2} (n={}) parse_once={}",
+        "REALM_BUILD median={:.2} ms min={:.2} max={:.2} (n={})",
         times[times.len() / 2],
         times[0],
         times[times.len() - 1],
-        times.len(),
-        std::env::var("HIWAVE_BINDINGS_PARSE_ONCE").ok().as_deref() != Some("0")
+        times.len()
     );
     parent.drop_child(warm);
 }

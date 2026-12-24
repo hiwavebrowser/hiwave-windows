@@ -15,7 +15,7 @@ use crate::{
         expression::{AssignmentExpression, Expression},
         statement::{
             Statement,
-            declaration::{LexicalDeclaration, allowed_token_after_let},
+            declaration::{LexicalDeclaration, allowed_token_after_let, using_starts_declaration},
             variable::VariableDeclarationList,
         },
     },
@@ -131,6 +131,28 @@ where
                     .parse(cursor, interner)?
                     .into(),
             ),
+            // HIWAVE PATCH (using-runtime): `for (using x = ...)` is a declaration only
+            // when the next token is a BindingIdentifier on the same line. `for (using of`
+            // stays an identifier unless `of` is the binding name of a classic for head.
+            // `await using` in a for head stays a SyntaxError until async disposal exists.
+            TokenKind::Keyword((Keyword::Using, false))
+                if using_for_head_is_declaration(cursor, interner)? =>
+            {
+                Some(
+                    LexicalDeclaration::new(false, self.allow_yield, self.allow_await, true)
+                        .parse(cursor, interner)?
+                        .into(),
+                )
+            }
+            TokenKind::Keyword((Keyword::Await, false))
+                if self.allow_await.0
+                    && await_using_for_head_is_declaration(cursor, interner)? =>
+            {
+                return Err(Error::lex(LexError::Syntax(
+                    "await using declarations are not allowed in a for-loop head".into(),
+                    cursor.peek(0, interner).or_abrupt()?.span().start(),
+                )));
+            }
             TokenKind::Keyword((Keyword::Async, false)) if !r#await => {
                 if matches!(
                     cursor.peek(1, interner).or_abrupt()?.kind(),
@@ -221,7 +243,10 @@ where
                 // Checks are only applicable to lexical bindings.
                 if matches!(
                     &init,
-                    IterableLoopInitializer::Const(_) | IterableLoopInitializer::Let(_)
+                    IterableLoopInitializer::Const(_)
+                        | IterableLoopInitializer::Let(_)
+                        | IterableLoopInitializer::Using(_)
+                        | IterableLoopInitializer::AwaitUsing(_)
                 ) {
                     // It is a Syntax Error if the BoundNames of ForDeclaration contains "let".
                     // It is a Syntax Error if any element of the BoundNames of ForDeclaration also occurs in the VarDeclaredNames of Statement.
@@ -258,17 +283,42 @@ where
             (init, _) => init,
         };
 
-        if let Some(ForLoopInitializer::Lexical(initializer)) = &init
-            && let ast::declaration::LexicalDeclaration::Const(list) = initializer.declaration()
-        {
-            for decl in list.as_ref() {
-                if decl.init().is_none() {
-                    return Err(Error::general(
-                        "Expected initializer for const declaration",
-                        position,
-                    ));
+        // HIWAVE PATCH (using-runtime): IsConstantDeclaration is true for const, using,
+        // and await using, so a classic for head requires an initializer on each binding.
+        if let Some(ForLoopInitializer::Lexical(initializer)) = &init {
+            let declaration = initializer.declaration();
+            let needs_initializer = matches!(
+                declaration,
+                ast::declaration::LexicalDeclaration::Const(_)
+                    | ast::declaration::LexicalDeclaration::Using(_)
+                    | ast::declaration::LexicalDeclaration::AwaitUsing(_)
+            );
+            if needs_initializer {
+                for decl in declaration.variable_list().as_ref() {
+                    if decl.init().is_none() {
+                        let message = match declaration {
+                            ast::declaration::LexicalDeclaration::Const(_) => {
+                                "Expected initializer for const declaration"
+                            }
+                            _ => "Expected initializer for using declaration",
+                        };
+                        return Err(Error::general(message, position));
+                    }
                 }
             }
+        }
+
+        // HIWAVE PATCH (using-runtime): reject `await using` in a classic for head.
+        if let Some(ForLoopInitializer::Lexical(initializer)) = &init
+            && matches!(
+                initializer.declaration(),
+                ast::declaration::LexicalDeclaration::AwaitUsing(_)
+            )
+        {
+            return Err(Error::lex(LexError::Syntax(
+                "await using declarations are not allowed in a for-loop head".into(),
+                position,
+            )));
         }
 
         cursor.expect(Punctuator::Semicolon, "for statement", interner)?;
@@ -386,14 +436,40 @@ fn initializer_to_iterable_loop_initializer(
                         position,
                     )));
                     }
+                    // HIWAVE PATCH (using-runtime): `using` is a for-of head, not a for-in head.
+                    // `await using` stays rejected in every for head until async disposal exists.
+                    if matches!(
+                        initializer.declaration(),
+                        ast::declaration::LexicalDeclaration::AwaitUsing(_)
+                    ) {
+                        return Err(Error::lex(LexError::Syntax(
+                            "await using declarations are not allowed in a for-loop head".into(),
+                            position,
+                        )));
+                    }
+                    if in_loop
+                        && matches!(
+                            initializer.declaration(),
+                            ast::declaration::LexicalDeclaration::Using(_)
+                        )
+                    {
+                        return Err(Error::lex(LexError::Syntax(
+                            "using declarations are not allowed in a for-in loop".into(),
+                            position,
+                        )));
+                    }
                     Ok(match initializer.declaration() {
                         ast::declaration::LexicalDeclaration::Const(_) => {
                             IterableLoopInitializer::Const(decl.binding().clone())
                         }
-                        ast::declaration::LexicalDeclaration::Let(_)
-                        | ast::declaration::LexicalDeclaration::Using(_)
-                        | ast::declaration::LexicalDeclaration::AwaitUsing(_) => {
+                        ast::declaration::LexicalDeclaration::Let(_) => {
                             IterableLoopInitializer::Let(decl.binding().clone())
+                        }
+                        ast::declaration::LexicalDeclaration::Using(_) => {
+                            IterableLoopInitializer::Using(decl.binding().clone())
+                        }
+                        ast::declaration::LexicalDeclaration::AwaitUsing(_) => {
+                            IterableLoopInitializer::AwaitUsing(decl.binding().clone())
                         }
                     })
                 }
@@ -435,4 +511,102 @@ fn initializer_to_iterable_loop_initializer(
             ))),
         },
     }
+}
+
+/// Whether `using` in a for head starts a declaration.
+///
+/// HIWAVE PATCH (using-runtime): `for (using of iterable)` keeps `using`
+/// as an identifier. `for (using of = value; ; )` is a classic for loop whose
+/// binding name is `of`.
+fn using_for_head_is_declaration<R>(
+    cursor: &mut Cursor<R>,
+    interner: &mut Interner,
+) -> ParseResult<bool>
+where
+    R: ReadChar,
+{
+    if !using_starts_declaration(cursor, interner)? {
+        return Ok(false);
+    }
+    // `cursor.peek` skips line terminators, and `using_starts_declaration`
+    // has already ruled out a line terminator after `using`. The token after
+    // `using` is therefore peek(1), and the token after that is peek(2).
+    if !matches!(
+        cursor.peek(1, interner)?.map(|token| token.kind()),
+        Some(TokenKind::Keyword((Keyword::Of, false)))
+    ) {
+        return Ok(true);
+    }
+    Ok(matches!(
+        cursor.peek(2, interner)?.map(|token| token.kind()),
+        Some(TokenKind::Punctuator(
+            Punctuator::Assign | Punctuator::Comma
+        ))
+    ))
+}
+
+/// Whether `await using` in a for head starts an await-using declaration.
+///
+/// HIWAVE PATCH (using-runtime): `[no LineTerminator here]` between `await`
+/// and `using`, then the same binding lookahead as `using`. Expression forms
+/// such as `for (await using; false; )` stay identifiers.
+fn await_using_for_head_is_declaration<R>(
+    cursor: &mut Cursor<R>,
+    interner: &mut Interner,
+) -> ParseResult<bool>
+where
+    R: ReadChar,
+{
+    let skip_using = if cursor
+        .peek_is_line_terminator(0, interner)?
+        .unwrap_or(false)
+    {
+        2
+    } else {
+        1
+    };
+    if cursor
+        .peek_is_line_terminator(skip_using, interner)?
+        .unwrap_or(true)
+    {
+        return Ok(false);
+    }
+    if !matches!(
+        cursor
+            .peek_no_skip_line_term(skip_using, interner)?
+            .map(|token| token.kind()),
+        Some(TokenKind::Keyword((Keyword::Using, false)))
+    ) {
+        return Ok(false);
+    }
+    let skip_after_using = skip_using + 1;
+    if cursor
+        .peek_is_line_terminator(skip_after_using, interner)?
+        .unwrap_or(true)
+    {
+        return Ok(false);
+    }
+    let after_using = cursor.peek_no_skip_line_term(skip_after_using, interner)?;
+    let starts_binding = match after_using.map(|token| token.kind()) {
+        Some(TokenKind::IdentifierName(_)) => true,
+        Some(TokenKind::Keyword((kw, _))) => !kw.to_sym().is_reserved_identifier(),
+        _ => false,
+    };
+    if !starts_binding {
+        return Ok(false);
+    }
+    if !matches!(
+        after_using.map(|token| token.kind()),
+        Some(TokenKind::Keyword((Keyword::Of, false)))
+    ) {
+        return Ok(true);
+    }
+    Ok(matches!(
+        cursor
+            .peek_no_skip_line_term(skip_after_using + 1, interner)?
+            .map(|token| token.kind()),
+        Some(TokenKind::Punctuator(
+            Punctuator::Assign | Punctuator::Comma
+        ))
+    ))
 }

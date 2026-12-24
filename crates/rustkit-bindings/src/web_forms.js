@@ -243,7 +243,9 @@
         if (!sel.multiple) {
             var last = v.lastIndexOf(true);
             v = v.map(function (s, i) { return i === last; });
-            if (last < 0 && (settle || !opts.some(function (o) { return picked.has(o); }))) {
+            // Only a drop-down (display size 1) picks one by default; a list box with none selected shows none.
+            var listBox = parseInt(sel.getAttribute('size'), 10) > 1;
+            if (last < 0 && !listBox && (settle || !opts.some(function (o) { return picked.has(o); }))) {
                 var first = opts.findIndex(function (o) { return !o.disabled; });
                 if (first >= 0) v[first] = true;
             }
@@ -416,9 +418,11 @@
     // Statically validate constraints: every invalid control gets its
     // `invalid` event, so no short-circuit.
     function validate(form) {
-        return listedOf(form).reduce(function (ok, el) {
+        var ok = listedOf(form).reduce(function (ok, el) {
             return (typeof el.checkValidity === 'function' ? el.checkValidity() : true) && ok;
         }, true);
+        // Form-associated custom elements are listed too (web_components.js).
+        return (__rk.customForm ? __rk.customForm.checkValidity(form) : true) && ok;
     }
     Form.checkValidity = function () { return validate(this); };
     Form.reportValidity = Form.checkValidity;

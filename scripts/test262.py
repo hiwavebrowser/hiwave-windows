@@ -50,6 +50,8 @@ MAX_JOBS = 8
 DEFAULT_MEM_MB = 3072
 DEFAULT_TOTAL_MEM_MB = 24576
 WATCH_SECONDS = 0.25
+# Seconds past a test's own timeout (twice over) that the runner may print nothing before it is stopped.
+STALL_GRACE_S = 15.0
 # Statuses that took the engine down. Recorded locally, folded into FAIL in the committed file.
 DOWN = ("PANIC", "CRASH")
 
@@ -177,9 +179,12 @@ def address_space_cap(mem_mb):
     return apply
 
 
-def run_capped(argv, mem_mb, deadline_s):
-    """Runs `argv` with its output in a file, stopping it when its resident size passes `mem_mb` or
-    when `deadline_s` passes. Returns (stdout text, exit code, why it was stopped or None)."""
+def run_capped(argv, mem_mb, deadline_s, stall_s=None):
+    """Runs `argv` with its output in a file, stopping it when its resident size passes `mem_mb`, when
+    `deadline_s` passes, or when it prints nothing for `stall_s` (a test the engine can neither finish nor
+    interrupt: the runner prints START before each test, so silence is a hang). The chunk deadline alone
+    scales with the number of tests and let one hang stall a gate stage for hours.
+    Returns (stdout text, exit code, why it was stopped or None)."""
     with tempfile.TemporaryFile() as out:
         # preexec_fn exists on POSIX only (Windows refuses it); the watchdog below holds the cap
         # everywhere, and RLIMIT_AS is applied only where the kernel enforces it (Linux) anyway.
@@ -187,6 +192,7 @@ def run_capped(argv, mem_mb, deadline_s):
         proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.DEVNULL, preexec_fn=preexec)
         stopped = None
         began = time.monotonic()
+        seen, moved = -1, began
         while True:
             try:
                 proc.wait(timeout=WATCH_SECONDS)
@@ -198,6 +204,13 @@ def run_capped(argv, mem_mb, deadline_s):
                 stopped = "memory"
             elif time.monotonic() - began > deadline_s:
                 stopped = "time"
+            elif stall_s is not None:
+                size = os.fstat(out.fileno()).st_size
+                now = time.monotonic()
+                if size != seen:
+                    seen, moved = size, now
+                elif now - moved > stall_s:
+                    stopped = "stall"
             if stopped:
                 proc.kill()
                 proc.wait()
@@ -229,6 +242,8 @@ def run_chunk(binary, files, timeout_ms, mem_mb, suite=None):
                 runner_argv(binary) + ["--root", str(suite), "--list", list_path, "--timeout-ms", str(timeout_ms)],
                 mem_mb,
                 deadline,
+                # One test runs for at most its timeout; the interrupt stops it within a few turns.
+                stall_s=2 * timeout_ms / 1000.0 + STALL_GRACE_S,
             )
         finally:
             os.unlink(list_path)

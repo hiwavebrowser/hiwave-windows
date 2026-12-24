@@ -1,5 +1,5 @@
 use boa_ast::{
-    declaration::Binding,
+    declaration::{Binding, LexicalDeclaration},
     operations::bound_names,
     scope::BindingLocatorError,
     statement::{
@@ -24,6 +24,8 @@ impl ByteCompiler<'_> {
         let mut let_binding_indices = None;
         let mut outer_scope_local = None;
         let mut outer_scope = None;
+        // HIWAVE PATCH (using-runtime)
+        let mut using_init = false;
 
         if let Some(init) = for_loop.init() {
             match init {
@@ -62,12 +64,19 @@ impl ByteCompiler<'_> {
                         }
                         let_binding_indices = Some((indices, scope_index));
                     }
+                    if matches!(decl.declaration(), LexicalDeclaration::Using(_)) {
+                        using_init = true;
+                        self.push_dispose_scope();
+                    }
                     self.compile_lexical_decl(decl.declaration());
                 }
             }
         }
 
         self.push_empty_loop_jump_control(use_expr);
+        // HIWAVE PATCH (using-runtime): the head `using` stack stays open across the loop.
+        // Break and continue jump to the code after `pop_loop_control_info`, which still
+        // runs `pop_dispose_scope`, so the jump record must not dispose that stack.
 
         // Hoist loop-invariant constants from the condition (e.g. `10` in `i < 10`)
         // so the value is loaded into a register once, not on every iteration.
@@ -150,6 +159,9 @@ impl ByteCompiler<'_> {
         if let Some(outer_scope_local) = outer_scope_local {
             self.lexical_scope = outer_scope_local;
         }
+        if using_init {
+            self.pop_dispose_scope();
+        }
         self.pop_declarative_scope(outer_scope);
     }
 
@@ -227,7 +239,9 @@ impl ByteCompiler<'_> {
                     }
                 },
                 IterableLoopInitializer::Let(declaration)
-                | IterableLoopInitializer::Const(declaration) => match declaration {
+                | IterableLoopInitializer::Const(declaration)
+                | IterableLoopInitializer::Using(declaration)
+                | IterableLoopInitializer::AwaitUsing(declaration) => match declaration {
                     Binding::Identifier(ident) => {
                         let ident = ident.to_js_string(self.interner());
                         self.emit_binding(BindingOpcode::InitLexical, ident, &value);
@@ -309,6 +323,11 @@ impl ByteCompiler<'_> {
         self.register_allocator.dealloc(done_reg);
 
         let outer_scope = self.push_declarative_scope(for_of_loop.scope());
+        // HIWAVE PATCH (using-runtime): each `for (using x of ...)` iteration disposes `x`.
+        // The body handler is pushed before that stack, so a throw in the body disposes
+        // the iteration with the pending completion. The normal-path dispose sits after
+        // the handler, so a disposer throw does not re-enter it and pop the stack twice.
+        let using_of = matches!(for_of_loop.initializer(), IterableLoopInitializer::Using(_));
 
         // For let/const with a local identifier binding, emit iterator_value
         // directly into the binding's persistent register to avoid a Move.
@@ -381,6 +400,26 @@ impl ByteCompiler<'_> {
                         );
                     }
                 },
+                IterableLoopInitializer::Using(declaration)
+                | IterableLoopInitializer::AwaitUsing(declaration) => {
+                    if matches!(for_of_loop.initializer(), IterableLoopInitializer::Using(_)) {
+                        self.push_dispose_scope();
+                        self.bytecode.emit_add_disposable_resource(value.variable());
+                    }
+                    match declaration {
+                        Binding::Identifier(ident) => {
+                            let ident = ident.to_js_string(self.interner());
+                            self.emit_binding(BindingOpcode::InitLexical, ident, &value);
+                        }
+                        Binding::Pattern(pattern) => {
+                            self.compile_declaration_pattern(
+                                pattern,
+                                BindingOpcode::InitLexical,
+                                &value,
+                            );
+                        }
+                    }
+                }
                 IterableLoopInitializer::Pattern(pattern) => {
                     self.compile_declaration_pattern(pattern, BindingOpcode::SetName, &value);
                 }
@@ -407,6 +446,22 @@ impl ByteCompiler<'_> {
             self.bytecode.emit_throw(error.variable());
             self.register_allocator.dealloc(error);
             self.patch_jump(exit);
+        }
+
+        if using_of {
+            let dispose_handler = self.push_handler();
+            self.pop_dispose_scope();
+            let disposed = self.jump();
+            self.patch_handler(dispose_handler);
+
+            let error = self.register_allocator.alloc();
+            self.bytecode.emit_exception(error.variable());
+            let close_handler = self.push_handler();
+            self.iterator_close(for_of_loop.r#await());
+            self.patch_handler(close_handler);
+            self.bytecode.emit_throw(error.variable());
+            self.register_allocator.dealloc(error);
+            self.patch_jump(disposed);
         }
 
         self.pop_declarative_scope(outer_scope);

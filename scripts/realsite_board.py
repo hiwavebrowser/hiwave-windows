@@ -85,7 +85,7 @@ BLANK_MIN_FRACTION = 0.02
 # the floor in Chrome too (coordinator, 2026-12-07).
 BLANK_CHROME_RATIO = 0.5
 READABLE_MIN = 0.80
-# Pete 2026-11-06: "raise the real site board to 20% looks right for now"
+# owner 2026-11-06: "raise the real site board to 20% looks right for now"
 # (was 15 % since T1). docs/GATES.md lists every gate.
 LOOKS_RIGHT_MAX = 20.0
 CHROME_SETTLE_MS = 5000
@@ -104,14 +104,153 @@ def words(text):
     return {w.casefold() for w in WORD_RE.findall(text or "")}
 
 
-def run_json(cmd, timeout, env=None):
-    """Run a command that prints one JSON object on its last stdout line."""
+# How long a timed-out command gets after SIGTERM before SIGKILL: Playwright's node closes its browsers on SIGTERM.
+ORACLE_TERM_GRACE_S = 10
+
+
+def _ps_table():
+    """{pid: (ppid, start time)} for every process, from one ps call, or None (with a stderr line) when ps fails.
+    The start time is ps's lstart text: a pid is the same process only while its start time is unchanged."""
     try:
-        p = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, env=env, cwd=REPO, encoding="utf-8"
-        )
+        r = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart="], capture_output=True, text=True, timeout=10, encoding="utf-8")
+    except (OSError, subprocess.SubprocessError) as e:
+        print("realsite_board: ps failed (%s); a timed-out command's reap reaches only the command itself" % e,
+              file=sys.stderr)
+        return None
+    table = {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2].strip())
+    if not table:
+        print("realsite_board: ps listed no processes (rc %s); a timed-out command's reap reaches only the command"
+              " itself" % r.returncode, file=sys.stderr)
+        return None
+    return table
+
+
+def _descendants(roots, table):
+    """{pid: start time} of every process below the pids in `roots` (children, grandchildren, ...) in `table`.
+    Playwright starts Chrome in its own process group, so a process-group kill does not reach it; its pid does."""
+    kids = {}
+    for pid, (ppid, _) in table.items():
+        kids.setdefault(ppid, []).append(pid)
+    found, stack = {}, list(roots)
+    while stack:
+        for c in kids.get(stack.pop(), []):
+            if c not in found:
+                found[c] = table[c][1]
+                stack.append(c)
+    return found
+
+
+def _kill_if_same(procs, sig, table=None):
+    """Send `sig` to each {pid: start time} whose pid still has that start time (it is still that process), and
+    return the ones signalled. Start times come from ps's lstart, which has 1 s resolution: a pid reused within the
+    same second it was recorded would match, which needs the pid space to wrap inside a second."""
+    table = _ps_table() if table is None else table
+    sent = {}
+    if table is None:
+        return sent
+    for pid, started in procs.items():
+        if pid in table and table[pid][1] == started:
+            try:
+                os.kill(pid, sig)
+                sent[pid] = started
+            except OSError:
+                pass
+    return sent
+
+
+def _reap(p, grace_s=None):
+    """Stop a timed-out command and everything it started. subprocess.run's own timeout sends SIGKILL to the command
+    alone, which left Chrome running with parent pid 1 (batch 257 RS-PAIR).
+      1. Record the command's descendants (pid and start time), then SIGTERM the command: the oracle's node closes
+         its browser on SIGTERM. SIGKILL it after the grace period.
+      2. Stop (SIGSTOP) every recorded descendant that is still the same process, so none can start another, then
+         read the process table again and add the descendants of the recorded ones (a helper started during the
+         grace window); repeat until nothing new turns up (R2 6420485748).
+      3. SIGKILL every recorded process that still has its recorded start time in the last process table read; a pid
+         reused since is left alone. A stopped process cannot exit, so its pid cannot be reused: if ps fails after
+         the pause, the last good table still identifies what was paused (R2 6421225218).
+    Whatever happens between the pause and the kill (an exception included), every paused process is SIGKILLed on
+    the way out, or sent SIGCONT if the kill is refused, so nothing is left stopped.
+    Start times are ps's lstart, with 1 s resolution (see _kill_if_same)."""
+    paused, done, tree, last = {}, False, {}, None
+    try:
+        table = last = _ps_table()
+        tree = _descendants([p.pid], table) if table else {}
+        p.terminate()
+        try:
+            p.wait(timeout=ORACLE_TERM_GRACE_S if grace_s is None else grace_s)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        stop = getattr(signal, "SIGSTOP", None)
+        for _ in range(20):
+            if not tree:
+                break
+            fresh = _ps_table()
+            if fresh is None:
+                break
+            last = fresh
+            if stop is not None:
+                paused.update(_kill_if_same(tree, stop, last))
+                last = _ps_table() or last
+            more = {k: v for k, v in _descendants(list(tree), last).items() if k not in tree}
+            if not more:
+                break
+            tree.update(more)
+        # If ps failed from the first re-read on, `last` is still the table the start times were read from, so this
+        # identity check always passes: those processes were not paused, and one could have exited in the grace
+        # window and its pid been reused (the pid-wrap case again, and only when ps also fails; R2 6421257331).
+        if tree and last:
+            _kill_if_same(tree, getattr(signal, "SIGKILL", signal.SIGTERM), last)
+        done = True
+    finally:
+        if not done:
+            # an interrupt before SIGTERM (at the very first ps call): stop the command itself (R2 6421945448)
+            try:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=5)
+            except Exception:
+                pass
+            # an interrupt before the first pause: the recorded tree (Chrome) is still running (R2 6421257331)
+            if tree and last:
+                try:
+                    _kill_if_same(tree, getattr(signal, "SIGKILL", signal.SIGTERM), last)
+                except Exception:
+                    pass
+            for pid in paused:
+                try:
+                    os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                except OSError:
+                    try:
+                        os.kill(pid, getattr(signal, "SIGCONT", signal.SIGTERM))
+                    except OSError:
+                        pass
+        # wait, not communicate: a descendant that inherited the pipes would hold them open until it exits
+        for f in (p.stdout, p.stderr):
+            if f is not None:
+                f.close()
+
+
+def run_json(cmd, timeout, env=None):
+    """Run a command that prints one JSON object on its last stdout line. On timeout the command and every process
+    it started are stopped (see _reap)."""
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=REPO, encoding="utf-8"
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        _reap(proc)
         return None, "killed after %ds" % timeout, None
+    except BaseException:
+        _reap(proc, grace_s=2)
+        raise
+    p = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     lines = [l for l in p.stdout.splitlines() if l.strip().startswith("{")]
     if not lines:
         tail = (p.stderr or p.stdout).strip().splitlines()[-3:]

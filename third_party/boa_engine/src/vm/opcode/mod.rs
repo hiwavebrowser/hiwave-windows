@@ -33,6 +33,7 @@ mod control_flow;
 mod copy;
 mod define;
 mod delete;
+mod dispose;
 mod environment;
 mod function;
 mod generator;
@@ -71,6 +72,8 @@ pub(crate) use copy::*;
 pub(crate) use define::*;
 #[doc(inline)]
 pub(crate) use delete::*;
+#[doc(inline)]
+pub(crate) use dispose::*;
 #[doc(inline)]
 pub(crate) use environment::*;
 #[doc(inline)]
@@ -2163,12 +2166,15 @@ generate_opcodes! {
     ///   - Input: values
     ///   - Output: dst
     StoreObjectLiteral { dst: RegisterOperand, site: IndexOperand, values: ThinVec<RegisterOperand> },
-    /// Reserved [`Opcode`].
-    Reserved2 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved3 => Reserved,
-    /// Reserved [`Opcode`].
-    Reserved4 => Reserved,
+    /// HIWAVE PATCH (using-runtime): open a disposal stack for `using` declarations.
+    PushDisposeScope,
+    /// HIWAVE PATCH (using-runtime): add the value in `src` to the current disposal stack.
+    ///
+    /// - Registers:
+    ///   - Input: src
+    AddDisposableResource { src: RegisterOperand },
+    /// HIWAVE PATCH (using-runtime): dispose the current disposal stack, last resource first.
+    DisposeScope,
     /// Reserved [`Opcode`].
     Reserved5 => Reserved,
     /// Reserved [`Opcode`].

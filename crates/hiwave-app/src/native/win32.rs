@@ -2690,6 +2690,28 @@ fn print_startup_banner() {
 }
 
 /// Install panic hook for structured crash logging.
+/// The calling thread's stack, in bytes, as Windows reports it.
+fn thread_stack_bytes() -> usize {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: the call only writes the calling thread's two stack limits.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    high - low
+}
+
+/// The window thread runs the chrome's own script, and a page's when pages are not on their own
+/// thread. Half its real stack is the budget for script that recurses in native code, as on a
+/// page's thread; a thread that sets none gets the engine's 1 MiB, and a script that Chrome
+/// runs can then fail here. Call it before the first engine is built. The budget, in bytes.
+fn give_this_thread_its_script_budget() -> usize {
+    let budget = thread_stack_bytes() / 2;
+    rustkit_engine::set_thread_native_stack_budget(Some(budget));
+    budget
+}
+
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
@@ -2713,6 +2735,7 @@ fn install_panic_hook() {
 ///
 /// This function is called from main.rs when the `native-win32` feature is enabled.
 pub fn run_native() -> Result<(), String> {
+    give_this_thread_its_script_budget();
     install_panic_hook();
     print_startup_banner();
 
@@ -2943,6 +2966,63 @@ fn chrono_lite_timestamp() -> String {
         .unwrap_or_default()
         .as_secs();
     super::screenshot_harness::utc_timestamp_from_secs(secs)
+}
+
+#[cfg(test)]
+mod script_budget_tests {
+    use super::{engine_builder, give_this_thread_its_script_budget, thread_stack_bytes};
+    use std::sync::Arc;
+
+    const MIB: usize = 1 << 20;
+
+    /// Whether an engine built now on this thread turns arrays nested `depth` deep into JSON.
+    /// The built-in recurses in native code, once for each level.
+    fn nests(depth: usize) -> bool {
+        let shield = Arc::new(crate::shield_adapter::ShieldInterceptHandler::new());
+        let mut engine = engine_builder(&shield).build().expect("engine");
+        let view = engine
+            .create_headless_view(rustkit_viewhost::Bounds { x: 0, y: 0, width: 200, height: 100 })
+            .expect("view");
+        engine.load_html(view, "<html><body></body></html>").expect("load");
+        let script = format!(
+            "(function () {{ var top = [], a = top; \
+             for (var i = 0; i < {depth}; i++) {{ var b = []; a.push(b); a = b; }} \
+             try {{ return JSON.stringify(top).length > {depth} ? 'deep-ok' : 'short'; }} \
+             catch (e) {{ return e.name; }} }})()"
+        );
+        // The answer comes back as the value is printed, the text in quotes.
+        let answer = engine.execute_script(view, &script).expect("script");
+        match (answer.contains("deep-ok"), answer.contains("RangeError")) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => panic!("{depth} nested arrays: {answer}"),
+        }
+    }
+
+    #[test]
+    fn a_threads_stack_is_read_from_windows() {
+        let bytes = std::thread::Builder::new().stack_size(4 * MIB).spawn(thread_stack_bytes).unwrap().join().unwrap();
+        assert!((4 * MIB..5 * MIB).contains(&bytes), "a 4 MiB thread reports {bytes}");
+    }
+
+    /// On a thread with the window thread's 16 MiB: nesting that is too deep for the engine's
+    /// own 1 MiB budget is fine once the thread has been given half its stack.
+    #[test]
+    fn the_window_thread_gets_half_its_stack_for_script_that_recurses_natively() {
+        std::thread::Builder::new()
+            .stack_size(16 * MIB)
+            .spawn(|| {
+                let too_deep = (8..=20)
+                    .map(|power| 1usize << power)
+                    .find(|&depth| !nests(depth))
+                    .expect("some depth is too deep for the 1 MiB budget");
+                assert_eq!(give_this_thread_its_script_budget() / MIB, 8, "half of 16 MiB");
+                assert!(nests(too_deep), "{too_deep} nested arrays, with the thread's budget set");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[cfg(test)]

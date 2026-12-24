@@ -331,6 +331,32 @@ pub fn vm_stats_opcode_count(_name: &str) -> Option<u64> {
     None
 }
 
+/// HIWAVE PATCH (sg-bench): every non-zero `(opcode_name, count)` on this thread when work
+/// counters or vm-stats are enabled; `None` when counters are off.
+#[cfg(feature = "boa")]
+pub fn vm_stats_opcodes() -> Option<Vec<(&'static str, u64)>> {
+    boa_engine::vm_stats::opcodes_snapshot()
+}
+
+/// Without the Boa engine there are no counters.
+#[cfg(not(feature = "boa"))]
+pub fn vm_stats_opcodes() -> Option<Vec<(&'static str, u64)>> {
+    None
+}
+
+/// HIWAVE PATCH (sg-bench): inline-cache misses summed by site on this thread when
+/// `RUSTKIT_VM_STATS=1`; `None` when vm-stats is off.
+#[cfg(feature = "boa")]
+pub fn vm_stats_ic_misses() -> Option<Vec<(&'static str, u64)>> {
+    boa_engine::vm_stats::ic_misses_by_site()
+}
+
+/// Without the Boa engine there are no counters.
+#[cfg(not(feature = "boa"))]
+pub fn vm_stats_ic_misses() -> Option<Vec<(&'static str, u64)>> {
+    None
+}
+
 /// The interpreter's code-block flags that are not one bit or share a bit with another, and how
 /// many flags there are (two patches once took the same bits). Tests.
 #[cfg(feature = "boa")]
@@ -719,6 +745,17 @@ fn next_runtime_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Whether an error `run_jobs` handed back from a script's jobs fails the script that drained them: an engine
+/// runtime limit (loop iterations, recursion, stack size, the interrupt), found by its kind, and the executor's
+/// own job-queue limit and timeout, which are range errors it words itself. Matching the text for "limit"
+/// missed `RuntimeLimitError: reached the maximum number of iteration loops`, so a runaway job after an
+/// `await` came back as success.
+#[cfg(feature = "boa")]
+fn job_error_fails_the_script(err: &boa_engine::JsError) -> bool {
+    matches!(err.as_engine(), Some(boa_engine::error::EngineError::RuntimeLimit(_)))
+        || err.to_string().contains("Job queue")
+}
+
 /// JavaScript runtime configuration.
 #[derive(Clone, Debug)]
 pub struct JsRuntimeConfig {
@@ -882,9 +919,6 @@ pub struct JsRuntime {
     /// BINDINGS-PARSE-ONCE: embedder sources (the bindings' own scripts, not a page's) this runtime
     /// parsed from source text so far. A realm build installs the same sources in every realm.
     embedder_parses: u64,
-    /// BINDINGS-PARSE-ONCE: whether embedder sources are parsed once per runtime (the default) or
-    /// every time (`HIWAVE_BINDINGS_PARSE_ONCE=0`, the rollback switch and the A/B arm).
-    parse_once: bool,
     /// Functions the embedder kept ([`JsRuntime::keep_function`]), called by handle.
     #[cfg(feature = "boa")]
     kept: Vec<boa_engine::JsObject>,
@@ -1037,7 +1071,6 @@ impl JsRuntime {
             sources: source_context::ScriptSources::default(),
             source_tap: None,
             embedder_parses: 0,
-            parse_once: std::env::var("HIWAVE_BINDINGS_PARSE_ONCE").ok().as_deref() != Some("0"),
             #[cfg(feature = "boa")]
             kept: Vec::new(),
             kept_owner: next_runtime_id(),
@@ -1824,7 +1857,7 @@ impl JsRuntime {
             // BINDINGS-PARSE-ONCE: the install scripts are parsed once per context; everything
             // else (a host turn carries its arguments in `__a`, the source repeats) is the
             // per-realm function cache's.
-            let function = if install && self.parse_once {
+            let function = if install {
                 self.install_function(wrapped)?
             } else {
                 self.host_function(wrapped, Some(std::path::Path::new(diag::EMBEDDER_PATH)))?
@@ -1854,10 +1887,10 @@ impl JsRuntime {
             match result {
                 Ok(value) => {
                     if let (true, Err(job_err)) = (turn, job_result) {
-                        // As `evaluate`: only a job-queue limit or timeout
-                        // fails a turn whose own value completed.
+                        // As `evaluate`: only a runtime limit or a job-queue
+                        // limit or timeout fails a turn whose own value completed.
                         let msg = job_err.to_string();
-                        if msg.contains("Job queue") || msg.contains("limit") || msg.contains("timeout") {
+                        if job_error_fails_the_script(&job_err) {
                             if self.diag.on.get() {
                                 let report = self.diag.describe_error(&job_err, &mut self.context);
                                 self.diag.push(report);
@@ -2051,14 +2084,10 @@ impl JsRuntime {
             }
             let source_path = std::path::Path::new(path.unwrap_or(diag::EMBEDDER_PATH));
             // BINDINGS-PARSE-ONCE: only an install script (`install_script`) is kept parsed.
-            let embedder = install && self.parse_once;
-            if install && !self.parse_once {
-                self.embedder_parses += 1;
-            }
             let compiled = {
                 let _detail = ErrorDetailScope::enter(detail);
                 script_phase("parse", source.len(), || {
-                    if embedder {
+                    if install {
                         // BINDINGS-PARSE-ONCE, as in `call_with_host`.
                         boa_engine::Script::parse_shared(source, source_path, &mut self.context).map(|(script, parsed)| {
                             if parsed {
@@ -2105,10 +2134,10 @@ impl JsRuntime {
                 self.flush_console_logs();
                 if let Err(job_err) = job_result {
                     let msg = job_err.to_string();
-                    // Only promote job queue limit or timeout breaches (runaway RangeError policy)
+                    // Only promote a runtime limit or a job queue limit or timeout (runaway RangeError policy)
                     // to script failure; ordinary microtask rejections are handled by Promise rejection events
                     // and do not fail the synchronous script value that already completed successfully.
-                    if msg.contains("Job queue") || msg.contains("limit") || msg.contains("timeout") {
+                    if job_error_fails_the_script(&job_err) {
                         if self.diag.on.get() {
                             let report = self.diag.describe_error(&job_err, &mut self.context);
                             self.diag.push(report);
@@ -2644,6 +2673,28 @@ impl JsRuntime {
         function: HostFunction,
     ) -> Result<(), JsError> {
         self.register_native(name, length, Box::new(move |args, _| function(args)), false, Some(op_arg))
+    }
+
+    /// Register `name` in the current realm: a function that answers with a new object carrying the
+    /// `[[IsHTMLDDA]]` slot (Annex B.3.6): `typeof` "undefined", falsy, `== null`. This is what `document.all`
+    /// is; the page-facing prototype and members are set by script. Each call makes a distinct object.
+    pub fn register_html_dda_function(&mut self, name: &str) -> Result<(), JsError> {
+        #[cfg(feature = "boa")]
+        {
+            use boa_engine::{builtins::is_html_dda::IsHTMLDDA, JsObject, JsString, NativeFunction};
+            let native = NativeFunction::from_copy_closure(|_this, _args, context| {
+                let proto = context.intrinsics().constructors().object().prototype();
+                Ok(JsObject::from_proto_and_data(Some(proto), IsHTMLDDA).into())
+            });
+            self.context
+                .register_global_callable(JsString::from(name), 0, native)
+                .map_err(|e| JsError::ExecutionError(e.to_string()))
+        }
+        #[cfg(not(feature = "boa"))]
+        {
+            let _ = name;
+            Err(JsError::NotInitialized)
+        }
     }
 
     /// Register `name` in the current realm: a function that answers with a

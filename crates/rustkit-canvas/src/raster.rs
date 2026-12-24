@@ -26,13 +26,15 @@ use tiny_skia::{
 /// holds no pixels), or when the bitmap has no area.
 #[derive(Debug, Default)]
 pub(crate) struct Raster {
-    pixmap: Option<Pixmap>,
+    // Draws snapshot the current pixels. Only the first subsequent write
+    // has to detach, and only while a reader still owns the snapshot.
+    pixmap: Option<Arc<Pixmap>>,
 }
 
 /// A bitmap a canvas can draw (`drawImage`) or repeat (`createPattern`):
 /// another canvas's pixels or a decoded image, premultiplied.
 #[derive(Debug, Clone)]
-pub struct CanvasBitmap(pub(crate) Pixmap);
+pub struct CanvasBitmap(pub(crate) Arc<Pixmap>);
 
 impl CanvasBitmap {
     /// From unpremultiplied RGBA rows; `None` when empty or the wrong length.
@@ -44,7 +46,7 @@ impl CanvasBitmap {
         for (dst, src) in pm.pixels_mut().iter_mut().zip(rgba.chunks_exact(4)) {
             *dst = tiny_skia::ColorU8::from_rgba(src[0], src[1], src[2], src[3]).premultiply();
         }
-        Some(CanvasBitmap(pm))
+        Some(CanvasBitmap(Arc::new(pm)))
     }
 
     pub fn width(&self) -> u32 {
@@ -391,7 +393,7 @@ impl Raster {
             Op::Fill { d, path, even_odd, style } => self.fill(&d.ctx(), path, *even_odd, style, &d.t),
             Op::Stroke { d, path, line, style } => self.stroke(&d.ctx(), path, &line.style(), style, &d.t),
             Op::Clear { clip, rect, t } => self.clear(clip_mask(clip), rect[0], rect[1], rect[2], rect[3], t),
-            Op::Image { d, image, src, dst } => self.draw_image(&d.ctx(), image, *src, *dst, &d.t),
+            Op::Image { d, image, src, dst, smoothing } => self.draw_image(&d.ctx(), image, *src, *dst, &d.t, *smoothing),
             Op::Put { size, rgba, width, dx, dy, dirty } => self.put(*size, rgba, *width, *dx, *dy, *dirty),
         }
     }
@@ -406,7 +408,14 @@ impl Raster {
     /// would have made the bitmap.
     pub(crate) fn wipe(&mut self, size: (u32, u32), make: bool) {
         match self.pixmap.as_mut() {
-            Some(pm) => pm.fill(tiny_skia::Color::TRANSPARENT),
+            Some(pm) => {
+                if let Some(unique) = Arc::get_mut(pm) {
+                    unique.fill(tiny_skia::Color::TRANSPARENT);
+                } else {
+                    // A full wipe replaces every pixel. Avoid copying the old image.
+                    self.pixmap = Pixmap::new(pm.width(), pm.height()).map(Arc::new);
+                }
+            }
             None if make => {
                 self.pixmap(size.0, size.1);
             }
@@ -416,12 +425,12 @@ impl Raster {
 
     fn pixmap(&mut self, width: u32, height: u32) -> Option<&mut Pixmap> {
         if self.pixmap.is_none() && crate::bitmap_fits(width, height) {
-            self.pixmap = Pixmap::new(width, height);
+            self.pixmap = Pixmap::new(width, height).map(Arc::new);
         }
-        self.pixmap.as_mut()
+        self.pixmap.as_mut().map(Arc::make_mut)
     }
 
-    /// A copy of the pixels, for another canvas to draw; `None` when
+    /// An immutable snapshot of the pixels, for another canvas to draw; `None` when
     /// nothing was drawn.
     pub(crate) fn bitmap(&self) -> Option<CanvasBitmap> {
         self.pixmap.clone().map(CanvasBitmap)
@@ -432,7 +441,7 @@ impl Raster {
         // A pattern under globalAlpha draws a faded copy (see `fade`).
         let faded = match style {
             CanvasStyle::Pattern(p) if ctx.alpha < 1.0 => {
-                let mut pm = p.bitmap.0.clone();
+                let mut pm = (*p.bitmap.0).clone();
                 fade(&mut pm, ctx.alpha);
                 Some(pm)
             }
@@ -493,45 +502,52 @@ impl Raster {
         // Chrome clears whole pixels (no anti-aliasing), as Skia does for a
         // clearRect: canvas_raster_cases.json "clear-rect".
         let paint = Paint { blend_mode: BlendMode::Clear, anti_alias: false, ..Paint::default() };
-        pm.fill_path(&path, &paint, FillRule::Winding, transform(t), clip);
+        Arc::make_mut(pm).fill_path(&path, &paint, FillRule::Winding, transform(t), clip);
         painted();
     }
 
     /// drawImage: the source rect `src` of `image` drawn into the
-    /// destination rect `dst` (user space under `t`), smoothed (bilinear,
-    /// Chrome's default "low" quality).
-    pub(crate) fn draw_image(&mut self, ctx: &Ctx, image: &CanvasBitmap, src: [f32; 4], dst: [f32; 4], t: &Transform2D) {
+    /// destination rect `dst` (user space under `t`).
+    pub(crate) fn draw_image(
+        &mut self, ctx: &Ctx, image: &CanvasBitmap, src: [f32; 4], dst: [f32; 4], t: &Transform2D, smoothing: bool,
+    ) {
         let _timed = timed();
-        let [sx, sy, sw, sh] = src;
-        let [dx, dy, dw, dh] = dst;
+        // A negative extent grows toward the opposite side. Only a
+        // transform can reverse pixel order.
+        let normalize = |[x, y, w, h]: [f32; 4]| {
+            [x + w.min(0.0), y + h.min(0.0), w.abs(), h.abs()]
+        };
+        let [sx, sy, sw, sh] = normalize(src);
+        let [dx, dy, dw, dh] = normalize(dst);
         if sw == 0.0 || sh == 0.0 || dw == 0.0 || dh == 0.0 {
             return;
         }
-        // The pixels the source rect touches and one more each side: Chrome
-        // samples past the source rect into the rest of the image (bilinear
-        // at its edges reads the neighbouring pixels, "draw-image-img-data-png"
-        // in canvas_img_cases.json), and clamps only at the image's edges.
         let (iw, ih) = (image.width() as f32, image.height() as f32);
-        let x0 = (sx.min(sx + sw).floor() - 1.0).max(0.0);
-        let y0 = (sy.min(sy + sh).floor() - 1.0).max(0.0);
-        let x1 = (sx.max(sx + sw).ceil() + 1.0).min(iw);
-        let y1 = (sy.max(sy + sh).ceil() + 1.0).min(ih);
-        if x1 <= x0 || y1 <= y0 {
+        if sx >= iw || sy >= ih || sx + sw <= 0.0 || sy + sh <= 0.0 {
             return;
         }
-        let Some(rect) = tiny_skia::IntRect::from_xywh(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32) else {
-            return;
-        };
-        let Some(mut crop) = image.0.clone_rect(rect) else {
-            return;
-        };
-        // globalAlpha is folded into the pixels: a Pattern's own opacity
-        // gives anti-aliased edge pixels more alpha than the inside
-        // ("draw-image-rotated-alpha" read 195 at edges for 153 inside).
-        fade(&mut crop, ctx.alpha);
-        // Source space to destination space, then cropped space to source.
         let (kx, ky) = (dw / sw, dh / sh);
-        let to_dst = Transform::from_row(kx, 0.0, 0.0, ky, dx - sx * kx, dy - sy * ky).pre_translate(x0, y0);
+        let to_dst = Transform::from_row(kx, 0.0, 0.0, ky, dx - sx * kx, dy - sy * ky);
+        // The usual draw samples the snapshot directly. Only globalAlpha
+        // needs private, faded pixels. A Pattern opacity alone gives the
+        // wrong coverage on rotated edges ("draw-image-rotated-alpha").
+        let faded;
+        let (pixels, to_dst) = if ctx.alpha < 1.0 {
+            // Include the neighboring texels bilinear sampling may read.
+            let x0 = (sx.floor() - 1.0).max(0.0);
+            let y0 = (sy.floor() - 1.0).max(0.0);
+            let x1 = ((sx + sw).ceil() + 1.0).min(iw);
+            let y1 = ((sy + sh).ceil() + 1.0).min(ih);
+            let Some(rect) = tiny_skia::IntRect::from_xywh(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32) else {
+                return;
+            };
+            let Some(mut crop) = image.0.clone_rect(rect) else { return };
+            fade(&mut crop, ctx.alpha);
+            faded = crop;
+            (faded.as_ref(), to_dst.pre_translate(x0, y0))
+        } else {
+            (image.0.as_ref().as_ref(), to_dst)
+        };
         // The source rect cut to the image, in destination space.
         let (cx0, cy0) = (sx.min(sx + sw).max(0.0), sy.min(sy + sh).max(0.0));
         let (cx1, cy1) = (sx.max(sx + sw).min(iw), sy.max(sy + sh).min(ih));
@@ -542,12 +558,12 @@ impl Raster {
         };
         let identity = kx == 1.0 && ky == 1.0 && t.a == 1.0 && t.b == 0.0 && t.c == 0.0 && t.d == 1.0;
         let integral = |v: f32| v.fract() == 0.0;
-        let quality = if identity && integral(dx + t.e) && integral(dy + t.f) && integral(sx) && integral(sy) {
+        let quality = if !smoothing || (identity && integral(dx + t.e) && integral(dy + t.f) && integral(sx) && integral(sy)) {
             FilterQuality::Nearest
         } else {
             FilterQuality::Bilinear
         };
-        let shader = tiny_skia::Pattern::new(crop.as_ref(), SpreadMode::Pad, quality, 1.0, to_dst);
+        let shader = tiny_skia::Pattern::new(pixels, SpreadMode::Pad, quality, 1.0, to_dst);
         let paint = Paint { shader, blend_mode: blend(ctx.op), anti_alias: true, ..Paint::default() };
         if let Some(pm) = self.pixmap(ctx.size.0, ctx.size.1) {
             pm.fill_path(&PathBuilder::from_rect(area), &paint, FillRule::Winding, transform(t), ctx.clip);
@@ -738,7 +754,7 @@ pub(crate) enum Op {
     Stroke { d: DrawCtx, path: Vec<PathCommand>, line: Line, style: CanvasStyle },
     Clear { clip: ClipMask, rect: [f32; 4], t: Transform2D },
     /// drawImage: the source bitmap as it was at the call.
-    Image { d: DrawCtx, image: CanvasBitmap, src: [f32; 4], dst: [f32; 4] },
+    Image { d: DrawCtx, image: CanvasBitmap, src: [f32; 4], dst: [f32; 4], smoothing: bool },
     /// putImageData: the unpremultiplied rows of `width` it writes at
     /// `dx, dy` (the part of the image it writes, already cut), `dirty`
     /// in them.

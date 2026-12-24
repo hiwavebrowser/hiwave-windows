@@ -729,8 +729,8 @@ impl WorkerNavigator {
             app_name: "Netscape".to_string(),
             app_version: rustkit_common::identity::app_version_for(rustkit_common::identity::user_agent()).to_string(),
             platform: rustkit_common::NAVIGATOR_PLATFORM.to_string(),
-            language: "en-US".to_string(),
-            languages: vec!["en-US".to_string(), "en".to_string()],
+            language: rustkit_common::locale::navigator_language(),
+            languages: rustkit_common::locale::navigator_languages(),
             online: true,
             hardware_concurrency: num_cpus(),
         }

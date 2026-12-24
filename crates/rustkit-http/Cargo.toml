@@ -22,11 +22,6 @@ rustls-native-certs = "0.8"
 # itself an odd client pattern and a wasted round trip).
 h2 = "0.4"
 
-# Rollback path (Atlas #535: native-tls stays reachable behind a feature
-# flag for one release). Optional deps, activated by `--features native-tls`.
-native-tls = { version = "0.2", optional = true }
-tokio-native-tls = { version = "0.3", optional = true }
-
 # Async runtime
 tokio = { version = "1", features = ["net", "io-util", "time", "sync", "rt"] }
 
@@ -60,6 +55,10 @@ flate2 = "1"
 # Content-Encoding: br, for servers that send it without being asked. Decode
 # only (Dropbox's decoder, safe Rust in the default build); we never encode.
 brotli-decompressor = "6"
+# Content-Encoding: zstd (ACCEPT-ENCODING 4b). Pure Rust, no C build; decode only. `hash` (twox-hash,
+# xxhash64) verifies each frame's content checksum: Chrome does (libzstd's default) and fails a body
+# whose checksum is wrong, measured with Chrome 148.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
@@ -69,7 +68,3 @@ default = []
 # NET-LAZY-TLS test seam (`fail_platform_roots_on_this_thread`): for other crates' tests
 # (rustkit-net enables it in its dev-dependencies); never in a shipped build.
 test-hooks = []
-# One-release rollback switch (Atlas #535). When enabled, the client
-# handshakes through the platform native-tls stack exactly as before the
-# network-lane change; the rustls browser profile is the default.
-native-tls = ["dep:native-tls", "dep:tokio-native-tls"]

@@ -144,19 +144,6 @@ struct Prop {
     set: fn(&mut ComputedStyle, &AnimValue),
 }
 
-macro_rules! num_prop {
-    ($name:literal, $field:ident) => {
-        Prop {
-            name: $name,
-            get: |s| AnimValue::Number(s.$field),
-            set: |s, v| {
-                if let AnimValue::Number(n) = v {
-                    s.$field = *n;
-                }
-            },
-        }
-    };
-}
 macro_rules! len_prop {
     ($name:literal, $field:ident) => {
         Prop {
