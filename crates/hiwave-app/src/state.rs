@@ -1433,7 +1433,7 @@ impl AppState {
                 .path_segments()
                 .and_then(|segments| segments.filter(|seg| !seg.is_empty()).next_back())
             {
-                return name.to_string();
+                return usable_file_name(name).unwrap_or_else(|| format!("download-{}", idx));
             }
             if let Some(host) = parsed.host_str() {
                 return host.to_string();
@@ -1938,6 +1938,42 @@ impl HiWaveExport {
     }
 }
 
+/// The longest name a download is given, in characters.
+const MAX_DOWNLOAD_NAME: usize = 150;
+
+/// The file name for one segment of a download's address: percent-decoded when the result is
+/// UTF-8, then kept to what Windows accepts as a single name. `None` when nothing is left.
+fn usable_file_name(segment: &str) -> Option<String> {
+    let decoded = percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .map_or_else(|_| segment.to_string(), |name| name.into_owned());
+    let cleaned: String = decoded
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            // Controls, and the marks that reorder how a name is read.
+            c if c.is_control() || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') => '_',
+            c => c,
+        })
+        .collect();
+    let mut name = cleaned.trim_start().trim_end_matches([' ', '.']).to_string();
+    if name.chars().count() > MAX_DOWNLOAD_NAME {
+        // Keep the extension: it decides what opens the file.
+        let extension = name.rfind('.').map(|i| name[i..].to_string());
+        let extension = extension.filter(|e| e.chars().count() <= 20).unwrap_or_default();
+        let room = MAX_DOWNLOAD_NAME - extension.chars().count();
+        name = name.chars().take(room).chain(extension.chars()).collect();
+    }
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+    };
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT") {
+        name.insert(0, '_');
+    }
+    (!name.is_empty()).then_some(name)
+}
+
 #[cfg(test)]
 mod workspace_state_file_tests {
     use super::*;
@@ -2257,5 +2293,38 @@ mod tests {
             serde_json::to_string(&DownloadStatus::Failed).unwrap(),
             "\"failed\""
         );
+    }
+}
+
+#[cfg(test)]
+mod download_name_tests {
+    use super::*;
+
+    fn name(path: &str) -> String {
+        AppState::suggested_download_name(&format!("https://example.com/{path}"), 7)
+    }
+
+    #[test]
+    fn a_download_is_named_as_its_link_reads() {
+        assert_eq!(name("dl/tom%20%26%20jerry%20r%C3%A9sum%C3%A9%20%E6%97%A5.txt?x=1"), "tom & jerry résumé 日.txt");
+        assert_eq!(name("dl/plain-name.zip"), "plain-name.zip");
+        assert_eq!(name("dl/100%25.txt"), "100%.txt");
+        // Not UTF-8 once decoded: the name stays as written.
+        assert_eq!(name("dl/caf%E9.txt"), "caf%E9.txt");
+    }
+
+    #[test]
+    fn a_decoded_name_stays_one_usable_file_name() {
+        assert_eq!(name("dl/a%2Fb%5Cc%3Ad%3F%2A%22%3C%3E%7C%00.txt"), "a_b_c_d_______.txt");
+        assert_eq!(name("dl/..%2F..%2Fx.txt"), ".._.._x.txt");
+        assert_eq!(name("dl/trailing.%20.%20"), "trailing");
+        assert_eq!(name("dl/%20%20"), "download-7");
+        for device in ["CON", "nul.txt", "Com1.log", "LPT9"] {
+            assert_eq!(name(&format!("dl/{device}")), format!("_{device}"));
+        }
+        assert_eq!(name("dl/console.txt"), "console.txt");
+        assert_eq!(name("dl/a%E2%80%AEtxt.exe"), "a_txt.exe");
+        let long = name(&format!("dl/{}.tar.gz", "%C3%A9".repeat(400)));
+        assert!(long.chars().count() <= 150 && long.ends_with(".gz"), "{long}");
     }
 }

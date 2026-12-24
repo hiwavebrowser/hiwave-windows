@@ -12,10 +12,18 @@ use super::{
 };
 use muda::Menu;
 use std::ffi::OsStr;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tao::window::Window;
 use tracing::debug;
+
+/// Explorer's argument to open a folder with `path` selected. It needs backslashes (with forward
+/// slashes it opens another folder), and quotes so that a comma in the name is part of the name.
+/// A Windows file name cannot hold a quote.
+fn explorer_select_argument(path: &str) -> String {
+    format!("/select,\"{}\"", path.replace('/', "\\"))
+}
 
 /// Windows platform manager
 pub struct WindowsPlatform {
@@ -183,7 +191,7 @@ impl PlatformManager for WindowsPlatform {
 
         // Use explorer /select to open folder and select the file
         Command::new("explorer")
-            .args(["/select,", path_str])
+            .raw_arg(explorer_select_argument(path_str))
             .spawn()
             .map_err(|e| PlatformError::ShowInFolderFailed(format!("{:?}: {}", path, e)))?;
 
@@ -344,5 +352,18 @@ mod tests {
             assert!(!platform.is_using_rustkit());
             assert!(platform.is_using_webview2());
         }
+    }
+}
+
+#[cfg(test)]
+mod explorer_argument_tests {
+    use super::explorer_select_argument;
+
+    #[test]
+    fn explorer_is_given_a_quoted_path_with_backslashes() {
+        assert_eq!(
+            explorer_select_argument("C:/Users/a b/Downloads/x, y & z.txt"),
+            r#"/select,"C:\Users\a b\Downloads\x, y & z.txt""#
+        );
     }
 }
