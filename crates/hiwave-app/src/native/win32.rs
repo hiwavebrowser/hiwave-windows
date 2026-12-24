@@ -2705,7 +2705,6 @@ fn print_startup_banner() {
     }
 }
 
-/// Install panic hook for structured crash logging.
 /// The calling thread's stack, in bytes, as Windows reports it.
 fn thread_stack_bytes() -> usize {
     #[link(name = "kernel32")]
@@ -2728,6 +2727,7 @@ fn give_this_thread_its_script_budget() -> usize {
     budget
 }
 
+/// Install panic hook for structured crash logging.
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
