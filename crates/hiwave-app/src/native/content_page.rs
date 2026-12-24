@@ -1,7 +1,7 @@
-//! A web page hosted on the engine's content thread (`HIWAVE_CONTENT_THREAD=1`).
+//! A web page hosted on the engine's content thread: how this shell shows web pages.
 //!
-//! Without the flag the native shell loads pages with `block_on` on the window
-//! thread, so a heavy page freezes the whole window. With it, the page lives on a
+//! With `HIWAVE_CONTENT_THREAD=0` it loads them with `block_on` on the window
+//! thread instead, so a heavy page freezes the whole window. Here the page lives on a
 //! dedicated thread: the window sends commands and presents the frames the page
 //! publishes, and never waits for a load, a script or a fetch.
 //!
@@ -23,6 +23,31 @@ use windows::Win32::Foundation::HWND;
 /// The flag. Same variable the macOS app reads.
 pub fn enabled() -> bool {
     rustkit_engine::content_thread_enabled()
+}
+
+/// What `HIWAVE_CONTENT_THREAD` must be set to before the shell starts, if anything.
+/// `current` is the variable as the user left it.
+///
+/// Pages run on the content thread unless the user says otherwise (`0` keeps them on the
+/// window thread). Screenshot mode reads its pixels back from the engine's own content
+/// view, which only the window-thread path has, so it always takes that path.
+pub fn startup_setting(current: Option<&str>, screenshot: bool) -> Option<&'static str> {
+    match (screenshot, current) {
+        (true, _) => Some("0"),
+        (false, None) => Some("1"),
+        (false, Some(_)) => None,
+    }
+}
+
+/// Whether the engine's reading of the flag (`enabled`) is what startup just set it to. The
+/// engine keeps its first reading, so a read made before startup decided would leave pages on
+/// the other path with nothing to show for it.
+pub fn setting_took(set_to: &str, enabled: bool) -> Result<(), String> {
+    if enabled == (set_to == "1") {
+        Ok(())
+    } else {
+        Err(format!("HIWAVE_CONTENT_THREAD was read before startup set it to {set_to}"))
+    }
 }
 
 /// Back/forward history for a page that lives on another thread. The page does not
@@ -443,6 +468,24 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn pages_run_on_the_content_thread_unless_told_otherwise() {
+        assert_eq!(startup_setting(None, false), Some("1"));
+        for kept in ["0", "1", "", "off"] {
+            assert_eq!(startup_setting(Some(kept), false), None, "{kept:?} is the user's choice");
+        }
+        assert_eq!(startup_setting(None, true), Some("0"));
+        assert_eq!(startup_setting(Some("1"), true), Some("0"), "a screenshot needs the engine's view");
+    }
+
+    #[test]
+    fn a_reading_made_before_startup_decided_is_refused() {
+        assert_eq!(setting_took("1", true), Ok(()));
+        assert_eq!(setting_took("0", false), Ok(()));
+        assert!(setting_took("1", false).is_err(), "the default was set, but the flag had been read as off");
+        assert!(setting_took("0", true).is_err(), "a screenshot run, but the flag had been read as on");
     }
 
     #[test]

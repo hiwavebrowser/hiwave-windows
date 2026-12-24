@@ -159,9 +159,12 @@ pub struct NativeBrowser {
     /// and switch it off.
     shield: Arc<crate::shield_adapter::ShieldInterceptHandler>,
     shield_enabled: bool,
-    /// The page on the content thread (`HIWAVE_CONTENT_THREAD=1`). `None`: pages
-    /// load on the window thread, as before.
+    /// The pages on content threads, by tab id. A restored tab that has not been shown
+    /// has no page yet: each page costs a thread and an engine. Empty with
+    /// `HIWAVE_CONTENT_THREAD=0`: pages then load on the window thread.
     pages: HashMap<u64, ContentPage>,
+    /// The cookies of every page in `pages` (see `page_builder`).
+    page_cookies: Arc<rustkit_net::CookieJar>,
     /// Which page is which tab, in order, and the active one. `None` unless the
     /// content thread is on.
     page_tabs: Option<TabModel<u64>>,
@@ -192,21 +195,10 @@ impl NativeBrowser {
         // Initialize app state
         // The native shell keeps its own workspace file: it cannot restore the default build's
         // tabs, and must not delete them either.
-        let mut state = AppState::with_workspace_state_file(shell_tabs::state_file(content_page::enabled()))
-            .map_err(|e| format!("Failed to initialize app state: {}", e))?;
         // Tabs an earlier native session saved are reopened by `restore_session` once the
-        // views exist (their pages load when first shown). The content-thread path (an
-        // opt-in experiment) restores nothing but still saves its tabs, so it drops them
-        // instead, or every such session would add its tabs to the file for ever.
-        if content_page::enabled() {
-            let dropped = shell_tabs::drop_unreopenable_tabs(&mut state);
-            if dropped > 0 {
-                info!(dropped, "Dropped tabs saved by an earlier native session (content-thread path)");
-                if let Err(e) = state.save_workspace_state() {
-                    warn!(error = %e, "Failed to persist workspace state");
-                }
-            }
-        }
+        // views exist (their pages load when first shown).
+        let state = AppState::with_workspace_state_file(shell_tabs::NATIVE_STATE_FILE)
+            .map_err(|e| format!("Failed to initialize app state: {}", e))?;
         let app_state = Arc::new(Mutex::new(state));
 
         Ok(Self {
@@ -241,6 +233,7 @@ impl NativeBrowser {
             shield,
             shield_enabled: true,
             pages: HashMap::new(),
+            page_cookies: Arc::new(rustkit_net::CookieJar::new()),
             page_tabs: None,
             pending_find: RefCell::new(None),
             visits: chrome_data::VisitTracker::default(),
@@ -306,18 +299,51 @@ impl NativeBrowser {
         self.pages.values().find(|page| page.viewhost_id() == host_view)
     }
 
-    /// Start a page on its own thread at the content bounds.
+    /// Start a page on its own thread for a new tab.
     fn spawn_page(&mut self) -> Result<u64, String> {
+        let id = shell_tabs::alloc_tab_id();
+        self.start_page(id)?;
+        Ok(id)
+    }
+
+    /// Start the page of tab `id` on its own thread at the content bounds.
+    fn start_page(&mut self, id: u64) -> Result<(), String> {
         let parent = self.viewhost.get_main_hwnd().ok_or("no main window")?;
         let bounds = to_bounds(self.layout().content);
-        let page = ContentPage::spawn(parent, bounds, engine_builder(&self.shield), self.nav_guard())?;
-        let id = shell_tabs::alloc_tab_id();
+        let page = ContentPage::spawn(parent, bounds, page_builder(&self.shield, &self.page_cookies), self.nav_guard())?;
         self.pages.insert(id, page);
         // Child windows do not stack in creation order here: keep the chrome under them.
         if let Some(&chrome_id) = self.views.get(&ViewType::Chrome) {
             lower_view(&self.engine.borrow(), chrome_id);
         }
-        Ok(id)
+        Ok(())
+    }
+
+    /// Make sure tab `id` has a page, and load what a restored tab was saved with. When the
+    /// page cannot be started the saved address stays, so the tab is not lost and showing it
+    /// again retries.
+    fn wake_page(&mut self, id: u64) {
+        if !self.pages.contains_key(&id) {
+            if let Err(e) = self.start_page(id) {
+                error!(error = %e, id, "Failed to start a page for a restored tab");
+                return;
+            }
+        }
+        let Some(page) = self.pages.get(&id) else {
+            return;
+        };
+        let Some(saved) = self.pending_load.remove(&id) else {
+            return;
+        };
+        match shell_tabs::restore_action(&saved) {
+            shell_tabs::Restore::About => page.load_html(ABOUT_HTML),
+            // The page asks the blocklist itself.
+            shell_tabs::Restore::Page(url) => match url::Url::parse(&url) {
+                Ok(parsed) => page.navigate(parsed),
+                Err(e) => warn!(error = %e, "Invalid saved address"),
+            },
+            shell_tabs::Restore::Nothing => {}
+        }
     }
 
     /// Show the page that became active and hide the one that stopped being.
@@ -325,6 +351,7 @@ impl NativeBrowser {
         // A find still waiting was asked of the tab being left; its answer must not
         // reach the find bar for the new one.
         *self.pending_find.borrow_mut() = None;
+        self.wake_page(switch.current);
         if let Some(previous) = self.pages.get(&switch.previous) {
             previous.set_visible(false);
         }
@@ -358,7 +385,12 @@ impl NativeBrowser {
         // page is not an engine view of this engine: it runs on its own thread and
         // this window only shows what it publishes.
         let content_id = if content_page::enabled() {
-            let page = ContentPage::spawn(parent, content_bounds, engine_builder(&self.shield), self.nav_guard())?;
+            let page = ContentPage::spawn(
+                parent,
+                content_bounds,
+                page_builder(&self.shield, &self.page_cookies),
+                self.nav_guard(),
+            )?;
             let id = shell_tabs::alloc_tab_id();
             self.pages.insert(id, page);
             self.page_tabs = Some(TabModel::new(id));
@@ -1499,15 +1531,23 @@ impl NativeBrowser {
     /// Open a view for each tab of `workspace` that is in the shared model but not here
     /// (restored from a previous session), under the id the model already has. Pages load
     /// when their tab is first shown. Returns the workspace's own active tab, if restored.
-    /// The engine-view path only: the content-thread path (an experiment) restores nothing.
+    /// On the content thread a tab gets its place in the strip here and its page when shown.
     fn adopt_workspace_tabs(&mut self, workspace: hiwave_core::types::WorkspaceId) -> Option<u64> {
-        if self.page_tabs.is_some() {
-            return None;
-        }
         let (saved, active) = match self.app_state.lock() {
             Ok(state) => shell_tabs::unowned_tabs(&state, &self.mirrored_tabs, workspace),
             Err(_) => return None,
         };
+        if let Some(tabs) = self.page_tabs.as_mut() {
+            for tab in &saved {
+                tabs.append(tab.id);
+                self.mirrored_tabs.insert(tab.id);
+                self.pending_load.insert(tab.id, tab.url.clone());
+            }
+            if !saved.is_empty() {
+                info!(saved = saved.len(), "Restored tabs added; each loads when first shown");
+            }
+            return active.or_else(|| saved.first().map(|tab| tab.id));
+        }
         let mut opened: Vec<(EngineViewId, u64, String)> = Vec::new();
         let adopted = shell_tabs::adopt_each(
             &saved,
@@ -1558,6 +1598,10 @@ impl NativeBrowser {
         let Some(id) = self.active_native_id() else {
             return;
         };
+        if self.page_tabs.is_some() {
+            self.wake_page(id);
+            return;
+        }
         if let Some(url) = self.pending_load.remove(&id) {
             self.load_restored(&url);
         }
@@ -1570,6 +1614,18 @@ impl NativeBrowser {
         let Some(workspace) = self.app_state.lock().ok().and_then(|s| s.shell.get_active_workspace().map(|w| w.id)) else {
             return;
         };
+        if let Some(start) = self.page_tabs.as_ref().map(|t| t.active_view()) {
+            let Some(active) = self.adopt_workspace_tabs(workspace) else {
+                return;
+            };
+            // Show the restored tab first: closing the start page while it is the shown one
+            // would show, and so load, whichever tab is next to it.
+            if let Some(index) = self.tab_index_for_id(active) {
+                self.activate_tab_by_index(index);
+            }
+            self.close_tab_by_id(start);
+            return;
+        }
         let start_view = self.tabs.as_ref().map(|t| t.active_view());
         let Some(active) = self.adopt_workspace_tabs(workspace) else {
             return;
@@ -1640,6 +1696,14 @@ impl NativeBrowser {
         // A restored tab that was never shown is closed unloaded: activating it below must not
         // load its page first (a blocking load on the UI thread, just to close it).
         self.pending_load.remove(&id);
+        if let Some(tabs) = self.page_tabs.as_mut() {
+            if tabs.active_index() == index {
+                self.close_active_tab();
+            } else if let Some(page) = tabs.close_inactive(index).and_then(|closed| self.pages.remove(&closed)) {
+                page.close();
+            }
+            return;
+        }
         let active = self.tabs.as_ref().map(|t| t.active_index());
         if active != Some(index) {
             // Closing is defined on the active tab: make it the active one first.
@@ -1701,7 +1765,9 @@ impl NativeBrowser {
             let rows: Vec<TabRow> = tabs
                 .views()
                 .iter()
-                .filter_map(|id| self.pages.get(id).map(|page| (*id, page.state())))
+                // A restored tab with no page yet still has its row: `mirror_tabs` gives it the
+                // saved address and title, and would close a tab that is missing here.
+                .map(|id| (*id, self.pages.get(id).map(|page| page.state()).unwrap_or_default()))
                 .map(|(id, state)| TabRow {
                     id,
                     locked: false,
@@ -2528,7 +2594,19 @@ fn engine_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>) -
         // its queued fetches are not sent (LAT17). Without this the engine's leave-early
         // branches never fire: macOS sets it (webview_rustkit.rs), this builder did not.
         .follows_script_navigation(true)
+        // Copy and paste go through the Windows clipboard. Each tab on the content thread has
+        // an engine of its own, and so has the chrome: left to itself each would keep its own
+        // clipboard, and nothing copied would leave its tab.
+        .system_clipboard(true)
         .request_interceptor(interceptor)
+}
+
+/// The settings of a web page's own engine on the content thread: the shell's, with the
+/// cookie jar every tab shares. Each tab there has an engine of its own, and an engine left
+/// to itself makes its own jar: signing in on one tab would not reach the next. The chrome's
+/// engine is not given this jar, so the app's own pages never carry a site's cookies.
+fn page_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>, jar: &Arc<rustkit_net::CookieJar>) -> EngineBuilder {
+    engine_builder(shield).cookie_jar(Arc::clone(jar))
 }
 
 /// A workspace or tab id as the chrome sends it: a number or a numeric string.
@@ -2565,11 +2643,10 @@ fn lower_view(engine: &Engine, id: EngineViewId) {
 
 /// How long a page's scripts may run, in milliseconds.
 ///
-/// Pages load on the window thread in this shell, so every millisecond a script
-/// runs is a millisecond the window is frozen. 5 s is the parity board's own
-/// budget. (macOS lets pages run for 60 s because its content thread keeps the
-/// window alive; this shell has no such thread yet.) `HIWAVE_SCRIPT_BUDGET_MS`
-/// overrides it.
+/// Chosen when pages loaded on the window thread, where every millisecond a script
+/// runs is a millisecond the window is frozen; `HIWAVE_CONTENT_THREAD=0` still does
+/// that. 5 s is the parity board's own budget. (macOS lets pages run for 60 s, on its
+/// content thread.) `HIWAVE_SCRIPT_BUDGET_MS` overrides it.
 fn script_budget_ms() -> u64 {
     parse_budget(std::env::var("HIWAVE_SCRIPT_BUDGET_MS").ok().as_deref())
 }
@@ -2662,8 +2739,18 @@ pub fn run_native() -> Result<(), String> {
     install_panic_hook();
     print_startup_banner();
 
+    // The engine reads the flag once, at its first use: decide before anything starts.
+    let screenshot = super::screenshot_harness::parse_screenshot_args();
+    let set = std::env::var_os("HIWAVE_CONTENT_THREAD").map(|v| v.to_string_lossy().into_owned());
+    if let Some(value) = content_page::startup_setting(set.as_deref(), screenshot.is_some()) {
+        std::env::set_var("HIWAVE_CONTENT_THREAD", value);
+        // Read it here, so it is fixed from now on, and refuse to start if something above
+        // had already read it: pages would silently take the path the variable had then.
+        content_page::setting_took(value, content_page::enabled())?;
+    }
+
     // Check for screenshot test mode
-    if let Some(config) = super::screenshot_harness::parse_screenshot_args() {
+    if let Some(config) = screenshot {
         info!("Running in screenshot test mode");
         return run_screenshot_mode(config);
     }
@@ -3066,6 +3153,17 @@ mod script_navigation_tests {
         assert!(!rustkit_engine::EngineConfig::default().follows_script_navigation);
     }
 
+    #[test]
+    fn every_page_engine_uses_the_one_cookie_jar() {
+        let jar = Arc::new(rustkit_net::CookieJar::new());
+        for _tab in 0..2 {
+            let builder = super::page_builder(&shield(), &jar);
+            let used = builder.config().cookie_jar.as_ref().expect("a tab's engine is given a jar");
+            assert!(Arc::ptr_eq(used, &jar));
+        }
+        assert!(engine_builder(&shield()).config().cookie_jar.is_none(), "the chrome's engine is not");
+    }
+
     /// A page whose first script leaves, then adds an image the server holds for 2 s.
     const LEAVES: &str = "<html><body><p>leaving</p><script>location.href = '/next';</script><script>var i = document.createElement('img'); i.src = '/slow.png'; document.body.appendChild(i);</script></body></html>";
     const STAYS: &str = "<html><body><p>staying</p><script>var i = document.createElement('img'); i.src = '/slowstay.png'; document.body.appendChild(i);</script></body></html>";
@@ -3144,5 +3242,157 @@ mod script_navigation_tests {
         assert_eq!(engine.take_script_navigation(view), None);
         assert_eq!(stay_count.load(Ordering::SeqCst), 1, "the page that stayed fetched its image");
         assert_eq!(slow_hits.load(Ordering::SeqCst), 0, "and still no left page asked for its image");
+    }
+}
+
+/// With a page on the content thread, every tab has an engine of its own and the chrome has
+/// another. Copy and paste have to cross them, and reach other programs: every engine the shell
+/// builds uses the Windows clipboard.
+///
+/// This test writes to the real clipboard. It puts back the text that was there, and does nothing
+/// (and says so) when the clipboard holds something that is not text, which it could not put back.
+#[cfg(test)]
+mod clipboard_tests {
+    use super::{engine_builder, page_builder};
+    use rustkit_engine::{Engine, EngineBuilder, EngineViewId};
+    use std::sync::Arc;
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_TEXT: u32 = 1;
+    const CF_OEMTEXT: u32 = 7;
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_LOCALE: u32 = 16;
+
+    fn opened() -> bool {
+        for _ in 0..100 {
+            // SAFETY: no window owns the clipboard for this call; the caller closes it.
+            if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The clipboard's text as Windows holds it, and whether it holds anything that is not text.
+    fn raw() -> (Option<String>, bool) {
+        assert!(opened(), "the clipboard opens");
+        let (mut text, mut other, mut format) = (None, false, 0);
+        // SAFETY: the clipboard is open on this thread. The handle is the clipboard's own; it is
+        // locked only while it is read, and `GlobalSize` bounds the read.
+        unsafe {
+            loop {
+                format = EnumClipboardFormats(format);
+                match format {
+                    0 => break,
+                    CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT | CF_LOCALE => {}
+                    _ => other = true,
+                }
+            }
+            if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+                let memory = HGLOBAL(handle.0);
+                let start = GlobalLock(memory) as *const u16;
+                if !start.is_null() {
+                    let units = std::slice::from_raw_parts(start, GlobalSize(memory) / 2);
+                    let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                    text = Some(String::from_utf16_lossy(&units[..len]));
+                    let _ = GlobalUnlock(memory);
+                }
+            }
+            let _ = CloseClipboard();
+        }
+        (text, other)
+    }
+
+    /// Put `text` on the clipboard as it is, or empty the clipboard.
+    fn set_raw(text: Option<&str>) {
+        assert!(opened(), "the clipboard opens");
+        // SAFETY: the clipboard is open on this thread. The memory is this function's until
+        // `SetClipboardData` takes it, and it holds every unit that is copied in.
+        unsafe {
+            let _ = EmptyClipboard();
+            if let Some(text) = text {
+                let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).expect("memory");
+                let start = GlobalLock(memory) as *mut u16;
+                std::ptr::copy_nonoverlapping(units.as_ptr(), start, units.len());
+                let _ = GlobalUnlock(memory);
+                SetClipboardData(CF_UNICODETEXT, HANDLE(memory.0)).expect("the clipboard takes the text");
+            }
+            let _ = CloseClipboard();
+        }
+    }
+
+    const PAGE: &str =
+        r#"<html><body style="margin:0"><input id="q" value="copied in one tab"><input id="e"></body></html>"#;
+
+    /// An engine from `builder` with the test page loaded, as a tab (or the chrome) has.
+    fn with_page(builder: EngineBuilder) -> (Engine, EngineViewId) {
+        let mut engine = builder.build().expect("engine");
+        let view = engine
+            .create_headless_view(rustkit_viewhost::Bounds { x: 0, y: 0, width: 400, height: 100 })
+            .expect("view");
+        engine.load_html(view, PAGE).expect("load");
+        (engine, view)
+    }
+
+    fn focus(engine: &mut Engine, view: EngineViewId, id: &str) {
+        engine.execute_script(view, &format!("document.getElementById('{id}').focus()")).expect("script");
+        assert!(engine.focused_node(view).is_some(), "{id} is focused");
+    }
+
+    /// Ctrl and a letter, as the window sends it.
+    fn ctrl(engine: &mut Engine, view: EngineViewId, letter: &str) -> bool {
+        engine.handle_text_key(view, 0, letter, true, false, false)
+    }
+
+    /// Paste into the empty field and give its value.
+    fn pasted(mut engine: Engine, view: EngineViewId) -> String {
+        focus(&mut engine, view, "e");
+        assert!(ctrl(&mut engine, view, "v"), "paste is handled");
+        engine.execute_script(view, "document.getElementById('e').value").expect("script")
+    }
+
+    #[test]
+    fn text_copied_in_one_tab_is_pasted_in_another_tab_and_in_the_chrome() {
+        let (before, other) = raw();
+        if other {
+            eprintln!("NOT RUN: the clipboard holds something that is not text, which this test could not put back");
+            return;
+        }
+        let outcome = std::panic::catch_unwind(|| {
+            set_raw(None);
+            let shield = Arc::new(crate::shield_adapter::ShieldInterceptHandler::new());
+            let jar = Arc::new(rustkit_net::CookieJar::new());
+            let (mut first, view) = with_page(page_builder(&shield, &jar));
+            focus(&mut first, view, "q");
+            assert!(ctrl(&mut first, view, "a"));
+            ctrl(&mut first, view, "c");
+
+            // A second tab: its own engine on its own thread, as the content thread gives it.
+            let (shield_2, jar_2) = (shield.clone(), jar.clone());
+            let in_tab = std::thread::spawn(move || {
+                let (second, view) = with_page(page_builder(&shield_2, &jar_2));
+                pasted(second, view)
+            })
+            .join()
+            .expect("the second tab's thread");
+            assert!(in_tab.contains("copied in one tab"), "the second tab pasted {in_tab}");
+
+            // The chrome's engine: the address bar.
+            let (chrome, view) = with_page(engine_builder(&shield));
+            let in_chrome = pasted(chrome, view);
+            assert!(in_chrome.contains("copied in one tab"), "the chrome pasted {in_chrome}");
+
+            assert_eq!(raw().0.as_deref(), Some("copied in one tab"), "and another program can paste it");
+        });
+        set_raw(before.as_deref());
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 }

@@ -2870,7 +2870,7 @@ pub struct EngineConfig {
     /// one starts (load budget fix B, owner 2026-12-02).
     pub live_script_stop_ms: Option<u64>,
     /// Copy, cut and paste use the system clipboard (macOS `NSPasteboard`,
-    /// CH2.E3) instead of an in-memory one. Off by default: tests and
+    /// CH2.E3; on Windows the Windows clipboard) instead of an in-memory one. Off by default: tests and
     /// captures must not touch the user's clipboard. The app turns it on.
     pub system_clipboard: bool,
     /// The embedder loads the URL a page's script asks for
@@ -5362,6 +5362,9 @@ mod incremental_restyle_tests;
 // DisplayList::build, selector_matches, compute_style_for_element,
 // load_html) on one Engine; `Engine::new` takes the GPU test guard
 // (hiwave-windows #51).
+#[cfg(all(test, windows, feature = "headless"))]
+#[path = "tests/windows_clipboard_tests.rs"]
+mod windows_clipboard_tests;
 #[cfg(test)]
 #[path = "tests/windows_engine_pins.rs"]
 mod windows_engine_pins;

@@ -239,32 +239,9 @@ pub fn adopt_each<V: Copy>(
 
 /// The file the native shell keeps its workspaces and tabs in. Not `workspace_state.json`:
 /// that is the default (WebView2) build's session, which the native shell can neither
-/// restore nor has any business deleting.
+/// restore nor has any business deleting. One file whether or not pages run on the content
+/// thread: turning that on or off must not lose the open tabs.
 pub const NATIVE_STATE_FILE: &str = "workspace_state.native.json";
-
-/// The content-thread path (HIWAVE_CONTENT_THREAD=1) restores no tabs, so it keeps its own file:
-/// it can neither reopen the engine-view session nor erase it.
-pub const NATIVE_CT_STATE_FILE: &str = "workspace_state.native-ct.json";
-
-/// The state file for this run of the native shell.
-pub fn state_file(content_thread: bool) -> &'static str {
-    if content_thread {
-        NATIVE_CT_STATE_FILE
-    } else {
-        NATIVE_STATE_FILE
-    }
-}
-
-/// Forget every tab the model has. The content-thread path (HIWAVE_CONTENT_THREAD=1) cannot
-/// reopen saved tabs but still saves its own, so without this each such session would add its
-/// tabs to the native file for ever. Returns how many were dropped.
-pub fn drop_unreopenable_tabs(state: &mut AppState) -> usize {
-    let ids: Vec<TabId> = state.shell.list_tabs(None).iter().map(|t| t.id).collect();
-    for id in &ids {
-        let _ = state.shell.close_tab(*id);
-    }
-    ids.len()
-}
 
 /// What to do with a saved tab's address when its tab is first shown.
 #[derive(Debug, PartialEq, Eq)]
@@ -432,18 +409,6 @@ mod tests {
     }
 
     #[test]
-    fn the_content_thread_path_drops_the_tabs_it_cannot_reopen() {
-        let mut s = state("drop_ct");
-        for n in 0..3 {
-            saved_tab(&mut s, &format!("https://old{n}.test/"));
-        }
-        assert_eq!(drop_unreopenable_tabs(&mut s), 3);
-        assert!(s.shell.list_tabs(None).is_empty());
-        assert!(s.shell.get_active_workspace().unwrap().tabs.is_empty());
-        assert_eq!(drop_unreopenable_tabs(&mut s), 0);
-    }
-
-    #[test]
     fn a_saved_address_is_parsed_not_typed() {
         assert_eq!(restore_action("hiwave://about"), Restore::About);
         assert_eq!(restore_action("https://a.test/x?y=1"), Restore::Page("https://a.test/x?y=1".into()));
@@ -453,22 +418,6 @@ mod tests {
         for nothing in ["about:blank", "data:text/html,hi", "javascript:alert(1)", "hiwave://settings", "not a url", ""] {
             assert_eq!(restore_action(nothing), Restore::Nothing, "{nothing:?}");
         }
-    }
-
-    #[test]
-    fn the_content_thread_path_never_touches_the_engine_view_session_file() {
-        assert_ne!(state_file(true), state_file(false));
-        assert_ne!(state_file(true), "workspace_state.json");
-        let mut s = state("ct_file");
-        s.workspace_state_file = state_file(false).to_string();
-        saved_tab(&mut s, "https://kept.test/");
-        s.save_workspace_state().unwrap();
-        let kept = std::fs::read(s.config.data_dir.join(state_file(false))).unwrap();
-        // A content-thread run drops its own tabs and saves to its own file.
-        s.workspace_state_file = state_file(true).to_string();
-        assert!(drop_unreopenable_tabs(&mut s) >= 1);
-        s.save_workspace_state().unwrap();
-        assert_eq!(std::fs::read(s.config.data_dir.join(state_file(false))).unwrap(), kept);
     }
 
     #[test]
@@ -589,10 +538,6 @@ mod tests {
         let mut mirrored = HashSet::new();
         let id = alloc_tab_id();
         reconcile(&mut s, &mut mirrored, &[tab(id, "https://n.test/", "N", true)]);
-        s.save_workspace_state().unwrap();
-        // The content-thread run, its drop and its save: the default file is still untouched.
-        s.workspace_state_file = state_file(true).to_string();
-        drop_unreopenable_tabs(&mut s);
         s.save_workspace_state().unwrap();
         assert_eq!(std::fs::read(&default).unwrap(), bytes);
     }

@@ -86,6 +86,25 @@ impl<Id: TabId> TabModel<Id> {
         }
     }
 
+    /// Append a tab without selecting it: a tab restored from the last session, which
+    /// starts nothing until it is first shown.
+    pub fn append(&mut self, view: Id) {
+        self.views.push(view);
+    }
+
+    /// Close a tab that is not showing. The selection stays on the same tab, so there is
+    /// no switch to apply. `None` for the active tab ([`Self::close_active`] decides what
+    /// shows next) and for an index out of range.
+    pub fn close_inactive(&mut self, index: usize) -> Option<Id> {
+        if index >= self.views.len() || index == self.active {
+            return None;
+        }
+        if index < self.active {
+            self.active -= 1;
+        }
+        Some(self.views.remove(index))
+    }
+
     /// Close the active tab.
     ///
     /// Returns `None` when this is the last tab — **the model never empties
@@ -187,6 +206,29 @@ mod tests {
         assert_eq!(closed, v(3));
         assert_eq!(switch.current, v(2));
         assert_eq!(m.active_index(), 1);
+    }
+
+    #[test]
+    fn a_restored_tab_is_appended_without_being_selected() {
+        let mut m = TabModel::new(v(1));
+        m.append(v(2));
+        m.append(v(3));
+        assert_eq!(m.views(), &[v(1), v(2), v(3)]);
+        assert_eq!(m.active_view(), v(1), "restoring tabs shows none of them");
+    }
+
+    #[test]
+    fn closing_a_background_tab_keeps_the_shown_one() {
+        let mut m = model_of(&[1, 2, 3, 4]);
+        m.activate(2).expect("select tab 3");
+        assert_eq!(m.close_inactive(0), Some(v(1)), "one before it: the index moves with the tab");
+        assert_eq!(m.active_view(), v(3));
+        assert_eq!(m.close_inactive(2), Some(v(4)), "one after it");
+        assert_eq!(m.active_view(), v(3));
+        assert_eq!(m.views(), &[v(2), v(3)]);
+        assert_eq!(m.close_inactive(1), None, "the shown tab is close_active's");
+        assert_eq!(m.close_inactive(9), None);
+        assert_eq!(m.count(), 2);
     }
 
     #[test]
