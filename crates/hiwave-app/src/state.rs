@@ -1247,7 +1247,8 @@ impl AppState {
         }
     }
 
-    pub fn prepare_download_path(&self, url: &str) -> PathBuf {
+    /// Where to save the download from `url`. `None` when the folder's path leaves too little room.
+    pub fn prepare_download_path(&self, url: &str) -> Option<PathBuf> {
         self.ensure_download_dir();
         let file_name = Self::suggested_download_name(url, self.next_download_id);
         Self::unique_file_path(&self.config.download_dir, &file_name)
@@ -1444,17 +1445,30 @@ impl AppState {
 
     /// The name of the next copy of `base` + `extension`, within the length limit.
     fn numbered_name(base: &str, counter: u32, extension: &str, limit: usize) -> String {
+        // As in `fit_name`, only a short extension is kept as one.
+        let (base, extension) = if utf16_len(extension) <= 20 {
+            (base.to_string(), extension)
+        } else {
+            (format!("{base}{extension}"), "")
+        };
         let suffix = format!("-{counter}{extension}");
-        let base = utf16_prefix(base, limit.saturating_sub(utf16_len(&suffix)));
+        let base = utf16_prefix(&base, limit.saturating_sub(utf16_len(&suffix)));
         format!("{base}{suffix}")
     }
 
-    fn unique_file_path(dir: &Path, file_name: &str) -> PathBuf {
+    fn unique_file_path(dir: &Path, file_name: &str) -> Option<PathBuf> {
         let limit = name_limit(dir);
+        if limit < MIN_DOWNLOAD_NAME {
+            return None;
+        }
         let file_name = &name_within(file_name, limit);
         let mut candidate = dir.join(file_name);
+        // An extension too long to keep can leave a name that still does not fit.
+        if utf16_len(file_name) > limit {
+            return None;
+        }
         if !candidate.exists() {
-            return candidate;
+            return Some(candidate);
         }
         let (base, extension) = match file_name.rfind('.') {
             Some(idx) if idx > 0 => (file_name[..idx].to_string(), file_name[idx..].to_string()),
@@ -1465,7 +1479,7 @@ impl AppState {
             let next_name = Self::numbered_name(&base, counter, &extension, limit);
             candidate = dir.join(&next_name);
             if !candidate.exists() {
-                return candidate;
+                return Some(candidate);
             }
             counter += 1;
         }
@@ -1946,13 +1960,17 @@ impl HiWaveExport {
 /// The longest name a download is given, in UTF-16 units (what Windows counts).
 const MAX_DOWNLOAD_NAME: usize = 255;
 
-/// The longest full path Windows saves to by default, in UTF-16 units.
-const MAX_DOWNLOAD_PATH: usize = 259;
+/// The longest full path a download is saved to, in UTF-16 units: what Windows allows by default
+/// (259), less the `:Zone.Identifier` stream name it adds to a saved file.
+const MAX_DOWNLOAD_PATH: usize = 259 - 16;
+
+/// The least room a folder must leave for a name, its extension and a copy number.
+const MIN_DOWNLOAD_NAME: usize = 16;
 
 /// The longest name that can be saved in `dir`.
 fn name_limit(dir: &Path) -> usize {
     let taken = utf16_len(&dir.to_string_lossy()) + 1;
-    MAX_DOWNLOAD_PATH.saturating_sub(taken).clamp(32, MAX_DOWNLOAD_NAME)
+    MAX_DOWNLOAD_PATH.saturating_sub(taken).min(MAX_DOWNLOAD_NAME)
 }
 
 /// `name` within `limit`, checked as it will be saved: a cut can change both its extension and
@@ -2429,13 +2447,29 @@ mod download_name_tests {
     #[test]
     fn a_long_name_fits_the_folder_it_is_saved_in() {
         let dir = Path::new(r"C:\Users\someone\Downloads");
-        for name in [format!("{}.txt", "a".repeat(251)), format!("{}.lnkx.{}", "a".repeat(220), "c".repeat(25))] {
-            let path = AppState::unique_file_path(dir, &name);
-            let path = path.to_str().unwrap();
-            assert!(path.len() <= 259, "{}", path.len());
-            assert!(!path.ends_with(".lnk"), "{path}");
-        }
-        assert!(AppState::unique_file_path(dir, &format!("{}.txt", "a".repeat(251))).to_str().unwrap().ends_with(".txt"));
+        let limit = name_limit(dir);
+        let save = |name: &str| AppState::unique_file_path(dir, name).unwrap().to_str().unwrap().to_string();
+        let long = save(&format!("{}.txt", "a".repeat(251)));
+        assert!(long.ends_with(".txt"), "{long}");
+        // Room is left for the stream Windows adds to a saved file.
+        assert_eq!(long.len() + ":Zone.Identifier".len(), 259);
+        // Cut exactly after ".lnk", so only the check after the cut renames it.
+        let cut = save(&format!("{}.lnkx.{}", "a".repeat(limit - 4), "c".repeat(25)));
+        assert!(cut.ends_with(".download") && cut.len() <= long.len(), "{cut}");
+    }
+
+    #[test]
+    fn a_folder_with_too_little_room_is_refused() {
+        let dir = |len: usize| PathBuf::from(format!(r"C:\{}", "d".repeat(len - 3)));
+        assert_eq!(AppState::unique_file_path(&dir(227), "a.txt"), None);
+        assert_eq!(AppState::unique_file_path(&dir(250), "a.txt"), None);
+        let tight = AppState::unique_file_path(&dir(226), "abcdefghijklmnopqrst.txt").unwrap();
+        assert_eq!(tight.to_str().unwrap().len(), 243);
+        // An extension too long to keep is not allowed to push the name past the room left.
+        let odd = AppState::unique_file_path(&dir(226), &format!("a.{}", "c".repeat(20)));
+        assert!(odd.is_none_or(|p| p.to_str().unwrap().len() <= 243));
+        let next = AppState::numbered_name("a", 1, &format!(".{}", "c".repeat(300)), 40);
+        assert!(next.len() == 40 && next.ends_with("-1"), "{next}");
     }
 
     #[test]
@@ -2445,7 +2479,7 @@ mod download_name_tests {
         let com = name(&format!("dl/COM1{spaces}x.txt"));
         assert!(com.starts_with("_COM1") && com.ends_with(".txt") && com.len() <= 255, "{com}");
         let dir = Path::new(r"C:\Users\someone\Downloads");
-        let path = AppState::unique_file_path(dir, &format!("NUL{}x", " ".repeat(240)));
+        let path = AppState::unique_file_path(dir, &format!("NUL{}x", " ".repeat(240))).unwrap();
         assert_eq!(path.file_name().unwrap(), "_NUL");
     }
 
