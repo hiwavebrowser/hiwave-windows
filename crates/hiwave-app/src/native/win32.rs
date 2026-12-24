@@ -2570,25 +2570,6 @@ fn find_state_payload(raw: &str, query: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({ "count": count, "index": index, "query": query }))
 }
 
-/// The native stack a script turn may use on the thread that calls this (the window thread, in
-/// `run_native`), for `rustkit_engine::set_thread_native_stack_budget`: half the stack the
-/// thread really has, which leaves the other half to the shell's own frames. The content
-/// thread and macOS's window thread take the same half. The engine's fallback is 1 MiB,
-/// sized for a 2 MiB thread; this one is linked with 16 MiB (`.cargo/config.toml`), and the
-/// size is read from the OS so a binary linked otherwise still gets a budget that fits it.
-fn window_thread_stack_budget() -> Option<usize> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
-    }
-    let (mut low, mut high) = (0usize, 0usize);
-    // SAFETY: the call only writes the calling thread's own stack bounds into the two
-    // locals it is given.
-    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-    let stack = high.checked_sub(low).filter(|bytes| *bytes > 0)?;
-    Some(stack / 2)
-}
-
 /// The engine settings every page engine here uses (the chrome's, and the content
 /// thread's when it is on).
 fn engine_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>) -> EngineBuilder {
@@ -2751,13 +2732,11 @@ fn install_panic_hook() {
 ///
 /// This function is called from main.rs when the `native-win32` feature is enabled.
 pub fn run_native() -> Result<(), String> {
+    // The window thread runs page script too: the chrome's own pages always, and a web page
+    // when the content thread is off (`HIWAVE_CONTENT_THREAD=0`, screenshot mode).
     give_this_thread_its_script_budget();
     install_panic_hook();
     print_startup_banner();
-    // The window thread runs page script too: the chrome's own pages always, and a web page
-    // when the content thread is off (`HIWAVE_CONTENT_THREAD=0`, screenshot mode).
-    rustkit_engine::set_thread_native_stack_budget(window_thread_stack_budget());
-
     // The engine reads the flag once, at its first use: decide before anything starts.
     let screenshot = super::screenshot_harness::parse_screenshot_args();
     let set = std::env::var_os("HIWAVE_CONTENT_THREAD").map(|v| v.to_string_lossy().into_owned());
@@ -3222,7 +3201,7 @@ mod script_navigation_tests {
         let fallback = stringify_depth_reached(|| None);
         let half = stringify_depth_reached(|| Some(8 * 1024 * 1024));
         assert!(fallback >= 64 && half >= 4 * fallback, "the probe measures the budget: {fallback} then {half}");
-        let shell = stringify_depth_reached(super::window_thread_stack_budget);
+        let shell = stringify_depth_reached(|| Some(super::give_this_thread_its_script_budget()));
         assert_eq!(shell, half, "the shell's budget reaches what half of 16 MiB does (the fallback: {fallback})");
     }
 
@@ -3264,10 +3243,7 @@ var deep = {
 'ready'
 "#;
 
-    /// Page scripts that go as deep as the engine lets them, in source, in calls and in data.
-    ///
-    /// Not here yet: a chain of `new`. Its answer does not depend on this budget; it joins the list
-    /// with the engine refresh that brings hiwave-macos #2222 (`parse_depth_shapes.rs`).
+    /// Page scripts that go deep in source, in calls and in data.
     const DEEP_SCRIPTS: &[(&str, &str)] = &[
         ("source arrays", "deep.source('[', '0', ']')"),
         ("source parentheses", "deep.source('(', '0', ')')"),
@@ -3390,7 +3366,7 @@ var deep = {
         let answers = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
-                rustkit_engine::set_thread_native_stack_budget(super::window_thread_stack_budget());
+                super::give_this_thread_its_script_budget();
                 let mut engine = engine_builder(&shield()).build().expect("engine");
                 let view = engine
                     .create_headless_view(rustkit_viewhost::Bounds { x: 0, y: 0, width: 200, height: 100 })
