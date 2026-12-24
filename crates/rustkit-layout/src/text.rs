@@ -1525,13 +1525,12 @@ pub(crate) const WORD_SHAPE_WARMUP_CHARS: usize = 40_000;
 /// longer run is shaped whole and comes out unkerned exactly as before; composing it would kern it.
 pub(crate) const WORD_COMPOSE_MAX_UNITS: usize = 10_240;
 
-/// The word shaper's switch, `RUSTKIT_WORD_SHAPE` (read once): `off` shapes every run whole (A/B);
-/// `verify` also shapes every run taken from the word store whole and panics if the two differ
-/// in any glyph, position or advance, so a capture's bytes cannot depend on when a face's
-/// off-thread probe answered.
+/// Word shaping is always on in production; unit tests can enable `Verify`
+/// mode per thread via `WORD_SHAPE_VERIFY` to cross-check composed runs
+/// against whole-run shaping.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
 enum WordShapeMode {
-    Off,
     On,
     Verify,
 }
@@ -1546,12 +1545,7 @@ fn word_shape_mode() -> WordShapeMode {
     if WORD_SHAPE_VERIFY.with(|v| v.get()) {
         return WordShapeMode::Verify;
     }
-    static MODE: std::sync::OnceLock<WordShapeMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("RUSTKIT_WORD_SHAPE").as_deref() {
-        Ok("off") | Ok("0") => WordShapeMode::Off,
-        Ok("verify") => WordShapeMode::Verify,
-        _ => WordShapeMode::On,
-    })
+    WordShapeMode::On
 }
 
 /// WORD-SHAPE-CACHE verify: `composed` (from the word store) must be `whole` exactly, every field
@@ -1817,10 +1811,10 @@ thread_local! {
         std::cell::RefCell::new(crate::pass_memo::PassMemo::new(&TEXT_PASS_MEMO_BUDGET));
 }
 
-/// `RUSTKIT_TEXT_PASS_MEMO`: `off` (or `0`) turns the pass wrap and line-run memos off (A/B);
-/// `verify` recomputes every hit uncached and panics, naming the field, when the two differ (a
-/// key that misses an input); anything else is on (the default). Read once.
+/// Pass wrap and line-run memos are always on in production; unit tests can
+/// override to `Off` or `Verify` per thread via `PASS_MEMO_OFF` / `PASS_MEMO_VERIFY`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum PassMemoMode {
     Off,
     On,
@@ -1837,12 +1831,7 @@ pub(crate) fn pass_memo_mode() -> PassMemoMode {
             return PassMemoMode::Verify;
         }
     }
-    static MODE: std::sync::OnceLock<PassMemoMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("RUSTKIT_TEXT_PASS_MEMO").as_deref() {
-        Ok("off") | Ok("0") => PassMemoMode::Off,
-        Ok("verify") => PassMemoMode::Verify,
-        _ => PassMemoMode::On,
-    })
+    PassMemoMode::On
 }
 
 pub(crate) fn pass_memo_on() -> bool {
@@ -2458,7 +2447,6 @@ impl TextShaper {
             return Ok(None);
         }
         match word_shape_mode() {
-            WordShapeMode::Off => return Ok(None),
             WordShapeMode::On => {}
             WordShapeMode::Verify => {
                 // Every run taken from the store is also shaped whole and must be identical.

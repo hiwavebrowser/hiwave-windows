@@ -91,7 +91,7 @@ class Config(unittest.TestCase):
             cfg(member_tier="medium")
 
     def test_skipped_stages_are_left_out(self):
-        self.assertNotIn("app2", [n for n, _, _ in stages.stages(cfg('stages_skip = ["app2"]'))])
+        self.assertNotIn("app1", [n for n, _, _ in stages.stages(cfg('stages_skip = ["app1"]'))])
 
     # DETERMINISTIC-AB (Atlas 2026-11-30): the A/B's clock is a batch setting, the real clock until a batch
     # side by side has shown the pinned one's flake count and wall time.
@@ -563,9 +563,19 @@ class GatedHeadMovedHead(unittest.TestCase):
             m.gated_head = True
             self.assertEqual(stages.pull_head_problems([m], {7: later}.get, lambda pr: stages.pr_ancestor(wt, pr)), [])
 
-    def merge(self, d, gated, online=False):
+    def merge(self, d, gated, online=False, labels=("r1-clear",), r2="PASS"):
         import unittest.mock as mock
+        import review
         _, wt, base, reviewed, later = self.repos(d)
+        # GATE-R2-FROM-REVIEWS: online, the merge stage reads R2 from the reviews on the member's head.
+        doc = {"reviews": [{"body": "R2 %s (head %s)" % (r2, reviewed), "commit": {"oid": reviewed},
+                            "submittedAt": "2026-12-01T10:00:00Z", "state": "COMMENTED",
+                            "author": {"login": "reviewer-account"}, "authorAssociation": "COLLABORATOR"}]}
+
+        def review_doc(pr):
+            if r2 == "GH-ERROR":
+                raise RuntimeError("gh pr view %d (reviews): HTTP 502" % pr)
+            return doc
         run = Path(d) / "run"
         (run / "bins").mkdir(parents=True)
         want = git(wt, "merge-tree", "--write-tree", base, reviewed)
@@ -589,7 +599,8 @@ class GatedHeadMovedHead(unittest.TestCase):
         (run / "parity-capture").write_bytes(b"bin")
         with mock.patch.object(stages, "gate0", lambda c, t: True), mock.patch.object(stages, "warn_check", lambda *a: True), \
                 mock.patch.object(stages, "pcbank", pcbank), mock.patch.object(stages, "test_builds", lambda *a: True), \
-                mock.patch.object(stages, "gh_pr", lambda pr: {"head": later, "labels": ["r1-clear"], "base": "develop"}):
+                mock.patch.object(stages, "gh_pr", lambda pr: {"head": later, "labels": list(labels), "base": "develop"}), \
+                mock.patch.object(review, "gh_review_doc", review_doc):
             ok = stages.stage_merge(ctx)
         return ok, logs, wt, reviewed, later
 
@@ -606,6 +617,28 @@ class GatedHeadMovedHead(unittest.TestCase):
             ok, logs, wt, reviewed, later = self.merge(d, gated=True, online=True)
             self.assertTrue(ok, logs)
             self.assertEqual(git(wt, "rev-parse", "HEAD^2"), reviewed)
+
+    def test_stage_merge_reads_r2_from_the_reviews_not_the_labels(self):
+        # GATE-R2-FROM-REVIEWS red case: a bot flipped the label to r2-pass, the latest R2 review on the head FAILs.
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, *_ = self.merge(d, gated=True, online=True, labels=["r2-pass"], r2="FAIL")
+            self.assertFalse(ok)
+            self.assertTrue(any("STOP: #7" in l and "R2 FAIL" in l for l in logs), logs)
+        # ... and with no label at all, an R2 PASS review on the head is enough.
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, *_ = self.merge(d, gated=True, online=True, labels=[], r2="PASS")
+            self.assertTrue(ok, logs)
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, *_ = self.merge(d, gated=True, online=True, labels=["r2-pass", "no-check"], r2="PASS")
+            self.assertFalse(ok)
+            self.assertTrue(any("no-check" in l for l in logs), logs)
+
+    def test_stage_merge_stops_on_a_github_error_reading_the_reviews(self):
+        # R2 on #1978: a gh failure is a STOP line, as in preflight, not a traceback.
+        with tempfile.TemporaryDirectory() as d:
+            ok, logs, *_ = self.merge(d, gated=True, online=True, labels=[], r2="GH-ERROR")
+            self.assertFalse(ok)
+            self.assertTrue(any(l.startswith("STOP: #7 review check") and "HTTP 502" in l for l in logs), logs)
 
     def test_stage_merge_still_stops_on_a_moved_head_without_the_option(self):
         with tempfile.TemporaryDirectory() as d:

@@ -2610,6 +2610,10 @@ fn engine_builder(shield: &Arc<crate::shield_adapter::ShieldInterceptHandler>) -
         // its queued fetches are not sent (LAT17). Without this the engine's leave-early
         // branches never fire: macOS sets it (webview_rustkit.rs), this builder did not.
         .follows_script_navigation(true)
+        // Copy and paste go through the Windows clipboard. Each tab on the content thread has
+        // an engine of its own, and so has the chrome: left to itself each would keep its own
+        // clipboard, and nothing copied would leave its tab.
+        .system_clipboard(true)
         .request_interceptor(interceptor)
 }
 
@@ -2702,6 +2706,28 @@ fn print_startup_banner() {
 }
 
 /// Install panic hook for structured crash logging.
+/// The calling thread's stack, in bytes, as Windows reports it.
+fn thread_stack_bytes() -> usize {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: the call only writes the calling thread's two stack limits.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    high - low
+}
+
+/// The window thread runs the chrome's own script, and a page's when pages are not on their own
+/// thread. Half its real stack is the budget for script that recurses in native code, as on a
+/// page's thread; a thread that sets none gets the engine's 1 MiB, and a script that Chrome
+/// runs can then fail here. Call it before the first engine is built. The budget, in bytes.
+fn give_this_thread_its_script_budget() -> usize {
+    let budget = thread_stack_bytes() / 2;
+    rustkit_engine::set_thread_native_stack_budget(Some(budget));
+    budget
+}
+
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
@@ -2725,6 +2751,7 @@ fn install_panic_hook() {
 ///
 /// This function is called from main.rs when the `native-win32` feature is enabled.
 pub fn run_native() -> Result<(), String> {
+    give_this_thread_its_script_budget();
     install_panic_hook();
     print_startup_banner();
     // The window thread runs page script too: the chrome's own pages always, and a web page
@@ -2736,6 +2763,9 @@ pub fn run_native() -> Result<(), String> {
     let set = std::env::var_os("HIWAVE_CONTENT_THREAD").map(|v| v.to_string_lossy().into_owned());
     if let Some(value) = content_page::startup_setting(set.as_deref(), screenshot.is_some()) {
         std::env::set_var("HIWAVE_CONTENT_THREAD", value);
+        // Read it here, so it is fixed from now on, and refuse to start if something above
+        // had already read it: pages would silently take the path the variable had then.
+        content_page::setting_took(value, content_page::enabled())?;
     }
 
     // Check for screenshot test mode
@@ -2955,6 +2985,63 @@ fn chrono_lite_timestamp() -> String {
         .unwrap_or_default()
         .as_secs();
     super::screenshot_harness::utc_timestamp_from_secs(secs)
+}
+
+#[cfg(test)]
+mod script_budget_tests {
+    use super::{engine_builder, give_this_thread_its_script_budget, thread_stack_bytes};
+    use std::sync::Arc;
+
+    const MIB: usize = 1 << 20;
+
+    /// Whether an engine built now on this thread turns arrays nested `depth` deep into JSON.
+    /// The built-in recurses in native code, once for each level.
+    fn nests(depth: usize) -> bool {
+        let shield = Arc::new(crate::shield_adapter::ShieldInterceptHandler::new());
+        let mut engine = engine_builder(&shield).build().expect("engine");
+        let view = engine
+            .create_headless_view(rustkit_viewhost::Bounds { x: 0, y: 0, width: 200, height: 100 })
+            .expect("view");
+        engine.load_html(view, "<html><body></body></html>").expect("load");
+        let script = format!(
+            "(function () {{ var top = [], a = top; \
+             for (var i = 0; i < {depth}; i++) {{ var b = []; a.push(b); a = b; }} \
+             try {{ return JSON.stringify(top).length > {depth} ? 'deep-ok' : 'short'; }} \
+             catch (e) {{ return e.name; }} }})()"
+        );
+        // The answer comes back as the value is printed, the text in quotes.
+        let answer = engine.execute_script(view, &script).expect("script");
+        match (answer.contains("deep-ok"), answer.contains("RangeError")) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => panic!("{depth} nested arrays: {answer}"),
+        }
+    }
+
+    #[test]
+    fn a_threads_stack_is_read_from_windows() {
+        let bytes = std::thread::Builder::new().stack_size(4 * MIB).spawn(thread_stack_bytes).unwrap().join().unwrap();
+        assert!((4 * MIB..5 * MIB).contains(&bytes), "a 4 MiB thread reports {bytes}");
+    }
+
+    /// On a thread with the window thread's 16 MiB: nesting that is too deep for the engine's
+    /// own 1 MiB budget is fine once the thread has been given half its stack.
+    #[test]
+    fn the_window_thread_gets_half_its_stack_for_script_that_recurses_natively() {
+        std::thread::Builder::new()
+            .stack_size(16 * MIB)
+            .spawn(|| {
+                let too_deep = (8..=20)
+                    .map(|power| 1usize << power)
+                    .find(|&depth| !nests(depth))
+                    .expect("some depth is too deep for the 1 MiB budget");
+                assert_eq!(give_this_thread_its_script_budget() / MIB, 8, "half of 16 MiB");
+                assert!(nests(too_deep), "{too_deep} nested arrays, with the thread's budget set");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -3417,5 +3504,157 @@ var deep = {
         assert_eq!(engine.take_script_navigation(view), None);
         assert_eq!(stay_count.load(Ordering::SeqCst), 1, "the page that stayed fetched its image");
         assert_eq!(slow_hits.load(Ordering::SeqCst), 0, "and still no left page asked for its image");
+    }
+}
+
+/// With a page on the content thread, every tab has an engine of its own and the chrome has
+/// another. Copy and paste have to cross them, and reach other programs: every engine the shell
+/// builds uses the Windows clipboard.
+///
+/// This test writes to the real clipboard. It puts back the text that was there, and does nothing
+/// (and says so) when the clipboard holds something that is not text, which it could not put back.
+#[cfg(test)]
+mod clipboard_tests {
+    use super::{engine_builder, page_builder};
+    use rustkit_engine::{Engine, EngineBuilder, EngineViewId};
+    use std::sync::Arc;
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_TEXT: u32 = 1;
+    const CF_OEMTEXT: u32 = 7;
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_LOCALE: u32 = 16;
+
+    fn opened() -> bool {
+        for _ in 0..100 {
+            // SAFETY: no window owns the clipboard for this call; the caller closes it.
+            if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The clipboard's text as Windows holds it, and whether it holds anything that is not text.
+    fn raw() -> (Option<String>, bool) {
+        assert!(opened(), "the clipboard opens");
+        let (mut text, mut other, mut format) = (None, false, 0);
+        // SAFETY: the clipboard is open on this thread. The handle is the clipboard's own; it is
+        // locked only while it is read, and `GlobalSize` bounds the read.
+        unsafe {
+            loop {
+                format = EnumClipboardFormats(format);
+                match format {
+                    0 => break,
+                    CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT | CF_LOCALE => {}
+                    _ => other = true,
+                }
+            }
+            if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
+                let memory = HGLOBAL(handle.0);
+                let start = GlobalLock(memory) as *const u16;
+                if !start.is_null() {
+                    let units = std::slice::from_raw_parts(start, GlobalSize(memory) / 2);
+                    let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                    text = Some(String::from_utf16_lossy(&units[..len]));
+                    let _ = GlobalUnlock(memory);
+                }
+            }
+            let _ = CloseClipboard();
+        }
+        (text, other)
+    }
+
+    /// Put `text` on the clipboard as it is, or empty the clipboard.
+    fn set_raw(text: Option<&str>) {
+        assert!(opened(), "the clipboard opens");
+        // SAFETY: the clipboard is open on this thread. The memory is this function's until
+        // `SetClipboardData` takes it, and it holds every unit that is copied in.
+        unsafe {
+            let _ = EmptyClipboard();
+            if let Some(text) = text {
+                let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).expect("memory");
+                let start = GlobalLock(memory) as *mut u16;
+                std::ptr::copy_nonoverlapping(units.as_ptr(), start, units.len());
+                let _ = GlobalUnlock(memory);
+                SetClipboardData(CF_UNICODETEXT, HANDLE(memory.0)).expect("the clipboard takes the text");
+            }
+            let _ = CloseClipboard();
+        }
+    }
+
+    const PAGE: &str =
+        r#"<html><body style="margin:0"><input id="q" value="copied in one tab"><input id="e"></body></html>"#;
+
+    /// An engine from `builder` with the test page loaded, as a tab (or the chrome) has.
+    fn with_page(builder: EngineBuilder) -> (Engine, EngineViewId) {
+        let mut engine = builder.build().expect("engine");
+        let view = engine
+            .create_headless_view(rustkit_viewhost::Bounds { x: 0, y: 0, width: 400, height: 100 })
+            .expect("view");
+        engine.load_html(view, PAGE).expect("load");
+        (engine, view)
+    }
+
+    fn focus(engine: &mut Engine, view: EngineViewId, id: &str) {
+        engine.execute_script(view, &format!("document.getElementById('{id}').focus()")).expect("script");
+        assert!(engine.focused_node(view).is_some(), "{id} is focused");
+    }
+
+    /// Ctrl and a letter, as the window sends it.
+    fn ctrl(engine: &mut Engine, view: EngineViewId, letter: &str) -> bool {
+        engine.handle_text_key(view, 0, letter, true, false, false)
+    }
+
+    /// Paste into the empty field and give its value.
+    fn pasted(mut engine: Engine, view: EngineViewId) -> String {
+        focus(&mut engine, view, "e");
+        assert!(ctrl(&mut engine, view, "v"), "paste is handled");
+        engine.execute_script(view, "document.getElementById('e').value").expect("script")
+    }
+
+    #[test]
+    fn text_copied_in_one_tab_is_pasted_in_another_tab_and_in_the_chrome() {
+        let (before, other) = raw();
+        if other {
+            eprintln!("NOT RUN: the clipboard holds something that is not text, which this test could not put back");
+            return;
+        }
+        let outcome = std::panic::catch_unwind(|| {
+            set_raw(None);
+            let shield = Arc::new(crate::shield_adapter::ShieldInterceptHandler::new());
+            let jar = Arc::new(rustkit_net::CookieJar::new());
+            let (mut first, view) = with_page(page_builder(&shield, &jar));
+            focus(&mut first, view, "q");
+            assert!(ctrl(&mut first, view, "a"));
+            ctrl(&mut first, view, "c");
+
+            // A second tab: its own engine on its own thread, as the content thread gives it.
+            let (shield_2, jar_2) = (shield.clone(), jar.clone());
+            let in_tab = std::thread::spawn(move || {
+                let (second, view) = with_page(page_builder(&shield_2, &jar_2));
+                pasted(second, view)
+            })
+            .join()
+            .expect("the second tab's thread");
+            assert!(in_tab.contains("copied in one tab"), "the second tab pasted {in_tab}");
+
+            // The chrome's engine: the address bar.
+            let (chrome, view) = with_page(engine_builder(&shield));
+            let in_chrome = pasted(chrome, view);
+            assert!(in_chrome.contains("copied in one tab"), "the chrome pasted {in_chrome}");
+
+            assert_eq!(raw().0.as_deref(), Some("copied in one tab"), "and another program can paste it");
+        });
+        set_raw(before.as_deref());
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 }

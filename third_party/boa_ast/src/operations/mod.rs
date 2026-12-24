@@ -367,6 +367,40 @@ where
     node.visit_with(&mut ContainsVisitor(symbol)).is_break()
 }
 
+/// Returns `true` if the node uses syntax that is only valid inside the code around it, so that the text of a
+/// function holding it cannot be parsed again on its own: a private name (`#x`, `o.#x`, `#x in o`) or
+/// `import.meta`. It looks at every nested node, so a function that only holds a class with private names of
+/// its own is reported too (a conservative answer: it is then compiled from the tree, as before).
+#[must_use]
+pub fn contains_outer_only_syntax<N>(node: &N) -> bool
+where
+    N: VisitWith,
+{
+    struct OuterOnly;
+
+    impl<'ast> Visitor<'ast> for OuterOnly {
+        type BreakTy = ();
+
+        fn visit_private_name(&mut self, _: &'ast crate::function::PrivateName) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+
+        fn visit_private_property_access(&mut self, _: &'ast PrivatePropertyAccess) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+
+        fn visit_binary_in_private(&mut self, _: &'ast BinaryInPrivate) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+
+        fn visit_import_meta(&mut self, _: &'ast crate::expression::ImportMeta) -> ControlFlow<()> {
+            ControlFlow::Break(())
+        }
+    }
+
+    node.visit_with(&mut OuterOnly).is_break()
+}
+
 /// Returns true if the node contains an identifier reference with name `arguments`.
 ///
 /// This is equivalent to the [`ContainsArguments`][spec] syntax operation in the spec.
@@ -2500,7 +2534,11 @@ impl<'ast> Visitor<'ast> for AnnexBFunctionDeclarationNamesVisitor<'_> {
     ) -> ControlFlow<Self::BreakTy> {
         self.visit(node.body())?;
 
-        if let IterableLoopInitializer::Let(node) = node.initializer() {
+        // HIWAVE PATCH (using-runtime): a for-of `using` head is lexically declared.
+        if let IterableLoopInitializer::Let(node)
+        | IterableLoopInitializer::Using(node)
+        | IterableLoopInitializer::AwaitUsing(node) = node.initializer()
+        {
             let bound_names = bound_names(node);
             self.0.retain(|name| !bound_names.contains(name));
         }

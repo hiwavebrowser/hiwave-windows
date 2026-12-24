@@ -995,7 +995,13 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
             Some(ForLoopInitializer::Lexical(decl)) => {
                 let mut scope = Scope::new(self.scope.clone(), false);
                 let names = bound_names(&decl.declaration);
-                if decl.declaration.is_const() {
+                // HIWAVE PATCH (using-runtime): a `using` binding is immutable, like `const`.
+                if decl.declaration.is_const()
+                    || matches!(
+                        decl.declaration,
+                        LexicalDeclaration::Using(_) | LexicalDeclaration::AwaitUsing(_)
+                    )
+                {
                     for name in &names {
                         let name = name.to_js_string(self.interner);
                         scope.create_immutable_binding(name, true);
@@ -1096,9 +1102,12 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
     }
 
     fn visit_for_of_loop_mut(&mut self, node: &'ast mut ForOfLoop) -> ControlFlow<Self::BreakTy> {
+        // HIWAVE PATCH (using-runtime): `using` and `await using` bind like `let` in a for-of head.
         let initializer_bound_names = match node.initializer() {
             IterableLoopInitializer::Let(declaration)
-            | IterableLoopInitializer::Const(declaration) => bound_names(declaration),
+            | IterableLoopInitializer::Const(declaration)
+            | IterableLoopInitializer::Using(declaration)
+            | IterableLoopInitializer::AwaitUsing(declaration) => bound_names(declaration),
             _ => Vec::new(),
         };
         if initializer_bound_names.is_empty() {
@@ -1126,6 +1135,24 @@ impl<'ast> VisitorMut<'ast> for BindingCollectorVisitor<'_> {
                         for ident in bound_names(pattern) {
                             let ident = ident.to_js_string(self.interner);
                             drop(scope.create_mutable_binding(ident, false));
+                        }
+                    }
+                }
+                Some(scope)
+            }
+            // HIWAVE PATCH (using-runtime): a for-of `using` binding is immutable.
+            IterableLoopInitializer::Using(declaration)
+            | IterableLoopInitializer::AwaitUsing(declaration) => {
+                let scope = Scope::new(self.scope.clone(), false);
+                match declaration {
+                    Binding::Identifier(ident) => {
+                        let ident = ident.to_js_string(self.interner);
+                        scope.create_immutable_binding(ident.clone(), true);
+                    }
+                    Binding::Pattern(pattern) => {
+                        for ident in bound_names(pattern) {
+                            let ident = ident.to_js_string(self.interner);
+                            scope.create_immutable_binding(ident, true);
                         }
                     }
                 }
@@ -1831,7 +1858,7 @@ fn global_declaration_instantiation(
                 ) => {
                     for name in bound_names(declaration) {
                         let name = name.to_js_string(interner);
-                        drop(env.create_mutable_binding(name, false));
+                        env.create_immutable_binding(name, true);
                     }
                 }
                 _ => {}
@@ -1867,7 +1894,13 @@ where
     // 3. For each element d of declarations, do
     for d in &declarations {
         // i. If IsConstantDeclaration of d is true, then
-        if let LexicallyScopedDeclaration::LexicalDeclaration(LexicalDeclaration::Const(d)) = d {
+        if let LexicallyScopedDeclaration::LexicalDeclaration(
+            LexicalDeclaration::Const(d)
+            | LexicalDeclaration::Using(d)
+            | LexicalDeclaration::AwaitUsing(d),
+        ) = d
+        {
+            // HIWAVE PATCH (using-runtime): `using` is a constant declaration.
             // a. For each element dn of the BoundNames of d, do
             for dn in bound_names::<'_, VariableList>(d) {
                 // 1. Perform ! env.CreateImmutableBinding(dn, true).
@@ -2226,7 +2259,7 @@ fn function_declaration_instantiation(
                 ) => {
                     for name in bound_names(declaration) {
                         let name = name.to_js_string(interner);
-                        drop(lex_env.create_mutable_binding(name, false));
+                        lex_env.create_immutable_binding(name, true);
                     }
                 }
                 _ => {}
@@ -2309,13 +2342,13 @@ fn module_instantiation(module: &Module, env: &Scope, interner: &Interner) {
             LexicallyScopedDeclaration::LexicalDeclaration(LexicalDeclaration::Using(u)) => {
                 for name in bound_names(u) {
                     let name = name.to_js_string(interner);
-                    drop(env.create_mutable_binding(name, false));
+                    env.create_immutable_binding(name, true);
                 }
             }
             LexicallyScopedDeclaration::LexicalDeclaration(LexicalDeclaration::AwaitUsing(au)) => {
                 for name in bound_names(au) {
                     let name = name.to_js_string(interner);
-                    drop(env.create_mutable_binding(name, false));
+                    env.create_immutable_binding(name, true);
                 }
             }
             LexicallyScopedDeclaration::AssignmentExpression(expr) => {
@@ -2558,7 +2591,7 @@ pub(crate) fn eval_declaration_instantiation_scope(
                 ) => {
                     for name in bound_names(declaration) {
                         let name = name.to_js_string(interner);
-                        drop(lex_env.create_mutable_binding(name, false));
+                        lex_env.create_immutable_binding(name, true);
                     }
                 }
                 _ => {}
@@ -2641,4 +2674,21 @@ pub(crate) fn eval_declaration_instantiation_scope(
 
     // 19. Return unused.
     Ok(result)
+}
+
+/// HIWAVE PATCH (lazy-reparse): `Script::analyze_scope` with the analysis
+/// strictness given, not read from the script.
+///
+/// # Errors
+/// The reason of any break in the analysis.
+pub fn analyze_script_in_scope(
+    script: &mut Script,
+    strict: bool,
+    outer: &Scope,
+    interner: &Interner,
+) -> Result<(), &'static str> {
+    collect_bindings(script, strict, false, outer, interner)?;
+    analyze_binding_escapes(script, false, outer.clone(), interner)?;
+    optimize_scope_indices(script, outer);
+    Ok(())
 }

@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from parity_image import Image, read_png  # noqa: E402
 from paint_oracle_gate import (  # noqa: E402
     MIN_NOTCH_PX,
+    NON_GATING_SCOPES,
     attributable_selectors,
     PAINT_PASS_FRACTION,
     PolicyError,
@@ -470,7 +471,7 @@ def test_chrome_against_itself_is_green_on_every_gate_case():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         for case_id, case in load_case_registry().items():
-            if case["scope"] == "holdout":
+            if case["scope"] in NON_GATING_SCOPES:
                 continue
             base = BASELINES / case["scope"] / case_id
             image = read_png(base / "baseline.png")
@@ -647,7 +648,7 @@ def test_a_single_missing_capture_does_not_pass_by_omission():
         root = Path(tmp)
         skipped = None
         for case_id, case in sorted(load_case_registry().items()):
-            if case["scope"] == "holdout":
+            if case["scope"] in NON_GATING_SCOPES:
                 continue
             if skipped is None:
                 skipped = case_id
@@ -753,7 +754,8 @@ def test_the_holdout_scope_does_not_gate():
         gating = run_gate(Path(empty))
         with_holdout = run_gate(Path(empty), include_non_gating=True)
     assert gating["summary"]["total_cases"] == 26
-    assert with_holdout["summary"]["total_cases"] == 35
+    # Every registry case: the 26 gating, the 9 holdout, and the coverage page (not in the 26).
+    assert with_holdout["summary"]["total_cases"] == len(load_case_registry())
 
 
 def test_the_withheld_SET_is_published_not_just_its_size():

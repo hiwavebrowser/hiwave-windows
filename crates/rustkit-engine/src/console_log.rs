@@ -348,7 +348,7 @@ pub(crate) fn sync_diag_armed() {
 
 /// Origin and path only, capped at 180 characters. The query, fragment,
 /// `;params` and `user:pass@` are dropped, as everywhere else devtools
-/// writes a URL (Pete 10-23, shapes only; T7 C1): they carry tokens, and
+/// writes a URL (owner 10-23, shapes only; T7 C1): they carry tokens, and
 /// since T7 these lines are written on the network runtime too.
 ///
 /// An absolute string is parsed by `url` and scrubbed by the Inspector's

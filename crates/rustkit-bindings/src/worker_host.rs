@@ -75,6 +75,15 @@ impl Registry {
         self.ending.borrow_mut().retain(|t| !t.is_finished());
         self.ending.borrow().len() + self.workers.borrow().values().filter(|h| !h.thread.is_finished()).count()
     }
+
+    /// No room for another worker: [`MAX_WORKERS`] handles are held, live or self-closed, and terminated ones that
+    /// are still stuck in native code included (a terminate-and-respawn loop must not grow the thread count without bound).
+    fn full(&self) -> bool {
+        // Handles, not threads: a worker that closed itself keeps its handle (and queued messages) until the page's poll
+        // delivers its messages or the page terminates it; only terminated ones that have ended are let go.
+        self.ending.borrow_mut().retain(|t| !t.is_finished());
+        self.workers.borrow().len() + self.ending.borrow().len() >= MAX_WORKERS
+    }
 }
 
 impl Registry {
@@ -145,7 +154,7 @@ pub fn install(runtime: &mut JsRuntime) -> Result<Guard, rustkit_js::JsError> {
         "__rustkit_worker_spawn",
         3,
         Box::new(move |args| {
-            if r.workers.borrow().len() >= MAX_WORKERS {
+            if r.full() {
                 return JsValue::Number(0.0);
             }
             let (source, name, loc) = (arg_str(args, 0), arg_str(args, 1), arg_str(args, 2));
@@ -157,7 +166,9 @@ pub fn install(runtime: &mut JsRuntime) -> Result<Guard, rustkit_js::JsError> {
             let inject = tx.clone();
             let control = Watchdog::shared().view_control();
             let c = control.clone();
-            let thread = std::thread::Builder::new().name(format!("worker-{id}")).spawn(move || {
+            // A page thread's stack and native-recursion budget (rustkit_js::spawn_script_thread): on Rust's 2 MiB
+            // default and no budget, recursion a page survives aborted the whole process from a worker.
+            let thread = rustkit_js::spawn_script_thread(&format!("worker-{id}"), move || {
                 #[cfg(test)]
                 let label = name.clone();
                 worker_main(source, name, loc, rx, reply_rx, tx, c);
@@ -426,5 +437,63 @@ fn worker_main(
             let _ = rt.run_jobs();
         }
         rt.end_turn(&stamp);
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+    use std::sync::mpsc::channel as mpsc_channel;
+
+    /// A terminated worker whose thread is still stuck in native code counts toward the cap until it ends:
+    /// 64 terminated-but-running threads refuse the 65th spawn, and room returns when they exit. Run by
+    /// `cargo test -p rustkit-bindings --lib worker_host::cap_tests` (the rustkit-bindings suite).
+    #[test]
+    fn terminated_but_still_running_workers_count_toward_the_cap() {
+        let reg = Registry::default();
+        let mut release = Vec::new();
+        for _ in 0..MAX_WORKERS {
+            let (tx, rx) = mpsc_channel::<()>();
+            release.push(tx);
+            reg.ending.borrow_mut().push(std::thread::spawn(move || {
+                let _ = rx.recv();
+            }));
+        }
+        assert_eq!(reg.running(), MAX_WORKERS);
+        assert!(reg.full(), "64 running (terminated) threads must refuse the next worker");
+        drop(release);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while reg.running() > 0 && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(reg.running(), 0, "the threads end once released");
+        assert!(!reg.full(), "room returns once the threads have ended");
+    }
+
+    /// 64 workers that closed themselves (a synchronous loop of `new Worker`, each posting and closing) still hold
+    /// their handles, so the 65th is refused with no poll in between.
+    #[test]
+    fn self_closed_workers_hold_their_places_until_polled_or_terminated() {
+        let reg = Registry::default();
+        for id in 0..MAX_WORKERS as u64 {
+            let (to, _rx) = mpsc_channel();
+            let (reply, _reply_rx) = mpsc_channel();
+            let (inject, from) = mpsc_channel();
+            let handle = Handle {
+                to,
+                reply,
+                from,
+                control: Watchdog::shared().view_control(),
+                thread: std::thread::spawn(|| {}),
+                inject,
+            };
+            reg.workers.borrow_mut().insert(id, handle);
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while reg.workers.borrow().values().any(|h| !h.thread.is_finished()) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(reg.running(), 0, "every worker has closed itself");
+        assert!(reg.full(), "64 self-closed workers still hold 64 places");
     }
 }

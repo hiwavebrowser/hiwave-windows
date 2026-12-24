@@ -1,0 +1,158 @@
+{
+ "sync_lifo_order": {
+  "setup": "",
+  "read": "var log=[]; var s=new DisposableStack(); s.use({[Symbol.dispose](){log.push('a')}}); s.defer(()=>log.push('b')); s.adopt(7,v=>log.push('c'+v)); var r=s.dispose(); return log.join()+'|'+r+'|'+s.disposed"
+ },
+ "sync_dispose_twice": {
+  "setup": "",
+  "read": "var n=0; var s=new DisposableStack(); s.defer(()=>n++); s.dispose(); s.dispose(); return n"
+ },
+ "sync_use_returns_value": {
+  "setup": "",
+  "read": "var s=new DisposableStack(); var o={[Symbol.dispose](){}}; return (s.use(o)===o)+'|'+s.use(null)+'|'+s.use(undefined)"
+ },
+ "sync_use_non_object": {
+  "setup": "",
+  "read": "var s=new DisposableStack(); var r=[]; for (var v of [1,'x',true,Symbol()]) { try { s.use(v); r.push('ok'); } catch(e){ r.push(e.name); } } return r.join()"
+ },
+ "sync_use_no_method": {
+  "setup": "",
+  "read": "var s=new DisposableStack(); try { s.use({}); return 'ok'; } catch(e){ return e.name; }"
+ },
+ "sync_use_non_callable_method": {
+  "setup": "",
+  "read": "var s=new DisposableStack(); try { s.use({[Symbol.dispose]:5}); return 'ok'; } catch(e){ return e.name; }"
+ },
+ "sync_after_dispose_throws": {
+  "setup": "",
+  "read": "var s=new DisposableStack(); s.dispose(); var r=[]; for (var f of [()=>s.use(null),()=>s.adopt(1,()=>{}),()=>s.defer(()=>{}),()=>s.move()]) { try { f(); r.push('ok'); } catch(e){ r.push(e.name); } } return r.join()"
+ },
+ "sync_adopt_defer_non_callable": {
+  "setup": "",
+  "read": "var s=new DisposableStack(); var r=[]; for (var f of [()=>s.adopt(1,5),()=>s.defer(5),()=>s.adopt(1),()=>s.defer()]) { try { f(); r.push('ok'); } catch(e){ r.push(e.name); } } return r.join()"
+ },
+ "sync_move": {
+  "setup": "",
+  "read": "var log=[]; var s=new DisposableStack(); s.defer(()=>log.push('x')); var m=s.move(); var r=[s.disposed,m.disposed,m instanceof DisposableStack,m!==s]; s.dispose(); r.push(log.length); m.dispose(); r.push(log.length); return r.join()"
+ },
+ "sync_move_ignores_subclass": {
+  "setup": "",
+  "read": "class D extends DisposableStack{} var m=new D().move(); return (Object.getPrototypeOf(m)===DisposableStack.prototype)+'|'+(m instanceof D)"
+ },
+ "sync_error_suppressed": {
+  "setup": "",
+  "read": "var s=new DisposableStack(); s.defer(()=>{throw 'first'}); s.defer(()=>{throw 'second'}); try { s.dispose(); return 'ok'; } catch(e){ return e.constructor.name+'|'+e.error+'|'+(e.suppressed)+'|'+Object.keys(e).length }"
+ },
+ "sync_three_errors_nest": {
+  "setup": "",
+  "read": "var s=new DisposableStack(); for (var n of ['e1','e2','e3']) s.defer(()=>{throw n}); try { s.dispose(); } catch(e){ return e.constructor.name+'|'+e.error+'|'+e.suppressed.constructor.name+'|'+e.suppressed.error+'|'+e.suppressed.suppressed }"
+ },
+ "sync_one_error_plain": {
+  "setup": "",
+  "read": "var s=new DisposableStack(); s.defer(()=>{throw 'only'}); s.defer(()=>{}); try { s.dispose(); } catch(e){ return typeof e+'|'+e }"
+ },
+ "sync_continue_after_throw": {
+  "setup": "",
+  "read": "var log=[]; var s=new DisposableStack(); s.defer(()=>log.push('last')); s.defer(()=>{throw 1}); s.defer(()=>log.push('first')); try { s.dispose(); } catch(e){} return log.join()"
+ },
+ "sync_adopt_passes_value_and_undefined_this": {
+  "setup": "",
+  "read": "'use strict'; var r=[]; var s=new DisposableStack(); s.adopt(5,function(v){ r.push(v, this===undefined) }); s.defer(function(){ r.push(arguments.length, this===undefined) }); s.dispose(); return r.join()"
+ },
+ "sync_use_calls_method_with_value_as_this": {
+  "setup": "",
+  "read": "var r=[]; var o={[Symbol.dispose](){ r.push(this===o, arguments.length) }}; var s=new DisposableStack(); s.use(o); s.dispose(); return r.join()"
+ },
+ "sync_method_read_at_use_time": {
+  "setup": "",
+  "read": "var r=[]; var o={ [Symbol.dispose](){ r.push('first') } }; var s=new DisposableStack(); s.use(o); o[Symbol.dispose]=()=>r.push('second'); s.dispose(); return r.join()"
+ },
+ "sync_shapes": {
+  "setup": "",
+  "read": "var P=DisposableStack.prototype; var d=Object.getOwnPropertyDescriptor(P,'disposed'); return [DisposableStack.length,P.use.length,P.adopt.length,P.defer.length,P.dispose.length,P.move.length,P[Symbol.dispose]===P.dispose,P[Symbol.toStringTag],typeof d.get,d.set,d.enumerable,d.configurable,P.dispose.name,d.get.name,Object.keys(P).length].join('|')"
+ },
+ "sync_ctor_without_new": {
+  "setup": "",
+  "read": "try { DisposableStack(); return 'ok'; } catch(e){ return e.name; }"
+ },
+ "sync_this_checks": {
+  "setup": "",
+  "read": "var r=[]; for (var f of [()=>DisposableStack.prototype.use.call({}),()=>DisposableStack.prototype.dispose.call({}),()=>DisposableStack.prototype.move.call(1),()=>Object.getOwnPropertyDescriptor(DisposableStack.prototype,'disposed').get.call({}),()=>DisposableStack.prototype.dispose.call(new AsyncDisposableStack())]) { try { f(); r.push('ok'); } catch(e){ r.push(e.name); } } return r.join()"
+ },
+ "suppressed_ctor_shapes": {
+  "setup": "",
+  "read": "var E=SuppressedError; return [E.length,E.name,Object.getPrototypeOf(E)===Error,Object.getPrototypeOf(E.prototype)===Error.prototype,E.prototype.name,E.prototype.message===''].join('|')"
+ },
+ "suppressed_instance": {
+  "setup": "",
+  "read": "var e=new SuppressedError('a','b','msg'); var k=Object.getOwnPropertyNames(e).filter(n=>n!=='stack').sort().join(); return [e.error,e.suppressed,e.message,k,Object.keys(e).length,e instanceof Error,String(e),Object.prototype.toString.call(e)].join('|')"
+ },
+ "suppressed_no_message": {
+  "setup": "",
+  "read": "var e=new SuppressedError(1,2); return [Object.hasOwn(e,'message'),e.message===''].join('|')"
+ },
+ "suppressed_call_without_new": {
+  "setup": "",
+  "read": "var e=SuppressedError(1,2,'m'); return (e instanceof SuppressedError)+'|'+e.message+'|'+e.error"
+ },
+ "suppressed_message_to_string": {
+  "setup": "",
+  "read": "var e=new SuppressedError(1,2,{toString(){return 'ts'}}); return e.message"
+ },
+ "suppressed_no_cause": {
+  "setup": "",
+  "read": "var e=new SuppressedError(1,2,'m',{cause:'c'}); return Object.hasOwn(e,'cause')"
+ },
+ "suppressed_prop_desc": {
+  "setup": "",
+  "read": "var e=new SuppressedError(1,2,'m'); var d=Object.getOwnPropertyDescriptor(e,'error'); return [d.writable,d.enumerable,d.configurable].join()"
+ },
+ "async_lifo_and_result": {
+  "setup": "var log=[]; globalThis.__r=null; var s=new AsyncDisposableStack(); s.use({[Symbol.asyncDispose](){ log.push('a'); return Promise.resolve() }}); s.defer(()=>log.push('b')); s.adopt(3,v=>log.push('c'+v)); s.disposeAsync().then(v=>{ globalThis.__r=log.join()+'|'+v+'|'+s.disposed }, e=>{ globalThis.__r='rej:'+e });",
+  "read": "return globalThis.__r"
+ },
+ "async_use_sync_dispose_fallback": {
+  "setup": "var log=[]; globalThis.__r=null; var s=new AsyncDisposableStack(); s.use({[Symbol.dispose](){ log.push('sync') }}); s.disposeAsync().then(()=>{ globalThis.__r=log.join() });",
+  "read": "return globalThis.__r"
+ },
+ "async_prefers_async_dispose": {
+  "setup": "var log=[]; globalThis.__r=null; var s=new AsyncDisposableStack(); s.use({[Symbol.dispose](){ log.push('sync') }, [Symbol.asyncDispose](){ log.push('async') }}); s.disposeAsync().then(()=>{ globalThis.__r=log.join() });",
+  "read": "return globalThis.__r"
+ },
+ "async_use_null_and_non_object": {
+  "setup": "var r=[]; var s=new AsyncDisposableStack(); r.push(s.use(null), s.use(undefined)); for (var v of [1,'x']) { try { s.use(v); r.push('ok'); } catch(e){ r.push(e.name); } } try { s.use({}); } catch(e){ r.push(e.name); } globalThis.__r=r.join();",
+  "read": "return globalThis.__r"
+ },
+ "async_errors_suppressed": {
+  "setup": "globalThis.__r=null; var s=new AsyncDisposableStack(); s.defer(()=>{throw 'first'}); s.defer(()=>Promise.reject('second')); s.disposeAsync().then(()=>{ globalThis.__r='res' }, e=>{ globalThis.__r=e.constructor.name+'|'+e.error+'|'+e.suppressed });",
+  "read": "return globalThis.__r"
+ },
+ "async_waits_for_each": {
+  "setup": "var log=[]; globalThis.__r=null; var s=new AsyncDisposableStack(); s.defer(()=>{ log.push('b-start'); return new Promise(r=>Promise.resolve().then(()=>Promise.resolve()).then(()=>{ log.push('b-end'); r() })) }); s.defer(()=>{ log.push('a') }); s.disposeAsync().then(()=>{ globalThis.__r=log.join() }); log.push('sync-end');",
+  "read": "return globalThis.__r"
+ },
+ "async_dispose_twice_and_after": {
+  "setup": "var r=[]; globalThis.__r=null; var s=new AsyncDisposableStack(); var n=0; s.defer(()=>n++); s.disposeAsync().then(()=>s.disposeAsync()).then(v=>{ r.push(n, v); try { s.use(null) } catch(e){ r.push(e.name) } globalThis.__r=r.join() });",
+  "read": "return globalThis.__r"
+ },
+ "async_dispose_wrong_this_rejects": {
+  "setup": "globalThis.__r=null; AsyncDisposableStack.prototype.disposeAsync.call({}).then(()=>{ globalThis.__r='res' }, e=>{ globalThis.__r=e.name });",
+  "read": "return globalThis.__r"
+ },
+ "async_empty_resolves_in_one_tick": {
+  "setup": "var order=[]; globalThis.__r=null; var s=new AsyncDisposableStack(); s.disposeAsync().then(()=>order.push('dispose')); Promise.resolve().then(()=>order.push('p1')).then(()=>{ order.push('p2'); globalThis.__r=order.join() });",
+  "read": "return globalThis.__r"
+ },
+ "async_null_resource_takes_a_tick": {
+  "setup": "var order=[]; globalThis.__r=null; var s=new AsyncDisposableStack(); s.use(null); s.disposeAsync().then(()=>order.push('dispose')); Promise.resolve().then(()=>order.push('p1')).then(()=>order.push('p2')).then(()=>order.push('p3')).then(()=>{ globalThis.__r=order.join() });",
+  "read": "return globalThis.__r"
+ },
+ "async_move": {
+  "setup": "var r=[]; globalThis.__r=null; var s=new AsyncDisposableStack(); var log=[]; s.defer(()=>log.push('x')); var m=s.move(); r.push(s.disposed,m.disposed,m instanceof AsyncDisposableStack); m.disposeAsync().then(()=>{ r.push(log.join()); globalThis.__r=r.join() });",
+  "read": "return globalThis.__r"
+ },
+ "async_shapes": {
+  "setup": "",
+  "read": "var P=AsyncDisposableStack.prototype; return [AsyncDisposableStack.length,P.use.length,P.adopt.length,P.defer.length,P.disposeAsync.length,P.move.length,P[Symbol.asyncDispose]===P.disposeAsync,P[Symbol.toStringTag],P.disposeAsync.name,Object.keys(P).length,'dispose' in P].join('|')"
+ }
+}

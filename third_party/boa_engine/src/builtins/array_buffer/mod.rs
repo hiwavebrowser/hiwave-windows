@@ -204,6 +204,11 @@ pub struct ArrayBuffer {
     #[unsafe_ignore_trace]
     data: Option<AlignedVec<u8>>,
 
+    // HIWAVE PATCH (arraybuffer-external-bytes)
+    /// Bytes the host owns, in place of `data` (a `WebAssembly.Memory`'s linear memory).
+    #[unsafe_ignore_trace]
+    external: Option<ExternalBytes>,
+
     /// The `[[ArrayBufferMaxByteLength]]` internal slot.
     max_byte_len: Option<u64>,
 
@@ -211,7 +216,47 @@ pub struct ArrayBuffer {
     detach_key: JsValue,
 }
 
+/// Bytes owned by the host, which an `ArrayBuffer` views without owning (HIWAVE PATCH
+/// `arraybuffer-external-bytes`). The host clears `live` before it frees or moves them; the buffer is
+/// then detached (zero length, no bytes). Only raw pointers are kept: no reference to the bytes is
+/// held between uses, so host and script may both access them without a long-lived `&mut` on either side.
+#[derive(Debug, Clone)]
+pub(crate) struct ExternalBytes {
+    ptr: std::ptr::NonNull<u8>,
+    len: usize,
+    live: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl ExternalBytes {
+    /// # Safety
+    ///
+    /// `ptr` must be valid for reads and writes of `len` bytes, and stay so, without moving, for as
+    /// long as `live` holds `true`.
+    pub(crate) const unsafe fn new(
+        ptr: std::ptr::NonNull<u8>,
+        len: usize,
+        live: std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> Self {
+        Self { ptr, len, live }
+    }
+}
+
 impl ArrayBuffer {
+    // HIWAVE PATCH (arraybuffer-external-bytes)
+    pub(crate) fn from_external(external: ExternalBytes, detach_key: JsValue) -> Self {
+        Self {
+            data: None,
+            external: Some(external),
+            max_byte_len: None,
+            detach_key,
+        }
+    }
+
+    /// The external bytes, while the host says they are valid.
+    fn live_external(&self) -> Option<&ExternalBytes> {
+        self.external.as_ref().filter(|e| e.live.get())
+    }
+
     // HIWAVE PATCH (arraybuffer-detach-key)
     pub(crate) fn set_detach_key(&mut self, detach_key: JsValue) {
         self.detach_key = detach_key;
@@ -220,20 +265,32 @@ impl ArrayBuffer {
     pub(crate) fn from_data(data: AlignedVec<u8>, detach_key: JsValue) -> Self {
         Self {
             data: Some(data),
+            external: None,
             max_byte_len: None,
             detach_key,
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.data.as_ref().map_or(0, AlignedVec::len)
+        match self.live_external() {
+            Some(e) => e.len,
+            None => self.data.as_ref().map_or(0, AlignedVec::len),
+        }
     }
 
     pub(crate) fn bytes(&self) -> Option<&[u8]> {
+        if let Some(e) = self.live_external() {
+            // SAFETY: `ExternalBytes::new`'s contract: valid for `len` bytes while `live`.
+            return Some(unsafe { std::slice::from_raw_parts(e.ptr.as_ptr(), e.len) });
+        }
         self.data.as_deref()
     }
 
     pub(crate) fn bytes_mut(&mut self) -> Option<&mut [u8]> {
+        if let Some(e) = self.live_external() {
+            // SAFETY: as in `bytes`; the slice lives only as long as this borrow.
+            return Some(unsafe { std::slice::from_raw_parts_mut(e.ptr.as_ptr(), e.len) });
+        }
         self.data.as_deref_mut()
     }
 
@@ -249,7 +306,7 @@ impl ArrayBuffer {
     /// Gets the inner bytes of the buffer without accessing the current atomic length.
     #[track_caller]
     pub(crate) fn bytes_with_len(&self, len: usize) -> Option<&[u8]> {
-        if let Some(s) = self.data.as_deref() {
+        if let Some(s) = self.bytes() {
             Some(&s[..len])
         } else {
             None
@@ -259,7 +316,7 @@ impl ArrayBuffer {
     /// Gets the mutable inner bytes of the buffer without accessing the current atomic length.
     #[track_caller]
     pub(crate) fn bytes_with_len_mut(&mut self, len: usize) -> Option<&mut [u8]> {
-        if let Some(s) = self.data.as_deref_mut() {
+        if let Some(s) = self.bytes_mut() {
             Some(&mut s[..len])
         } else {
             None
@@ -269,7 +326,7 @@ impl ArrayBuffer {
     /// Gets the underlying vector for this buffer.
     #[must_use]
     pub fn data(&self) -> Option<&[u8]> {
-        self.data.as_deref()
+        self.bytes()
     }
 
     /// Resizes the buffer to the new size, clamped to the maximum byte length if present.
@@ -311,6 +368,8 @@ impl ArrayBuffer {
                 .into());
         }
 
+        // An external buffer has no vector to hand back: the host's key detaches it for good.
+        self.external = None;
         Ok(self.data.take())
     }
 
@@ -320,10 +379,10 @@ impl ArrayBuffer {
     ///  - [ECMAScript reference][spec]
     ///
     /// [spec]: https://tc39.es/ecma262/#sec-isdetachedbuffer
-    pub(crate) const fn is_detached(&self) -> bool {
+    pub(crate) fn is_detached(&self) -> bool {
         // 1. If arrayBuffer.[[ArrayBufferData]] is null, return true.
         // 2. Return false.
-        self.data.is_none()
+        self.data.is_none() && self.live_external().is_none()
     }
 
     pub(crate) fn is_fixed_len(&self) -> bool {
@@ -793,6 +852,11 @@ impl ArrayBuffer {
         };
 
         // 5. If IsDetachedBuffer(arrayBuffer) is true, throw a TypeError exception.
+        if buf.borrow().data().live_external().is_some() {
+            return Err(JsNativeError::typ()
+                .with_message("cannot transfer a buffer whose bytes the host owns")
+                .into());
+        }
         let Some(mut bytes) = buf.borrow_mut().data_mut().data.take() else {
             return Err(JsNativeError::typ()
                 .with_message("cannot transfer a detached buffer")
@@ -857,6 +921,7 @@ impl ArrayBuffer {
             prototype,
             ArrayBuffer {
                 data: Some(bytes),
+                external: None,
                 max_byte_len: new_max_len,
                 detach_key: JsValue::undefined(),
             },
@@ -910,6 +975,7 @@ impl ArrayBuffer {
                 // 6. Set obj.[[ArrayBufferData]] to block.
                 // 7. Set obj.[[ArrayBufferByteLength]] to byteLength.
                 data: Some(block),
+                external: None,
                 // 8. If allocatingResizableBuffer is true, then
                 //    c. Set obj.[[ArrayBufferMaxByteLength]] to maxByteLength.
                 max_byte_len,

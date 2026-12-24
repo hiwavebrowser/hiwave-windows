@@ -77,6 +77,9 @@ pub struct CallFrame {
     /// \[\[Realm\]\]
     pub(crate) realm: Realm,
 
+    // HIWAVE PATCH (using-runtime): disposal stacks of the `using` blocks open in this frame.
+    pub(crate) dispose_scopes: Vec<crate::vm::DisposeScope>,
+
     // SAFETY: Nothing in `CallFrameFlags` requires tracing, so this is safe.
     #[unsafe_ignore_trace]
     pub(crate) flags: CallFrameFlags,
@@ -154,6 +157,7 @@ impl CallFrame {
             active_runnable,
             environments,
             realm,
+            dispose_scopes: Vec::new(),
             flags: CallFrameFlags::empty(),
         }
     }

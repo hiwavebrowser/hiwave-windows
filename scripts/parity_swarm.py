@@ -41,6 +41,7 @@ from parity_lib import (
     BUILTINS,
     WEBSUITE,
     MICRO_TESTS,
+    COVERAGE,
     VIEWPORTS,
     WorkUnit,
     CaseResult,
@@ -99,6 +100,9 @@ def generate_work_units(
             case_list.extend([(c[0], c[1], c[2], c[3], "websuite") for c in WEBSUITE])
         if scope in ["all", "micro"]:
             case_list.extend([(c[0], c[1], c[2], c[3], "micro") for c in MICRO_TESTS])
+        # Coverage pages are scored by the pixel gate like any case; they are not in the 26.
+        if scope in ["all", "coverage"]:
+            case_list.extend([(c[0], c[1], c[2], c[3], "coverage") for c in COVERAGE])
     
     # Filter viewports
     if viewports:
@@ -522,7 +526,7 @@ def main():
     
     # Scope
     parser.add_argument("--scope", type=str, default="all",
-                        choices=["all", "builtins", "websuite", "micro"],
+                        choices=["all", "builtins", "websuite", "micro", "coverage"],
                         help="Test scope (default: all)")
     parser.add_argument("--cases", type=str, default=None,
                         help="Comma-separated list of specific cases")

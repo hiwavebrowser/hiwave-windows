@@ -1,5 +1,5 @@
 //! What the style and layout build reads besides the view and the
-//! document, behind one `Rc` (forced layout, Pete's option 2, 2026-10-26).
+//! document, behind one `Rc` (forced layout, the owner's option 2, 2026-10-26).
 //!
 //! A script's geometry read inside a task has to lay the page out again
 //! (forced layout). Script runs with the view's bindings borrowed out of

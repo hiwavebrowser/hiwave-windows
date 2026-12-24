@@ -1377,7 +1377,7 @@ mod tests {
 
     /// IDLE-TURNS: the summary line says why the content thread's loop woke for its live turns,
     /// so an idle page that keeps turning shows whether a timer, the loop's 50 ms cap or a wake
-    /// is the reason (Pete's Aftermath log 12-05: about 100 turns a second on idle pages).
+    /// is the reason (the owner's Aftermath log 12-05: about 100 turns a second on idle pages).
     #[test]
     fn the_hold_summary_counts_live_turns_by_wake_reason() {
         on_page_thread(|| {

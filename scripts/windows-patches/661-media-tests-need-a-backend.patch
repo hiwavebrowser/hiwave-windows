@@ -5,8 +5,8 @@ Windows media backend row). media_box_tests (no media needed) run and pass.
 
 Remove when Windows has a media backend.
 
---- a/crates/rustkit-engine/src/media_fetch_tests.rs
-+++ b/crates/rustkit-engine/src/media_fetch_tests.rs
+--- a/crates/rustkit-engine/src/tests/media_fetch_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_fetch_tests.rs
 @@ -200,6 +200,7 @@ fn padded_fixture() -> Vec<u8> {
  
  /// Every media request carries `Range`.
@@ -55,8 +55,8 @@ Remove when Windows has a media backend.
  fn a_new_src_cancels_the_old_fetch() {
      let server = serve_media(vec![
          (
---- a/crates/rustkit-engine/src/media_load_tests.rs
-+++ b/crates/rustkit-engine/src/media_load_tests.rs
+--- a/crates/rustkit-engine/src/tests/media_load_tests.rs
++++ b/crates/rustkit-engine/src/tests/media_load_tests.rs
 @@ -180,11 +180,13 @@ fn check_except(label: &str, event_states: bool, skip: &[&str]) {
  }
  

@@ -8,7 +8,7 @@ use crate::{
     },
     source::ReadChar,
 };
-use boa_ast::{Keyword, function::FunctionDeclaration as FunctionDeclarationNode};
+use boa_ast::{Keyword, Spanned, function::FunctionDeclaration as FunctionDeclarationNode};
 use boa_interner::Interner;
 
 /// Function declaration parsing.
@@ -80,6 +80,8 @@ where
         let func_token =
             cursor.expect((Keyword::Function, false), "function declaration", interner)?;
         let func_token_span = func_token.linear_span();
+        let func_token_start = func_token.span().start();
+        cursor.record_function_start(func_token_span.start(), func_token_start); // HIWAVE PATCH (lazy-reparse)
 
         let result = parse_callable_declaration(&self, cursor, interner)?;
         let linear_pos_end = result.2.linear_pos_end();

@@ -837,7 +837,7 @@ mod test_sink {
     }
 }
 
-/// The writer thread on a real file (SCROLL-LAG, R2 on #1857): Pete's run is "scroll, then quit",
+/// The writer thread on a real file (SCROLL-LAG, R2 on #1857): the owner's run is "scroll, then quit",
 /// so the tail of a session must reach the file.
 #[cfg(test)]
 mod writer_tests {

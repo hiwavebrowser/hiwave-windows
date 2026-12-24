@@ -159,3 +159,24 @@ fn restore_names_what_the_cap_left_out() {
     assert_eq!(jar.restore(cookies), [key("c0", "example.com", "/")]);
     assert_eq!(jar.restore(vec![kept("one", "1", hour(), 9000)]), [key("c1", "example.com", "/")]);
 }
+
+/// CLEAR-DATA-COOKIES (R1 6302569261 on #1843): clearing the jar tells its
+/// owner to drop every kept cookie, so none comes back on the next launch.
+/// A session cookie was never kept, so it is not reported.
+#[test]
+fn clear_removes_every_persistent_cookie_from_the_owner() {
+    let (jar, seen) = observed();
+    let u = url("https://example.com/");
+    jar.set(&u, "p=1; Max-Age=3600", CookieSource::Http);
+    jar.set(&u, "s=1", CookieSource::Http);
+    jar.set(&url("https://example.com/a/"), "q=1; Max-Age=3600; Path=/a", CookieSource::Http);
+    seen.lock().unwrap().clear();
+    jar.clear();
+    let mut removed = seen.lock().unwrap().clone();
+    removed.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(
+        removed,
+        [CookieChange::Remove(key("p", "example.com", "/")), CookieChange::Remove(key("q", "example.com", "/a"))]
+    );
+    assert_eq!(jar.header_for(&u, false), None);
+}

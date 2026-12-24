@@ -675,6 +675,7 @@ pub struct CanvasState {
     pub text_align: TextAlign,
     pub text_baseline: TextBaseline,
     pub global_alpha: f32,
+    pub image_smoothing_enabled: bool,
     pub global_composite_operation: CompositeOperation,
     pub shadow_blur: f32,
     pub shadow_color: Color,
@@ -706,6 +707,7 @@ impl Default for CanvasState {
             text_align: TextAlign::Start,
             text_baseline: TextBaseline::Alphabetic,
             global_alpha: 1.0,
+            image_smoothing_enabled: true,
             global_composite_operation: CompositeOperation::SourceOver,
             shadow_blur: 0.0,
             shadow_color: Color::TRANSPARENT,
@@ -1165,6 +1167,11 @@ impl CanvasRenderingContext2D {
         if alpha.is_finite() && (0.0..=1.0).contains(&alpha) {
             self.state.global_alpha = alpha;
         }
+    }
+
+    /// Choose whether scaled image draws interpolate between source pixels.
+    pub fn set_image_smoothing_enabled(&mut self, enabled: bool) {
+        self.state.image_smoothing_enabled = enabled;
     }
 
     /// Set global composite operation.
@@ -1681,7 +1688,8 @@ impl CanvasRenderingContext2D {
             return;
         }
         let d = draw_ctx!(self);
-        self.raster.get_mut().push(raster::Op::Image { d, image, src, dst });
+        let smoothing = self.state.image_smoothing_enabled;
+        self.raster.get_mut().push(raster::Op::Image { d, image, src, dst, smoothing });
         self.generation = next_generation();
     }
 
@@ -1715,8 +1723,8 @@ impl CanvasRenderingContext2D {
 
     // ==================== The GPU picture (GPU canvas A1) ====================
 
-    /// Whether this context keeps a GPU picture (`HIWAVE_GPU_CANVAS=1` or
-    /// [`gpu::set_gpu_canvas`] when it was created, and not given up since).
+    /// Whether this context keeps a GPU picture (on by default unless
+    /// overridden via [`gpu::set_gpu_canvas`], and not given up since).
     pub fn gpu_canvas(&self) -> bool {
         self.raster.borrow().gpu_on()
     }

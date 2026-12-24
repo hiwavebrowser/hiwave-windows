@@ -954,6 +954,7 @@ impl Inspector {
             // The transport error's own text can name hosts and paths; its
             // request's `failure` record has the stage.
             ScriptOutcome::FetchFailed(FetchFailure::Transport(_)) => ("fetch_failed", Some("network".to_string())),
+            ScriptOutcome::FetchFailed(FetchFailure::Cors(_)) => ("fetch_failed", Some("CORS".to_string())),
             ScriptOutcome::OverBudget if end.started => ("stopped", Some("script budget".to_string())),
             ScriptOutcome::OverBudget => {
                 ("over_budget", Some("script budget spent before it started".to_string()))
@@ -1711,6 +1712,7 @@ pub fn net_error_stage(error: &rustkit_net::NetError) -> (FailureStage, &'static
             _ => (FailureStage::Policy, "address not allowed"),
         },
         "redirect" => (FailureStage::HttpError, "too many redirects"),
+        "cors" => (FailureStage::Cors, "CORS refused"),
         "over_budget" => (FailureStage::OverBudget, "response too large"),
         "http" => (FailureStage::HttpError, "invalid response"),
         "invalid_url" => (FailureStage::Policy, "invalid or unsupported URL"),
@@ -2169,6 +2171,8 @@ pub fn net_error_kind(error: &rustkit_net::NetError) -> &'static str {
             HttpError::Timeout => "timeout",
             HttpError::AddressDenied(_) => "policy",
             HttpError::TooManyRedirects => "redirect",
+            // CORS-HOP-STOP: a CORS request's redirect failed the CORS check.
+            HttpError::RedirectRefused(_) => "cors",
             HttpError::BodyTooLarge(_) => "over_budget",
             HttpError::InvalidResponse(_) => "http",
             HttpError::InvalidUrl(_) | HttpError::UnsupportedScheme(_) => "invalid_url",

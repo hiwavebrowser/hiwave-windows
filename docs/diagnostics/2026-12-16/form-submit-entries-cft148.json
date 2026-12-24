@@ -1,0 +1,480 @@
+{
+ "chrome": "Chrome/148.0.7778.216",
+ "page": "<!doctype html><meta charset=utf-8><body><input id=outside form=f12 name=out value=O><form id=other><button id=ob name=ob>o</button></form></body>",
+ "cases": [
+  {
+   "name": "fieldset",
+   "html": "<fieldset disabled><input name=a value=1><legend><input name=inleg value=L></legend></fieldset><fieldset disabled><legend>x<input name=inleg2 value=M></legend><input name=b value=2></fieldset><input name=c value=3>",
+   "sub": false,
+   "value": "out=O&inleg=L&inleg2=M&c=3"
+  },
+  {
+   "name": "fieldsetNested",
+   "html": "<fieldset disabled><fieldset><input name=n value=1></fieldset></fieldset><fieldset><input name=ok value=2></fieldset>",
+   "sub": false,
+   "value": "out=O&ok=2"
+  },
+  {
+   "name": "dirname",
+   "html": "<input name=a value=x dirname=a.dir><input name=b value=y dirname=b.dir dir=rtl><textarea name=t dirname=t.dir>tx</textarea><input type=checkbox name=ck dirname=ck.dir checked><input name=nn dirname=>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=ltr&b=y&b.dir=rtl&t=tx&t.dir=ltr&ck=on&nn=&=ltr"
+  },
+  {
+   "name": "selects",
+   "html": "<select name=m multiple><option value=m1 selected>1<option value=m2>2<option value=m3 selected>3</select><select name=s><option value=o1 selected disabled>1<option value=o2>2</select><select name=d><option value=d1>1<option value=d2>2</select><select name=l size=3><option value=l1>1<option value=l2>2</select><select name=e></select><select name=od><optgroup disabled><option selected value=g1>g</optgroup><option value=g2>h</option></select>",
+   "sub": false,
+   "value": "out=O&m=m1&m=m3&d=d1"
+  },
+  {
+   "name": "optionText",
+   "html": "<select name=t><option selected>  a   b\n c </option></select><select name=u multiple><option selected>x</option><option selected value=''>y</option></select>",
+   "sub": false,
+   "value": "out=O&t=a+b+c&u=x&u="
+  },
+  {
+   "name": "checks",
+   "html": "<input type=checkbox name=c1><input type=checkbox name=c2 checked><input type=checkbox name=c3 checked value=v><input type=radio name=r checked><input type=radio name=r2 value=q checked><input type=radio name=r3>",
+   "sub": false,
+   "value": "out=O&c2=on&c3=v&r=on&r2=q"
+  },
+  {
+   "name": "files",
+   "html": "<input type=file name=f1><input type=file name=f2 multiple>",
+   "sub": false,
+   "value": "out=O&f1=&f2="
+  },
+  {
+   "name": "textarea",
+   "html": "<textarea name=t>a\nb\r\nc</textarea><textarea name=u></textarea>",
+   "sub": false,
+   "value": "out=O&t=a%0D%0Ab%0D%0Ac&u="
+  },
+  {
+   "name": "skipped",
+   "html": "<input type=submit name=s value=S><input type=button name=b value=B><input type=reset name=r><input type=image name=i><button name=bt value=V>x</button><button name=bt2 type=button>y</button><object name=o></object><output name=ou>z</output><input name=''  value=noname><input value=nn><input name=ok value=ok>",
+   "sub": false,
+   "value": "out=O&ok=ok"
+  },
+  {
+   "name": "types",
+   "html": "<input name=a type=hidden value=h><input name=b type=password value=p><input name=c type=number value=3><input name=d type=color><input name=e type=range><input name=f type=date value=2020-01-02><input name=g type=email value=e@x><input name=h type=BoGuS value=z><input name=i>",
+   "sub": false,
+   "value": "out=O&a=h&b=p&c=3&d=%23000000&e=50&f=2020-01-02&g=e%40x&h=z&i="
+  },
+  {
+   "name": "charset",
+   "html": "<input type=hidden name=_charset_ value=zzz><input type=text name=_charset_ value=t>",
+   "sub": false,
+   "value": "out=O&_charset_=UTF-8&_charset_=t"
+  },
+  {
+   "name": "disabledOwn",
+   "html": "<input name=a value=1 disabled><select name=s disabled><option selected value=x></select><textarea name=t disabled>q</textarea><input name=ok value=2>",
+   "sub": false,
+   "value": "out=O&ok=2"
+  },
+  {
+   "name": "order",
+   "html": "<div><input name=z value=1></div><input form=f12 name=skipme value=no><input name=a value=2><span><select name=m><option value=3></select></span>",
+   "sub": false,
+   "value": "out=O&z=1&skipme=no&a=2&m=3"
+  },
+  {
+   "name": "formAttr",
+   "html": "<input name=in value=I><input name=moved value=M form=other><input name=in2 value=J>",
+   "sub": false,
+   "value": "out=O&in=I&in2=J"
+  },
+  {
+   "name": "subSubmitInput",
+   "html": "<input name=a value=1><input type=submit id=s name=sn><input name=z value=2>",
+   "sub": true,
+   "value": "out=O&a=1&sn=Submit&z=2"
+  },
+  {
+   "name": "subSubmitInputValue",
+   "html": "<input name=a value=1><input type=submit id=s name=sn value=Go>",
+   "sub": true,
+   "value": "out=O&a=1&sn=Go"
+  },
+  {
+   "name": "subButton",
+   "html": "<input name=a value=1><button id=s name=bn value=B>x</button><input name=z value=2>",
+   "sub": true,
+   "value": "out=O&a=1&bn=B&z=2"
+  },
+  {
+   "name": "subButtonNoValue",
+   "html": "<button id=s name=bn>x</button>",
+   "sub": true,
+   "value": "out=O&bn="
+  },
+  {
+   "name": "subNoName",
+   "html": "<input name=a value=1><button id=s>x</button>",
+   "sub": true,
+   "value": "out=O&a=1"
+  },
+  {
+   "name": "subImage",
+   "html": "<input name=a value=1><input type=image id=s name=im><input name=z value=2>",
+   "sub": true,
+   "value": "out=O&a=1&im.x=0&im.y=0&z=2"
+  },
+  {
+   "name": "subImageNoName",
+   "html": "<input type=image id=s>",
+   "sub": true,
+   "value": "out=O&x=0&y=0"
+  },
+  {
+   "name": "subDisabled",
+   "html": "<input name=a value=1><button id=s name=bn disabled>x</button>",
+   "sub": true,
+   "value": "out=O&a=1"
+  },
+  {
+   "name": "subInFieldsetDisabled",
+   "html": "<fieldset disabled><button id=s name=bn>x</button></fieldset>",
+   "sub": true,
+   "value": "out=O"
+  },
+  {
+   "name": "subNotSubmit",
+   "html": "<input name=a value=1><button id=s type=button name=bn>x</button>",
+   "sub": true,
+   "value": "THREW TypeError"
+  },
+  {
+   "name": "subTextInput",
+   "html": "<input id=s name=t value=1>",
+   "sub": true,
+   "value": "THREW TypeError"
+  },
+  {
+   "name": "subResetButton",
+   "html": "<button id=s type=reset name=r>x</button>",
+   "sub": true,
+   "value": "THREW TypeError"
+  },
+  {
+   "name": "subTwiceNamed",
+   "html": "<button id=s name=n value=1>x</button><button name=n value=2>y</button>",
+   "sub": true,
+   "value": "out=O&n=1"
+  },
+  {
+   "name": "dirPassword",
+   "html": "<input type=password name=a value=x dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=ltr"
+  },
+  {
+   "name": "dirHidden",
+   "html": "<input type=hidden name=a value=x dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=ltr"
+  },
+  {
+   "name": "dirButton",
+   "html": "<input type=button name=a value=x dirname=a.dir>",
+   "sub": false,
+   "value": "out=O"
+  },
+  {
+   "name": "dirNumber",
+   "html": "<input type=number name=a value=3 dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=3"
+  },
+  {
+   "name": "dirDate",
+   "html": "<input type=date name=a value=2020-01-02 dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=2020-01-02"
+  },
+  {
+   "name": "dirCheckbox",
+   "html": "<input type=checkbox name=a checked dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=on"
+  },
+  {
+   "name": "dirRadio",
+   "html": "<input type=radio name=a checked dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=on"
+  },
+  {
+   "name": "dirColor",
+   "html": "<input type=color name=a dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=%23000000"
+  },
+  {
+   "name": "dirRange",
+   "html": "<input type=range name=a dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=50"
+  },
+  {
+   "name": "dirSearch",
+   "html": "<input type=search name=a value=x dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=ltr"
+  },
+  {
+   "name": "dirTel",
+   "html": "<input type=tel name=a value=x dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=ltr"
+  },
+  {
+   "name": "dirUrl",
+   "html": "<input type=url name=a value=x dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=ltr"
+  },
+  {
+   "name": "dirEmail",
+   "html": "<input type=email name=a value=x dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=ltr"
+  },
+  {
+   "name": "dirFile",
+   "html": "<input type=file name=a dirname=a.dir>",
+   "sub": false,
+   "value": "out=O&a="
+  },
+  {
+   "name": "dirDirAuto",
+   "html": "<input name=a value=x dirname=a.dir dir=auto>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=ltr"
+  },
+  {
+   "name": "dirDirAutoRtl",
+   "html": "<input name=a value='א' dirname=a.dir dir=auto>",
+   "sub": false,
+   "value": "out=O&a=%D7%90&a.dir=rtl"
+  },
+  {
+   "name": "dirInherited",
+   "html": "<div dir=rtl><input name=a value=x dirname=a.dir></div>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=rtl"
+  },
+  {
+   "name": "dirInheritedBad",
+   "html": "<div dir=bogus><input name=a value=x dirname=a.dir></div>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=ltr"
+  },
+  {
+   "name": "dirTextareaAuto",
+   "html": "<textarea name=t dirname=t.dir dir=auto>א</textarea>",
+   "sub": false,
+   "value": "out=O&t=%D7%90&t.dir=rtl"
+  },
+  {
+   "name": "range05",
+   "html": "<input type=range name=r min=0 max=5>",
+   "sub": false,
+   "value": "out=O&r=3"
+  },
+  {
+   "name": "range110",
+   "html": "<input type=range name=r min=1 max=10>",
+   "sub": false,
+   "value": "out=O&r=6"
+  },
+  {
+   "name": "range01any",
+   "html": "<input type=range name=r min=0 max=1 step=any>",
+   "sub": false,
+   "value": "out=O&r=0.5"
+  },
+  {
+   "name": "range01s03",
+   "html": "<input type=range name=r min=0 max=1 step=0.3>",
+   "sub": false,
+   "value": "out=O&r=0.6"
+  },
+  {
+   "name": "rangeOver",
+   "html": "<input type=range name=r min=0 max=5 value=9>",
+   "sub": false,
+   "value": "out=O&r=5"
+  },
+  {
+   "name": "rangeUnder",
+   "html": "<input type=range name=r min=2 max=5 value=-4>",
+   "sub": false,
+   "value": "out=O&r=2"
+  },
+  {
+   "name": "rangeBad",
+   "html": "<input type=range name=r min=0 max=10 value=abc>",
+   "sub": false,
+   "value": "out=O&r=5"
+  },
+  {
+   "name": "rangeFrac",
+   "html": "<input type=range name=r min=0 max=10 value=2.5>",
+   "sub": false,
+   "value": "out=O&r=3"
+  },
+  {
+   "name": "rangeStep3",
+   "html": "<input type=range name=r min=0 max=10 step=3 value=5>",
+   "sub": false,
+   "value": "out=O&r=6"
+  },
+  {
+   "name": "rangeStep3Def",
+   "html": "<input type=range name=r min=0 max=10 step=3>",
+   "sub": false,
+   "value": "out=O&r=6"
+  },
+  {
+   "name": "rangeInverted",
+   "html": "<input type=range name=r min=10 max=0>",
+   "sub": false,
+   "value": "out=O&r=10"
+  },
+  {
+   "name": "rangeNegative",
+   "html": "<input type=range name=r min=-5 max=4>",
+   "sub": false,
+   "value": "out=O&r=0"
+  },
+  {
+   "name": "rangeAnyVal",
+   "html": "<input type=range name=r min=0 max=10 step=any value=2.345>",
+   "sub": false,
+   "value": "out=O&r=2.345"
+  },
+  {
+   "name": "rangeHalf",
+   "html": "<input type=range name=r min=0 max=1 step=0.5>",
+   "sub": false,
+   "value": "out=O&r=0.5"
+  },
+  {
+   "name": "rangeOdd",
+   "html": "<input type=range name=r min=0 max=7>",
+   "sub": false,
+   "value": "out=O&r=4"
+  },
+  {
+   "name": "rangeBigStep",
+   "html": "<input type=range name=r min=0 max=100 step=30>",
+   "sub": false,
+   "value": "out=O&r=60"
+  },
+  {
+   "name": "colorUpper",
+   "html": "<input type=color name=c value=#ABCDEF>",
+   "sub": false,
+   "value": "out=O&c=%23abcdef"
+  },
+  {
+   "name": "colorNamed",
+   "html": "<input type=color name=c value=red>",
+   "sub": false,
+   "value": "out=O&c=%23ff0000"
+  },
+  {
+   "name": "colorShort",
+   "html": "<input type=color name=c value=#abc>",
+   "sub": false,
+   "value": "out=O&c=%23aabbcc"
+  },
+  {
+   "name": "colorMixed",
+   "html": "<input type=color name=c value=#AbC123>",
+   "sub": false,
+   "value": "out=O&c=%23abc123"
+  },
+  {
+   "name": "dirAutoAncestor",
+   "html": "<div dir=auto><input name=a value=x dirname=a.dir></div>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=ltr"
+  },
+  {
+   "name": "dirAutoAncestorRtl",
+   "html": "<div dir=auto>א<input name=a value=x dirname=a.dir></div>",
+   "sub": false,
+   "value": "out=O&a=x&a.dir=rtl"
+  },
+  {
+   "name": "dirAutoAncestorValue",
+   "html": "<div dir=auto><input name=a value=א dirname=a.dir></div>",
+   "sub": false,
+   "value": "out=O&a=%D7%90&a.dir=ltr"
+  },
+  {
+   "name": "dirAutoTextareaEmpty",
+   "html": "<textarea name=t dirname=t.dir dir=auto></textarea>",
+   "sub": false,
+   "value": "out=O&t=&t.dir=ltr"
+  },
+  {
+   "name": "dirAutoNeutral",
+   "html": "<input name=a value=123 dirname=a.dir dir=auto>",
+   "sub": false,
+   "value": "out=O&a=123&a.dir=ltr"
+  },
+  {
+   "name": "rangeDec01",
+   "html": "<input type=range name=r min=0 max=1 step=0.1 value=0.7>",
+   "sub": false,
+   "value": "out=O&r=0.7"
+  },
+  {
+   "name": "rangeDec001",
+   "html": "<input type=range name=r min=0 max=1 step=0.01 value=0.29>",
+   "sub": false,
+   "value": "out=O&r=0.29"
+  },
+  {
+   "name": "rangeDecRound",
+   "html": "<input type=range name=r min=0 max=1 step=0.1 value=0.73>",
+   "sub": false,
+   "value": "out=O&r=0.7"
+  },
+  {
+   "name": "rangeDecMin",
+   "html": "<input type=range name=r min=0.05 max=1 step=0.1 value=0.35>",
+   "sub": false,
+   "value": "out=O&r=0.35"
+  },
+  {
+   "name": "rangeDecDef",
+   "html": "<input type=range name=r min=0 max=1 step=0.1>",
+   "sub": false,
+   "value": "out=O&r=0.5"
+  },
+  {
+   "name": "rangeDec3",
+   "html": "<input type=range name=r min=0 max=1 step=0.001 value=0.123>",
+   "sub": false,
+   "value": "out=O&r=0.123"
+  },
+  {
+   "name": "rangeDecHi",
+   "html": "<input type=range name=r min=0 max=100 step=0.1 value=33.3>",
+   "sub": false,
+   "value": "out=O&r=33.3"
+  },
+  {
+   "name": "rangeDecNeg",
+   "html": "<input type=range name=r min=-1 max=1 step=0.1 value=-0.7>",
+   "sub": false,
+   "value": "out=O&r=-0.7"
+  }
+ ]
+}

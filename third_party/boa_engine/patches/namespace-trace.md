@@ -24,4 +24,4 @@ import rejected, is collected before and after. `realm_release.rs` (#1558) green
 flips.
 
 **Upstream.** The field is as shipped in boa_engine 0.22.0; whether Boa's main branch still has
-it is not checked here. Reporting it upstream is Pete's call.
+it is not checked here. Reporting it upstream is the owner's call.

@@ -164,6 +164,8 @@ mod editing_tests;
 #[cfg(test)]
 mod traversal_tests;
 #[cfg(test)]
+mod document_all_tests;
+#[cfg(test)]
 mod document_members_tests;
 #[cfg(test)]
 mod web_intl_tests;
@@ -189,9 +191,13 @@ mod named_collections_tests;
 #[cfg(test)]
 mod unhandled_rejection_tests;
 #[cfg(test)]
+mod video_poster_tests;
+#[cfg(test)]
 mod frame_sandbox_tests;
 #[cfg(test)]
 mod web_worker_tests;
+#[cfg(test)]
+mod locale_from_host_tests;
 #[cfg(test)]
 mod web_named_access_tests;
 #[cfg(test)]
@@ -299,6 +305,8 @@ pub struct InsertedScript {
     /// When the page inserted it. The engine takes the queue later, at its
     /// next drain; the gap is the script's `queued_ms` in the Inspector.
     pub inserted_at: std::time::Instant,
+    /// Its `crossorigin` attribute when it had one (SCRIPT-CROSSORIGIN-MODE: a CORS request).
+    pub crossorigin: Option<String>,
 }
 
 /// Mouse event data for JavaScript binding.
@@ -468,6 +476,21 @@ fn identity_script(user_agent: &str) -> String {
     include_str!("navigator_identity.js").replace("__RK_IDENTITY__", &format!("{:?}", json))
 }
 
+/// `navigator.language` and `navigator.languages` from the host's languages (rustkit_common::locale, LOCALE-FROM-HOST): the OS
+/// list as Chrome reports it, no base languages (only the `Accept-Language` header adds those). `languages` is one frozen
+/// array, as Chrome's is.
+fn languages_script() -> String {
+    let langs = rustkit_common::locale::navigator_languages();
+    // BCP 47 tags hold only ASCII letters, digits and `-`: a Rust debug string is a JS string literal for them.
+    let list = langs.iter().map(|t| format!("{t:?}")).collect::<Vec<_>>().join(",");
+    format!(
+        "(function (g, list) {{ var nav = g.navigator; if (!nav) return; var frozen = Object.freeze(list.slice()); \
+         Object.defineProperty(nav, 'language', {{ get: function () {{ return frozen[0]; }}, configurable: true, enumerable: true }}); \
+         Object.defineProperty(nav, 'languages', {{ get: function () {{ return frozen; }}, configurable: true, enumerable: true }}); \
+         }})(globalThis, [{list}]);"
+    )
+}
+
 impl Default for JsNavigator {
     fn default() -> Self {
         Self {
@@ -475,8 +498,8 @@ impl Default for JsNavigator {
             app_version: rustkit_common::identity::app_version_for(rustkit_common::identity::user_agent()).to_string(),
             user_agent: rustkit_common::identity::user_agent().to_string(),
             platform: NAVIGATOR_PLATFORM.to_string(),
-            language: "en-US".to_string(),
-            languages: vec!["en-US".to_string(), "en".to_string()],
+            language: rustkit_common::locale::navigator_language(),
+            languages: rustkit_common::locale::navigator_languages(),
             online: true,
             cookie_enabled: true,
             hardware_concurrency: num_cpus::get(),
@@ -606,13 +629,13 @@ delete globalThis.__rustkit_app_read;
 /// `host_object_tests` checks the list against the scripts.
 pub(crate) const HOST_SLOTS: &[&str] = &[
     "FocusEvent", "adoptTo", "advanceTimers", "advanceTimersFramed", "animatedStyle", "animationNow", "animationRound", "becomeFrame", "buildMediaControls", "builtins",
-    "canvasCall", "canvasSlot", "compose", "cookieAccess",
+    "canvasCall", "canvasSlot", "compose", "cookieAccess", "customForm",
     "decodeWait", "dispatchTo", "domDirty", "domHooks", "domReset", "dragStore", "dropEventProto", "dropTimers", "editKey",
     "finishComposing", "fire", "fireAnimation", "fireDrag", "fireError", "fireInput", "fireKey", "fireMouse", "fireOn",
-    "fireRejection", "fireTextInput", "fireTransition", "fireWheel", "focusedElement", "followLink", "fragmentNavigation", "framePending", "frameRounds", "hasCtor", "historyReset",
+    "fireRejection", "fireTextInput", "fireTransition", "fireWheel", "focusedElement", "followLink", "formEntries", "fragmentNavigation", "framePending", "frameRounds", "hasCtor", "historyReset",
     "imageFailed", "imageFailedFor", "imageGaveUp", "imageLoaded", "imageLoadedFor", "imageWritten",
     "implicitSubmit", "inertDocumentMethods", "inertFrameDocument", "inlineStyleParses", "installFrameWrite", "isDispatching", "joinTimers", "keepCtor", "keepFinish", "likelySubtags", "linkSheet", "locationHashSync",
-    "locationSync", "make", "markEdited", "matchMediaTagged", "mediaCall", "mediaChanges", "mediaControls", "mediaEvent", "mseAttach", "mseDetach", "mseErrored", "mseOpen", "mseRanges", "mseStatus", "net", "newTextEvent", "nextTimer",
+    "locationSync", "make", "markEdited", "matchMediaTagged", "mediaCall", "mediaChanges", "mediaControls", "mediaEvent", "metaReferrerPolicy", "mseAttach", "mseDetach", "mseErrored", "mseOpen", "mseRanges", "mseStatus", "net", "newTextEvent", "nextTimer", "parseColor",
     "now", "observersTick", "pendingFrameRound", "perfNow", "pickOption", "realTop", "registerProperty", "resizeHeld", "runTimers", "runTimersFramed", "scrollToFragment",
     "scrollToLocationFragment", "setAdoptedStyles", "setCurrentScript", "setDetClock", "setFocus", "setGridStamps", "setOneRound", "setSelection",
     "setDocState", "setSheetDisabled", "shadowHost", "sheetGeneration", "storageEvent", "styleNative", "sweepNodes", "takeEdited", "takeFocus", "takeSelection", "testRealMs", "timeOrigin", "timeRanges", "timelineNow", "treeTurn", "trust", "turnFrameAt", "uaShadow", "userEdit",
@@ -1551,6 +1574,9 @@ pub enum DomDirty {
 /// read inside the task asks, to lay the page out first (forced layout).
 #[derive(Debug, Default)]
 pub(crate) struct DirtyMark {
+    /// A parser script has a restricted sheet list. Invalidate lazily on
+    /// its first style or geometry read, so other scripts add no layout.
+    parser_sheets_pending: Cell<bool>,
     bucket: Cell<DomDirty>,
     since_layout: Cell<bool>,
     /// The kind of the write that first dirtied the published layout
@@ -1608,6 +1634,12 @@ pub const LAYER_TRANSFORM: u8 = 2;
 pub const LAYER_STACKING: u8 = 4;
 
 impl DirtyMark {
+    pub(crate) fn check_parser_sheets(&self) {
+        if self.parser_sheets_pending.replace(false) {
+            self.mark(DomDirty::Style, "sheet", Logged::No);
+        }
+    }
+
     /// A script write of kind `kind` that invalidated `bucket`.
     pub(crate) fn mark(&self, bucket: DomDirty, kind: &'static str, logged: Logged) {
         if bucket != DomDirty::Clean {
@@ -2772,6 +2804,8 @@ impl DomBindings {
         svg_geometry::install(runtime)?;
         // XMLSerializer (web_xml_serializer.js).
         runtime.install_script(include_str!("web_xml_serializer.js"))?;
+        // XPath 1.0: document.evaluate, XPathEvaluator, XPathExpression, XPathResult (web_xpath.js).
+        runtime.install_with_host(include_str!("web_xpath.js"))?;
         // FileReader over web_blob.js's Blob (web_file_reader.js); an EventTarget.
         runtime.install_script(include_str!("web_file_reader.js"))?;
         // A constructible DataTransfer and the drag data store the engine's drag and
@@ -2870,6 +2904,8 @@ impl DomBindings {
         } else {
             runtime.install_with_host(include_str!("web_animations.js"))?;
         }
+        runtime.register_html_dda_function("__rk_html_dda")?;
+        runtime.install_script(include_str!("web_document_all.js"))?;
         // CH3.A7: the engine's own globals (`__rustkit_*`, `__rk*`) stay
         // out of `Object.keys(window)` and for-in, which list none of them
         // in Chromium. They stay configurable: setup scripts redefine some.
@@ -3077,6 +3113,35 @@ impl DomBindings {
         self.canvases.borrow().measure_font(font, text)
     }
 
+    /// Limit markup sheets during one synchronous classic script. Restore
+    /// the full list even on an exception or an unwind out of evaluation.
+    pub fn with_parser_sheets<R>(
+        &self,
+        document: &Document,
+        sheets: &Rc<rustkit_dom::ParserSheets>,
+        index: usize,
+        run: impl FnOnce() -> R,
+    ) -> R {
+        if !sheets.has_later_sheets(index) {
+            return run();
+        }
+        struct Restore<'a>(&'a Document, &'a DirtyMark);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set_parser_sheets(None);
+                if !self.1.parser_sheets_pending.replace(false) {
+                    // A read installed geometry or computed style using the
+                    // restricted list. Later reads and paint need all sheets.
+                    self.1.mark(DomDirty::Style, "sheet", Logged::No);
+                }
+            }
+        }
+        document.set_parser_sheets(Some((sheets.clone(), index)));
+        self.dirty.parser_sheets_pending.set(true);
+        let _restore = Restore(document, &self.dirty);
+        run()
+    }
+
     /// Record that script invalidated `bucket`. Marks combine: the pending
     /// bucket only grows until `take_dirty`.
     pub fn mark_dirty(&self, bucket: DomDirty) {
@@ -3156,6 +3221,13 @@ impl DomBindings {
     /// builds the submission; nothing navigates until it does.
     pub fn take_submit_requests(&self) -> Vec<(usize, Option<usize>)> {
         self.dom_host.borrow_mut().take_submit_requests()
+    }
+
+    /// The own referrer policy (`rel=noreferrer` as `no-referrer`, else `referrerpolicy`) of the link behind
+    /// the last navigation request [`Self::take_navigation_requests_with_replace`] took, once. None: the
+    /// page's policy holds (a script's or a form's navigation, or a link without one).
+    pub fn take_navigation_referrer_policy(&self) -> Option<String> {
+        self.dom_host.borrow_mut().take_navigation_referrer_policy()
     }
 
     /// What asked for the requests the last [`Self::take_navigation_requests_with_replace`]
@@ -3502,8 +3574,6 @@ impl DomBindings {
                     assign: function(url) { this.href = url; }
                 },
                 navigator: {
-                    language: 'en-US',
-                    languages: ['en-US', 'en'],
                     platform: '__NAVIGATOR_PLATFORM__',
                     onLine: true
                 },
@@ -3570,7 +3640,12 @@ impl DomBindings {
         // network identity profile, the one the HTTP layer sends
         // (docs/NETWORK_IDENTITY.md). A host with another UA re-applies it
         // (`set_user_agent`).
-        runtime.evaluate_script(&identity_script(rustkit_common::identity::user_agent()))?;
+        // One script with the languages: a second evaluate_script is another parse in every realm (binding_parse_once_tests).
+        runtime.evaluate_script(&format!(
+            "{}\n{}",
+            identity_script(rustkit_common::identity::user_agent()),
+            languages_script()
+        ))?;
 
         // The monotonic clock behind `performance.now()` (STR-9), before web_platform.js reads it.
         // It counts from here for a page, and for a frame's realm from where its page's does: one
@@ -3593,7 +3668,7 @@ impl DomBindings {
         runtime.install_script(include_str!("web_platform.js"))?;
 
         // Blob, File, FormData, AbortController/AbortSignal, structuredClone (web_blob.js).
-        runtime.install_script(include_str!("web_blob.js"))?;
+        runtime.install_with_host(include_str!("web_blob.js"))?;
 
         // The observer interfaces and requestIdleCallback (web_observers.js).
         runtime.install_script(include_str!("web_observers.js"))?;
@@ -3988,6 +4063,7 @@ impl DomBindings {
         host.set_hit_tester(None);
         host.set_text_rects(None);
         host.geometry = geometry;
+        host.layout_epoch += 1;
     }
 
     /// The layout hit test `elementFromPoint` uses. `None` falls back to
@@ -4018,6 +4094,7 @@ impl DomBindings {
         host.computed.borrow_mut().clear();
         host.computed_lines = None;
         host.geometry_source = Some(dom::PendingGeometry { source, offset_size });
+        host.layout_epoch += 1;
         host.renew_forced_budget();
     }
 
@@ -4144,10 +4221,32 @@ impl DomBindings {
     /// records from the geometry as it stands. The engine calls this after a
     /// layout and after a scroll. Returns how many observers have targets.
     pub fn tick_observers(&self) -> usize {
-        match self.host_turn("return typeof __rk.observersTick === 'function' ? __rk.observersTick() : 0", &[]) {
+        // The tick reads each target's rectangle and size; it skips them when the key it
+        // last read under is unchanged (OBSERVER-TICK-SKIP).
+        let key = self.observer_key();
+        let tick = "return typeof __rk.observersTick === 'function' ? __rk.observersTick(__a[0]) : 0";
+        match self.host_turn(tick, &[&key]) {
             Ok(JsValue::Number(n)) if n >= 0.0 => n as usize,
             _ => 0,
         }
+    }
+
+    /// Everything the observer tick reads that the page's script cannot change by itself: the
+    /// layout and computed styles last published, the window's scroll offset and size, every
+    /// element scroller's offset, and script's animated styles. Equal keys, same readings.
+    fn observer_key(&self) -> String {
+        let epoch = self.dom_host.borrow().layout_epoch;
+        let (sx, sy) = {
+            let s = self.scroll.borrow();
+            (s.x, s.y)
+        };
+        let (w, h) = {
+            let win = self.window.borrow();
+            (win.inner_width, win.inner_height)
+        };
+        let scrolls = self.dom_host.borrow().element_scrolls.borrow().generation;
+        let animated = self.dom_host.borrow().animated.borrow().generation;
+        format!("{epoch}/{sx},{sy}/{w},{h}/{scrolls}/{animated}")
     }
 
     /// Whether a resize observation is held for an animation frame (REPORT-CHART-0x0): it is
@@ -4178,12 +4277,15 @@ impl DomBindings {
         host.geometry_source = None;
         host.computed_lines = None;
         *host.computed.borrow_mut() = styles;
+        host.layout_epoch += 1;
     }
 
     /// Format each element's computed style of the layout just published
     /// (`set_geometry_source`) on its first read, instead of all of them
     /// with the geometry (LAT8). Call after `set_geometry_source`, which
     /// drops the previous layout's.
+    // Always comes with a publish (`set_geometry_source`, `set_computed_styles` or a forced layout):
+    // the observer tick's key (`observer_key`) moves with those, not here.
     pub fn set_computed_lines(&self, lines: Option<ComputedLines>) {
         let mut host = self.dom_host.borrow_mut();
         host.computed_lines = lines;
@@ -4194,6 +4296,8 @@ impl DomBindings {
     /// `display: none` elements and `<head>` (`HiddenStyles`). A computed
     /// read of such an element that no build styled sets `wanted` and
     /// forces that build (`DomHost::style_hidden_if_unstyled`).
+    // Always comes with a publish (`set_geometry_source`, `set_computed_styles` or a forced layout):
+    // the observer tick's key (`observer_key`) moves with those, not here.
     pub fn set_hidden_styles(&self, flags: Option<std::rc::Rc<HiddenStyles>>) {
         self.dom_host.borrow_mut().hidden_styles = flags;
     }
@@ -6014,7 +6118,7 @@ mod tests {
             include_str!("web_streams.js"),
             include_str!("web_named_access.js"),
             include_str!("web_animations.js"),
-            dom::WRAPPERS_JS_FOR_TESTS,
+            dom::wrappers_js(),
         ]
         .concat();
         let mut reported: Vec<(String, String)> = sources

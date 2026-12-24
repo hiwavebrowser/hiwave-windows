@@ -700,6 +700,7 @@ impl BuiltInFunctionObject {
         // HIWAVE PATCH (error-detail): compiled as its maker said.
         let _detail = crate::vm::ErrorDetailScope::enter(detail);
         // END HIWAVE PATCH
+        let _eval_context = crate::bytecompiler::EvalContextGuard::enter(true); // HIWAVE PATCH (lazy-reparse): no source text of its own to read again
         let code = FunctionCompiler::new(spanned_source_text)
             .name(js_string!("anonymous"))
             .generator(generator)
@@ -1055,6 +1056,8 @@ pub(crate) fn function_call(
     let script_or_module = function.script_or_module.clone();
 
     drop(function);
+    // HIWAVE PATCH (lazy-reparse): a stub is compiled at its first call.
+    let code = CodeBlock::resolved(code, context.context())?;
 
     let env_fp = environments.len() as u32;
 
@@ -1165,6 +1168,8 @@ fn function_construct(
     let environments = function.environments.clone();
     let script_or_module = function.script_or_module.clone();
     drop(function);
+    // HIWAVE PATCH (lazy-reparse): a stub is compiled at its first call.
+    let code = CodeBlock::resolved(code, context.context())?;
 
     let env_fp = environments.len() as u32;
 

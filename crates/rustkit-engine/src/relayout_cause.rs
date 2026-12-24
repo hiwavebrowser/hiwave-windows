@@ -228,11 +228,14 @@ pub(crate) fn detail(
     state: &std::cell::Cell<(Option<std::time::Instant>, u32)>,
     cause: &'static str,
     now: std::time::Instant,
+    slow: bool,
 ) -> Option<u32> {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if matches!(cause, "initial_load" | "resize")
         || *ALL.get_or_init(|| std::env::var("HIWAVE_RELAYOUT_LOG").is_ok_and(|v| v == "1"))
         || super::frame_log::enabled()
+        // A slow relayout is the one a hand run needs the reason of: sampling only drops cheap lines.
+        || slow
     {
         return Some(0);
     }
@@ -251,6 +254,27 @@ fn sample_detail(
         state.set((Some(now), 0));
         Some(omitted)
     }
+}
+
+/// A relayout slower than this (took or build, ms) is always logged.
+pub(crate) const SLOW_RELAYOUT_MS: f64 = 50.0;
+
+/// Whether a relayout is slow enough that its line is never sampled away.
+pub(crate) fn is_slow(took_ms: f64, build_ms: f64) -> bool {
+    took_ms > SLOW_RELAYOUT_MS || build_ms > SLOW_RELAYOUT_MS
+}
+
+#[test]
+fn a_slow_relayout_is_never_omitted_and_leaves_the_count_alone() {
+    let state = std::cell::Cell::default();
+    let now = std::time::Instant::now();
+    assert_eq!(detail(&state, "scroll", now, false), Some(0));
+    assert_eq!(detail(&state, "scroll", now, false), None);
+    assert_eq!(detail(&state, "hover_or_focus", now, false), None);
+    assert_eq!(detail(&state, "hover_or_focus", now, true), Some(0), "slow lines always log");
+    let later = now + std::time::Duration::from_secs(1);
+    assert_eq!(detail(&state, "scroll", later, false), Some(2), "the cheap ones are still counted");
+    assert!(is_slow(50.1, 0.0) && is_slow(1.0, 188.0) && !is_slow(50.0, 49.9));
 }
 
 #[test]
@@ -324,6 +348,10 @@ pub struct RelayoutStats {
     /// The most recent relayout's inline svg pre-pass, in milliseconds
     /// (`svg_ms` of the relayout log line).
     pub last_svg_ms: f64,
+    /// The most recent relayout's inline svgs serialized afresh (key lookup and parse count one each;
+    /// `svg_markups` of the relayout log line), and the svgs its pre-pass looked at (`svg_keys`).
+    pub last_svg_markups: u32,
+    pub last_svg_keys: u32,
     /// The most recent relayout's layout stage, in milliseconds (INC5's
     /// timing; under `RUSTKIT_INCREMENTAL_LAYOUT=verify` both passes).
     pub last_layout_ms: f64,
@@ -429,6 +457,10 @@ pub struct StageMs {
     pub snapshot: f64,
     pub render: f64,
     pub svg: f64,
+    /// Inline svgs the pre-pass serialized afresh (key lookup and parse count one each) this relayout.
+    pub svg_markups: u32,
+    /// Inline svgs the pre-pass looked at (0 when nothing changed since its last pass).
+    pub svg_keys: u32,
 }
 
 impl StageMs {
@@ -469,6 +501,8 @@ thread_local! {
             snapshot: 0.0,
             render: 0.0,
             svg: 0.0,
+            svg_markups: 0,
+            svg_keys: 0,
         })
     };
 }
@@ -526,8 +560,21 @@ thread_local! {
 }
 
 /// The snapshot stage's time on this thread so far, in ms.
+#[cfg(test)]
 pub(crate) fn snapshot_total_ms() -> f64 {
     SNAPSHOT_TOTAL_MS.with(|t| t.get())
+}
+
+/// The inline svg pre-pass's work for the relayout running on this thread: svgs it looked at and
+/// svgs it serialized afresh (key lookup and parse count one each): `svg_keys=` and `svg_markups=` of the
+/// relayout log line.
+pub(crate) fn count_svg_work(keys: u32, markups: u32) {
+    STAGE_MS.with(|c| {
+        let mut stages = c.get();
+        stages.svg_keys += keys;
+        stages.svg_markups += markups;
+        c.set(stages);
+    });
 }
 
 /// The stage times since the last take, left as they are (a forced read reads them before and
@@ -564,6 +611,7 @@ mod tests {
             snapshot: 0.0,
             render: 3.0,
             svg: 0.25,
+            ..StageMs::default()
         }
         .to_string();
         assert_eq!(

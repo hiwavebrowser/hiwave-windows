@@ -13,9 +13,6 @@ default = []
 # Headless mode: Enables offscreen rendering without window surfaces
 # Useful for testing, CI/CD, and server-side rendering
 headless = []
-# MEDIA-AVF step 3: `EngineBuilder::avfoundation_media`, media elements' players on the
-# main-thread MediaHost (docs/design/MEDIA_AVF.md §3.2). Off until Milestone 1 step 6.
-media-avf = ["rustkit-media/media-avf"]
 
 [dependencies]
 rustkit-flight = { path = "../rustkit-flight" }
@@ -69,9 +66,9 @@ serde_json = "1.0"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Windows (conditional)
+# Windows (conditional). DataExchange and Memory: the system clipboard (text_input.rs).
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation"] }
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }
 
 # The system clipboard (NSPasteboard, CH2.E3).
 [target.'cfg(target_os = "macos")'.dependencies]

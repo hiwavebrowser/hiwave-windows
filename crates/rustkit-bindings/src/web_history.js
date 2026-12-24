@@ -35,23 +35,24 @@
         var b = g.document && g.document.baseURI;
         return typeof b === 'string' && b ? b : hrefValue;
     }
-    function requestNavigation(target, replace, kind) {
+    // `policy`: a link's own referrer policy ('' for none, the page's then).
+    function requestNavigation(target, replace, kind, policy) {
         if (!nav.navigate || (target.protocol !== 'http:' && target.protocol !== 'https:')) return;
         nav.navigate(target.href, !!(replace || replacing || target.href === hrefValue),
-            kind || (replacing ? 'replace' : 'assign'));
+            kind || (replacing ? 'replace' : 'assign'), policy || '');
     }
     // `location.href = url`, and through it assign(), replace() and
     // `document.location = url`. `location` keeps the document's URL until
     // a navigation replaces the document; it used to read back the string
     // script assigned, relative or not. Another fragment of this document
     // is the fragment navigation; anything else is a request.
-    function go(target, kind) {
+    function go(target, kind, policy) {
         var current;
         try { current = new URL(hrefValue); } catch (e) { return; }
         // Only a URL with a fragment is a fragment navigation; the
         // document's own URL without one loads it again (HTML §7.4.2.2
         // step 12), as `location.href = location.href` does in Chrome.
-        if (!sameDocument(current, target) || target.href.indexOf('#') < 0) return requestNavigation(target, false, kind);
+        if (!sameDocument(current, target) || target.href.indexOf('#') < 0) return requestNavigation(target, false, kind, policy);
         if (target.href !== current.href) __rk.fragmentNavigation(target.href);
     }
     // `location.reload()`: the same URL again, as a request like the rest.
@@ -279,7 +280,12 @@
         // Against the document base URL: a `<base href>` counts (NAV-FORMS).
         var target;
         try { target = new URL(a.getAttribute('href'), (g.document && g.document.baseURI) || hrefValue); } catch (e) { return; }
-        go(target, 'link');
+        // The link's referrer policy: `rel=noreferrer` is no-referrer, else its `referrerpolicy` (an
+        // invalid one leaves the page's). Chrome 148 (chrome-148.json `/link-noref`, `/link-nrp`).
+        var linkRel = (a.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+        var policy = linkRel.indexOf('noreferrer') >= 0 ? 'no-referrer'
+            : (a.getAttribute('referrerpolicy') || '').trim().toLowerCase();
+        go(target, 'link', policy);
     };
 
     // ---- WINDOW-OPEN: window.open, and links and forms aimed at another tab.

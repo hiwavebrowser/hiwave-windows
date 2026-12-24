@@ -338,6 +338,44 @@ pub fn opcode_count(name: &str) -> Option<u64> {
     Some(STATS.with(|s| s.borrow().ops[byte as usize]))
 }
 
+/// HIWAVE PATCH (sg-bench): every non-zero opcode count on this thread when counting is on
+/// (`RUSTKIT_WORK_COUNTERS=1` or `RUSTKIT_VM_STATS=1`); `None` when counters are off.
+#[must_use]
+pub fn opcodes_snapshot() -> Option<Vec<(&'static str, u64)>> {
+    if !counting() {
+        return None;
+    }
+    Some(STATS.with(|s| {
+        let s = s.borrow();
+        let mut out: Vec<(&'static str, u64)> = s
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| **n > 0)
+            .map(|(b, n)| (crate::vm::opcode::Opcode::decode(b as u8).as_str(), *n))
+            .collect();
+        out.sort_by_key(|(name, _)| *name);
+        out
+    }))
+}
+
+/// HIWAVE PATCH (sg-bench): inline-cache misses summed by site on this thread when
+/// `RUSTKIT_VM_STATS=1`; `None` when vm-stats is off.
+#[must_use]
+pub fn ic_misses_by_site() -> Option<Vec<(&'static str, u64)>> {
+    if !enabled() {
+        return None;
+    }
+    Some(STATS.with(|s| {
+        let s = s.borrow();
+        let mut by_site: std::collections::BTreeMap<&'static str, u64> = std::collections::BTreeMap::new();
+        for ((site, _cacheable), n) in &s.misses {
+            *by_site.entry(site.name()).or_insert(0) += *n;
+        }
+        by_site.into_iter().collect()
+    }))
+}
+
 /// The counters so far, as text; empty when `RUSTKIT_VM_STATS` is not set.
 pub fn report() -> String {
     if !enabled() {

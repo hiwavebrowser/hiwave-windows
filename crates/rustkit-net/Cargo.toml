@@ -7,6 +7,9 @@ authors = ["HiWave Team"]
 license = "AGPL-3.0-or-later"
 
 [dependencies]
+# The host's languages for Accept-Language (LOCALE-FROM-HOST)
+rustkit-common = { path = "../rustkit-common" }
+
 # HTTP client (RustKit-owned)
 rustkit-http = { path = "../rustkit-http" }
 

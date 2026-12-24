@@ -25,6 +25,12 @@ use crate::sys::time::Instant;
 #[allow(unused_imports)]
 pub(crate) use opcode::{Instruction, InstructionIterator, Opcode};
 
+// HIWAVE PATCH (using-runtime): one open `using` disposal stack on a call frame.
+#[derive(Clone, Debug, Default, Finalize, Trace)]
+pub(crate) struct DisposeScope {
+    pub(crate) resources: Vec<crate::builtins::disposable_stack::Resource>,
+}
+
 pub(crate) use {
     call_frame::CallFrameFlags,
     code_block::{
@@ -141,6 +147,10 @@ pub struct Vm {
     ///
     /// This eliminates the conversion between [`crate::JsNativeError`] and [`crate::JsValue`] if not needed.
     pub(crate) pending_exception: Option<JsError>,
+    /// HIWAVE PATCH (using-runtime): `frames.len()` of the frame that set `pending_exception`.
+    /// A `finally` keeps that throw while nested calls return, and drops it when the owning
+    /// frame itself returns.
+    pub(crate) pending_exception_frame: Option<usize>,
     pub(crate) runtime_limits: RuntimeLimits,
 
     // HIWAVE PATCH (error-detail): the last raised error that became a
@@ -550,6 +560,7 @@ impl Vm {
             stack: Stack::new(1024),
             return_value: JsValue::undefined(),
             pending_exception: None,
+            pending_exception_frame: None,
             error_detail_note: None, // HIWAVE PATCH (error-detail)
             runtime_limits: RuntimeLimits::default(),
             interrupt: None,              // HIWAVE PATCH (interrupt)
@@ -800,12 +811,39 @@ impl Vm {
             return None;
         }
         self.shadow_stack.pop();
-        self.frames.pop()
+        let popped = self.frames.pop();
+        // HIWAVE PATCH (using-runtime): a throw that unwinds out of a frame stays pending in the caller.
+        if let Some(owner) = self.pending_exception_frame
+            && owner > self.frames.len()
+        {
+            self.pending_exception_frame = Some(self.frames.len());
+        }
+        popped
+    }
+
+    /// HIWAVE PATCH (using-runtime): record which frame owns the pending exception.
+    pub(crate) fn set_pending_exception(&mut self, err: JsError) {
+        self.pending_exception = Some(err);
+        self.pending_exception_frame = Some(self.frames.len());
+    }
+
+    /// HIWAVE PATCH (using-runtime)
+    pub(crate) fn take_pending_exception(&mut self) -> Option<JsError> {
+        self.pending_exception_frame = None;
+        self.pending_exception.take()
+    }
+
+    /// HIWAVE PATCH (using-runtime)
+    pub(crate) fn clear_pending_exception(&mut self) {
+        self.pending_exception = None;
+        self.pending_exception_frame = None;
     }
 
     /// Handles an exception thrown at position `pc`.
     ///
     /// Returns `true` if the exception was handled, `false` otherwise.
+    /// Disposal of `using` stacks opened after the handler is done by
+    /// [`Context::handle_exception_at`], which needs a [`Context`] to call disposers.
     #[inline]
     pub(crate) fn handle_exception_at(&mut self, pc: u32) -> bool {
         let frame = self.frame_mut();
@@ -824,6 +862,14 @@ impl Vm {
             .truncate(environment_sp as usize);
 
         true
+    }
+
+    /// HIWAVE PATCH (using-runtime): the disposal-stack depth of the handler for `pc`, if any.
+    pub(crate) fn handler_dispose_count(&self, pc: u32) -> Option<u32> {
+        self.frame()
+            .code_block()
+            .find_handler(pc)
+            .map(|(_, handler)| handler.dispose_count)
     }
 
     pub(crate) fn get_return_value(&self) -> JsValue {
@@ -964,6 +1010,57 @@ impl Context {
         self.execute_instruction(f, opcode)
     }
 
+    /// HIWAVE PATCH (using-runtime): catch `pc` after disposing `using` stacks opened past the handler.
+    pub(crate) fn handle_exception_at(&mut self, pc: u32) -> bool {
+        let Some(dispose_count) = self.vm.handler_dispose_count(pc) else {
+            return false;
+        };
+        self.dispose_scopes_to(dispose_count);
+        self.vm.handle_exception_at(pc)
+    }
+
+    /// HIWAVE PATCH (using-runtime): dispose stacks of this frame down to `count`, chaining throws.
+    fn dispose_scopes_to(&mut self, count: u32) {
+        // A disposer call pushes a frame and clears `return_value`.
+        let saved_return = self.vm.get_return_value();
+        while (self.vm.frame().dispose_scopes.len() as u32) > count {
+            let mut scope = self
+                .vm
+                .frame_mut()
+                .dispose_scopes
+                .pop()
+                .expect("dispose stack length checked");
+            self.dispose_resources_with_pending(std::mem::take(&mut scope.resources));
+        }
+        self.vm.set_return_value(saved_return);
+    }
+
+    /// HIWAVE PATCH (using-runtime): `DisposeResources` while a throw may already be pending.
+    fn dispose_resources_with_pending(
+        &mut self,
+        resources: Vec<crate::builtins::disposable_stack::Resource>,
+    ) {
+        let previous = match self.vm.take_pending_exception() {
+            Some(previous) => match previous.into_opaque(self) {
+                Ok(value) => Some(value),
+                Err(error) => {
+                    self.vm.set_pending_exception(error);
+                    return;
+                }
+            },
+            None => None,
+        };
+        match crate::builtins::disposable_stack::dispose_sync_completion(resources, previous, self) {
+            Ok(Some(error)) => {
+                self.vm.set_pending_exception(JsError::from_opaque(error));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.vm.set_pending_exception(error);
+            }
+        }
+    }
+
     fn handle_error(&mut self, mut err: JsError) -> ControlFlow<CompletionRecord> {
         // HIWAVE PATCH (error-detail): raised here first, by this frame's code.
         if err.detail_withheld.is_none() {
@@ -1044,15 +1141,20 @@ impl Context {
 
         // Note: -1 because we increment after fetching the opcode.
         let pc = self.vm.frame().pc.saturating_sub(1);
-        if self.vm.handle_exception_at(pc) {
-            self.vm.pending_exception = Some(err);
+        // HIWAVE PATCH (using-runtime): pending is set before disposal so a disposer throw chains.
+        self.vm.set_pending_exception(err);
+        if self.handle_exception_at(pc) {
             return ControlFlow::Continue(());
         }
+        let err = self
+            .vm
+            .take_pending_exception()
+            .expect("pending exception must exist");
 
         // Inject realm before crossing the function boundary
         let err = err.inject_realm(self.realm().clone());
 
-        self.vm.pending_exception = Some(err);
+        self.vm.set_pending_exception(err);
         self.handle_throw()
     }
 
@@ -1072,6 +1174,26 @@ impl Context {
             self.vm.stop_unwind = None;
         }
         // END HIWAVE PATCH
+        // HIWAVE PATCH (using-runtime): a return disposes any `using` stack the jump missed.
+        // A throw already pending belongs to a `finally` that has not rethrown yet. Nested
+        // calls must leave it pending, and a return from the frame that owns it wins over it.
+        let suspended = self.vm.pending_exception.take();
+        let suspended_frame = self.vm.pending_exception_frame.take();
+        // A disposer call pushes a frame and clears `return_value`. Keep the
+        // value this `return` already produced, including generator `return(v)`.
+        let saved_return = self.vm.get_return_value();
+        self.dispose_scopes_to(0);
+        if let Some(error) = self.vm.take_pending_exception() {
+            return self.handle_error(error);
+        }
+        self.vm.set_return_value(saved_return);
+        self.vm.pending_exception = suspended;
+        self.vm.pending_exception_frame = suspended_frame;
+        let returning_frame = self.vm.frames.len();
+        // The frame that suspended the throw is returning, so the return wins.
+        if self.vm.pending_exception_frame == Some(returning_frame) {
+            self.vm.clear_pending_exception();
+        }
         let frame = self.vm.frames.last().expect("frame must exist");
         self.vm.stack.truncate_to_frame(frame);
 
@@ -1129,17 +1251,20 @@ impl Context {
 
         let mut env_fp = self.vm.frame().env_fp;
         if self.vm.frame().exit_early() {
+            // HIWAVE PATCH (using-runtime)
+            self.dispose_scopes_to(0);
             self.vm.frame_mut().environments.truncate(env_fp as usize);
             let frame = self.vm.frames.last().expect("frame must exist");
             self.vm.stack.truncate_to_frame(frame);
             return ControlFlow::Break(CompletionRecord::Throw(
                 self.vm
-                    .pending_exception
-                    .take()
+                    .take_pending_exception()
                     .expect("Err must exist for a CompletionType::Throw"),
             ));
         }
 
+        // HIWAVE PATCH (using-runtime): dispose the throwing frame's `using` stacks before leaving it.
+        self.dispose_scopes_to(0);
         let mut frame = self.vm.pop_frame().expect("frame must exist");
 
         loop {
@@ -1147,7 +1272,7 @@ impl Context {
             let pc = self.vm.frame().pc;
             let exit_early = self.vm.frame().exit_early();
 
-            if self.vm.handle_exception_at(pc) {
+            if self.handle_exception_at(pc) {
                 // HIWAVE PATCH (STR-10): a catch in a caller drops the unwound callee's values (as
                 // its return would). They stayed until the caller returned, so a caught overflow
                 // left its whole stack behind and the next one met the slot limit at once.
@@ -1156,14 +1281,17 @@ impl Context {
             }
 
             if exit_early {
+                // HIWAVE PATCH (using-runtime): leaving this frame still disposes its `using` stacks.
+                self.dispose_scopes_to(0);
                 return ControlFlow::Break(CompletionRecord::Throw(
                     self.vm
-                        .pending_exception
-                        .take()
+                        .take_pending_exception()
                         .expect("Err must exist for a CompletionType::Throw"),
                 ));
             }
 
+            // HIWAVE PATCH (using-runtime): a throw from a callee still disposes this frame's `using`.
+            self.dispose_scopes_to(0);
             let Some(f) = self.vm.pop_frame() else {
                 break;
             };
@@ -1463,11 +1591,13 @@ impl Context {
         if let Some(frame) = last {
             self.vm.stack.truncate_to_frame(&frame);
         }
+        // HIWAVE PATCH (using-runtime): a stop leaving a `using` block still disposes it.
+        self.dispose_scopes_to(handler.dispose_count);
         let frame = self.vm.frame_mut();
         let environment_sp = frame.env_fp + handler.environment_count;
         frame.pc = finally.entry;
         frame.environments.truncate(environment_sp as usize);
-        self.vm.pending_exception = None;
+        self.vm.clear_pending_exception();
         Some(ControlFlow::Continue(()))
     }
 
@@ -1500,7 +1630,7 @@ impl Context {
             .stop_unwind
             .as_ref()
             .map_or(RuntimeLimitError::Interrupted, |stop| stop.error);
-        self.vm.pending_exception = None;
+        self.vm.clear_pending_exception();
         self.handle_error(kind.into())
     }
 

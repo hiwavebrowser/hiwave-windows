@@ -85,3 +85,7 @@ webview2-com = { version = "0.35", optional = true }
 http = "1.2"
 # The native shell's engine-builder tests load pages into headless views.
 rustkit-engine = { workspace = true, features = ["headless"] }
+
+# The native shell's clipboard test reads the Windows clipboard itself and puts it back.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory"] }

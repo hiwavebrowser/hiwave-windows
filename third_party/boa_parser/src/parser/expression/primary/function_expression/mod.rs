@@ -56,6 +56,7 @@ where
         let token = cursor.expect((Keyword::Function, false), "generator expression", interner)?;
         let start_linear_span = token.linear_span();
         let function_token_span_start = token.span().start();
+        cursor.record_function_start(start_linear_span.start(), function_token_span_start); // HIWAVE PATCH (lazy-reparse)
 
         let token = cursor.peek(0, interner).or_abrupt()?;
 

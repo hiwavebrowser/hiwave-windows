@@ -1,0 +1,1419 @@
+{
+ "chrome": "Chrome/148.0.7778.216",
+ "cases": [
+  {
+   "expr": "//li",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|4:li#l1,li#l2,li#l3,li#l4"
+  },
+  {
+   "expr": "//li[@class='a']",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[@class='a']\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l3"
+  },
+  {
+   "expr": "//li[contains(@class,'a')]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[contains(@class,'a')]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|2:li#l1,li#l3"
+  },
+  {
+   "expr": "//li[2]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[2]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l2"
+  },
+  {
+   "expr": "//li[last()]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[last()]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l4"
+  },
+  {
+   "expr": "//li[position()<3]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[position()<3]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|2:li#l1,li#l2"
+  },
+  {
+   "expr": "/html/body/div/ul/li[1]",
+   "type": "FIRST_ORDERED_NODE_TYPE",
+   "ctx": "",
+   "src": "X(\"/html/body/div/ul/li[1]\", \"FIRST_ORDERED_NODE_TYPE\", \"\")",
+   "value": "rt9|li#l1"
+  },
+  {
+   "expr": "//li/@class",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li/@class\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|3:@class=a first,@class=b,@class=a"
+  },
+  {
+   "expr": "//@id",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//@id\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|14:@id=b,@id=root,@id=list,@id=l1,@id=l2,@id=bold,@id=l3,@id=l4,@id=p1,@id=p2,@id=s1,@id=s2,@id=s3,@id=link"
+  },
+  {
+   "expr": "count(//li)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"count(//li)\", \"\", \"\")",
+   "value": "rt1|4"
+  },
+  {
+   "expr": "count(//*)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"count(//*)\", \"\", \"\")",
+   "value": "rt1|19"
+  },
+  {
+   "expr": "count(//node())",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"count(//node())\", \"\", \"\")",
+   "value": "rt1|46"
+  },
+  {
+   "expr": "count(//text())",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"count(//text())\", \"\", \"\")",
+   "value": "rt1|25"
+  },
+  {
+   "expr": "count(//comment())",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"count(//comment())\", \"\", \"\")",
+   "value": "rt1|1"
+  },
+  {
+   "expr": "string(//li[2])",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(//li[2])\", \"\", \"\")",
+   "value": "rt2|\"two bold end\""
+  },
+  {
+   "expr": "string(//p[1])",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(//p[1])\", \"\", \"\")",
+   "value": "rt2|\"Hello world\""
+  },
+  {
+   "expr": "normalize-space(//p[2])",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"normalize-space(//p[2])\", \"\", \"\")",
+   "value": "rt2|\"spaced text\""
+  },
+  {
+   "expr": "string-length(//p[2])",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string-length(//p[2])\", \"\", \"\")",
+   "value": "rt1|17"
+  },
+  {
+   "expr": "concat('a','b',1,true())",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"concat('a','b',1,true())\", \"\", \"\")",
+   "value": "rt2|\"ab1true\""
+  },
+  {
+   "expr": "substring('12345',2,3)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"substring('12345',2,3)\", \"\", \"\")",
+   "value": "rt2|\"234\""
+  },
+  {
+   "expr": "substring('12345',0)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"substring('12345',0)\", \"\", \"\")",
+   "value": "rt2|\"12345\""
+  },
+  {
+   "expr": "substring('12345',1.5,2.6)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"substring('12345',1.5,2.6)\", \"\", \"\")",
+   "value": "rt2|\"234\""
+  },
+  {
+   "expr": "substring-before('a=b','=')",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"substring-before('a=b','=')\", \"\", \"\")",
+   "value": "rt2|\"a\""
+  },
+  {
+   "expr": "substring-after('a=b','=')",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"substring-after('a=b','=')\", \"\", \"\")",
+   "value": "rt2|\"b\""
+  },
+  {
+   "expr": "translate('abc','ab','AB')",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"translate('abc','ab','AB')\", \"\", \"\")",
+   "value": "rt2|\"ABc\""
+  },
+  {
+   "expr": "starts-with('abc','ab')",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"starts-with('abc','ab')\", \"\", \"\")",
+   "value": "rt3|true"
+  },
+  {
+   "expr": "contains('abc','bc')",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"contains('abc','bc')\", \"\", \"\")",
+   "value": "rt3|true"
+  },
+  {
+   "expr": "name(//li)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"name(//li)\", \"\", \"\")",
+   "value": "rt2|\"li\""
+  },
+  {
+   "expr": "local-name(/html)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"local-name(/html)\", \"\", \"\")",
+   "value": "rt2|\"html\""
+  },
+  {
+   "expr": "namespace-uri(/html)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"namespace-uri(/html)\", \"\", \"\")",
+   "value": "rt2|\"http://www.w3.org/1999/xhtml\""
+  },
+  {
+   "expr": "1 + 2 * 3",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"1 + 2 * 3\", \"\", \"\")",
+   "value": "rt1|7"
+  },
+  {
+   "expr": "10 div 4",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"10 div 4\", \"\", \"\")",
+   "value": "rt1|2.5"
+  },
+  {
+   "expr": "10 mod 3",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"10 mod 3\", \"\", \"\")",
+   "value": "rt1|1"
+  },
+  {
+   "expr": "-5 mod 3",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"-5 mod 3\", \"\", \"\")",
+   "value": "rt1|-2"
+  },
+  {
+   "expr": "5 div 0",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"5 div 0\", \"\", \"\")",
+   "value": "rt1|Infinity"
+  },
+  {
+   "expr": "0 div 0",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"0 div 0\", \"\", \"\")",
+   "value": "rt1|NaN"
+  },
+  {
+   "expr": "-(3)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"-(3)\", \"\", \"\")",
+   "value": "rt1|-3"
+  },
+  {
+   "expr": "1 - -1",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"1 - -1\", \"\", \"\")",
+   "value": "rt1|2"
+  },
+  {
+   "expr": "3 > 2",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"3 > 2\", \"\", \"\")",
+   "value": "rt3|true"
+  },
+  {
+   "expr": "'a' = 'a'",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"'a' = 'a'\", \"\", \"\")",
+   "value": "rt3|true"
+  },
+  {
+   "expr": "1 = '1'",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"1 = '1'\", \"\", \"\")",
+   "value": "rt3|true"
+  },
+  {
+   "expr": "true() = 'x'",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"true() = 'x'\", \"\", \"\")",
+   "value": "rt3|true"
+  },
+  {
+   "expr": "sum(//span[position()<3])",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"sum(//span[position()<3])\", \"\", \"\")",
+   "value": "rt1|30"
+  },
+  {
+   "expr": "sum(//span)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"sum(//span)\", \"\", \"\")",
+   "value": "rt1|NaN"
+  },
+  {
+   "expr": "number('  12  ')",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"number('  12  ')\", \"\", \"\")",
+   "value": "rt1|12"
+  },
+  {
+   "expr": "number('x')",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"number('x')\", \"\", \"\")",
+   "value": "rt1|NaN"
+  },
+  {
+   "expr": "number(true())",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"number(true())\", \"\", \"\")",
+   "value": "rt1|1"
+  },
+  {
+   "expr": "round(2.5)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"round(2.5)\", \"\", \"\")",
+   "value": "rt1|3"
+  },
+  {
+   "expr": "round(-2.5)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"round(-2.5)\", \"\", \"\")",
+   "value": "rt1|-2"
+  },
+  {
+   "expr": "floor(-1.5)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"floor(-1.5)\", \"\", \"\")",
+   "value": "rt1|-2"
+  },
+  {
+   "expr": "ceiling(1.2)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"ceiling(1.2)\", \"\", \"\")",
+   "value": "rt1|2"
+  },
+  {
+   "expr": "boolean(//nothing)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"boolean(//nothing)\", \"\", \"\")",
+   "value": "rt3|false"
+  },
+  {
+   "expr": "boolean(//li)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"boolean(//li)\", \"\", \"\")",
+   "value": "rt3|true"
+  },
+  {
+   "expr": "not(1)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"not(1)\", \"\", \"\")",
+   "value": "rt3|false"
+  },
+  {
+   "expr": "lang('en')",
+   "type": "",
+   "ctx": "#p1",
+   "src": "X(\"lang('en')\", \"\", \"#p1\")",
+   "value": "rt3|false"
+  },
+  {
+   "expr": "lang('en')",
+   "type": "",
+   "ctx": "#l1",
+   "src": "X(\"lang('en')\", \"\", \"#l1\")",
+   "value": "rt3|false"
+  },
+  {
+   "expr": "lang('fr')",
+   "type": "",
+   "ctx": "#p1",
+   "src": "X(\"lang('fr')\", \"\", \"#p1\")",
+   "value": "rt3|false"
+  },
+  {
+   "expr": "//li[@id='l1']/following-sibling::li",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[@id='l1']/following-sibling::li\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|3:li#l2,li#l3,li#l4"
+  },
+  {
+   "expr": "//li[@id='l3']/preceding-sibling::li",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[@id='l3']/preceding-sibling::li\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|2:li#l1,li#l2"
+  },
+  {
+   "expr": "//li[@id='l3']/preceding-sibling::li[1]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[@id='l3']/preceding-sibling::li[1]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l2"
+  },
+  {
+   "expr": "//b/ancestor::*",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//b/ancestor::*\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|5:html,body#b,div#root,ul#list,li#l2"
+  },
+  {
+   "expr": "//b/ancestor-or-self::*",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//b/ancestor-or-self::*\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|6:html,body#b,div#root,ul#list,li#l2,b#bold"
+  },
+  {
+   "expr": "//b/parent::li",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//b/parent::li\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l2"
+  },
+  {
+   "expr": "//b/..",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//b/..\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l2"
+  },
+  {
+   "expr": "//ul/descendant::*",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//ul/descendant::*\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|5:li#l1,li#l2,b#bold,li#l3,li#l4"
+  },
+  {
+   "expr": "//ul/descendant-or-self::*",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//ul/descendant-or-self::*\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|6:ul#list,li#l1,li#l2,b#bold,li#l3,li#l4"
+  },
+  {
+   "expr": "//li[@id='l2']/following::*",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[@id='l2']/following::*\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|10:li#l3,li#l4,p#p1,i,p#p2,span#s1,span#s2,span#s3,a#link,script"
+  },
+  {
+   "expr": "//p[@id='p2']/preceding::li",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//p[@id='p2']/preceding::li\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|4:li#l1,li#l2,li#l3,li#l4"
+  },
+  {
+   "expr": "//li[@id='l1'] | //li[@id='l3']",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[@id='l1'] | //li[@id='l3']\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|2:li#l1,li#l3"
+  },
+  {
+   "expr": "//li[@id='l3'] | //li[@id='l1']",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[@id='l3'] | //li[@id='l1']\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|2:li#l1,li#l3"
+  },
+  {
+   "expr": "//div/*",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//div/*\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|7:ul#list,p#p1,p#p2,span#s1,span#s2,span#s3,a#link"
+  },
+  {
+   "expr": "id('l2')",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"id('l2')\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l2"
+  },
+  {
+   "expr": "id('l1 l3')",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"id('l1 l3')\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|2:li#l1,li#l3"
+  },
+  {
+   "expr": ".//li",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "#list",
+   "src": "X(\".//li\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"#list\")",
+   "value": "rt7|4:li#l1,li#l2,li#l3,li#l4"
+  },
+  {
+   "expr": "./li[2]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "#list",
+   "src": "X(\"./li[2]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"#list\")",
+   "value": "rt7|1:li#l2"
+  },
+  {
+   "expr": "..",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "#list",
+   "src": "X(\"..\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"#list\")",
+   "value": "rt7|1:div#root"
+  },
+  {
+   "expr": "li",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "#list",
+   "src": "X(\"li\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"#list\")",
+   "value": "rt7|4:li#l1,li#l2,li#l3,li#l4"
+  },
+  {
+   "expr": "/html/body",
+   "type": "FIRST_ORDERED_NODE_TYPE",
+   "ctx": "#list",
+   "src": "X(\"/html/body\", \"FIRST_ORDERED_NODE_TYPE\", \"#list\")",
+   "value": "rt9|body#b"
+  },
+  {
+   "expr": "self::ul",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "#list",
+   "src": "X(\"self::ul\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"#list\")",
+   "value": "rt7|1:ul#list"
+  },
+  {
+   "expr": ".//*[@*[ starts-with(name(), \"hx-on:\") or starts-with(name(), \"data-hx-on:\") or starts-with(name(), \"hx-on-\") or starts-with(name(), \"data-hx-on-\") ]]",
+   "type": "",
+   "ctx": "",
+   "src": "X(\".//*[@*[ starts-with(name(), \\\"hx-on:\\\") or starts-with(name(), \\\"data-hx-on:\\\") or starts-with(name(), \\\"hx-on-\\\") or starts-with(name(), \\\"data-hx-on-\\\") ]]\", \"\", \"\")",
+   "value": "rt4|div#root,a#link"
+  },
+  {
+   "expr": ".//*[@*[ starts-with(name(), \"hx-on:\") or starts-with(name(), \"hx-on-\") ]]",
+   "type": "ORDERED_NODE_ITERATOR_TYPE",
+   "ctx": "#root",
+   "src": "X(\".//*[@*[ starts-with(name(), \\\"hx-on:\\\") or starts-with(name(), \\\"hx-on-\\\") ]]\", \"ORDERED_NODE_ITERATOR_TYPE\", \"#root\")",
+   "value": "rt5|a#link"
+  },
+  {
+   "expr": "//*[@data-x]",
+   "type": "UNORDERED_NODE_ITERATOR_TYPE",
+   "ctx": "",
+   "src": "X(\"//*[@data-x]\", \"UNORDERED_NODE_ITERATOR_TYPE\", \"\")",
+   "value": "rt4|div#root"
+  },
+  {
+   "expr": "//li",
+   "type": "ANY_UNORDERED_NODE_TYPE",
+   "ctx": "",
+   "src": "X(\"//li\", \"ANY_UNORDERED_NODE_TYPE\", \"\")",
+   "value": "rt8|li#l1"
+  },
+  {
+   "expr": "//li",
+   "type": "FIRST_ORDERED_NODE_TYPE",
+   "ctx": "",
+   "src": "X(\"//li\", \"FIRST_ORDERED_NODE_TYPE\", \"\")",
+   "value": "rt9|li#l1"
+  },
+  {
+   "expr": "//nothing",
+   "type": "FIRST_ORDERED_NODE_TYPE",
+   "ctx": "",
+   "src": "X(\"//nothing\", \"FIRST_ORDERED_NODE_TYPE\", \"\")",
+   "value": "rt9|null"
+  },
+  {
+   "expr": "//nothing",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//nothing\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|0:"
+  },
+  {
+   "expr": "//li",
+   "type": "NUMBER_TYPE",
+   "ctx": "",
+   "src": "X(\"//li\", \"NUMBER_TYPE\", \"\")",
+   "value": "rt1|NaN"
+  },
+  {
+   "expr": "//li",
+   "type": "STRING_TYPE",
+   "ctx": "",
+   "src": "X(\"//li\", \"STRING_TYPE\", \"\")",
+   "value": "rt2|\"one\""
+  },
+  {
+   "expr": "//li",
+   "type": "BOOLEAN_TYPE",
+   "ctx": "",
+   "src": "X(\"//li\", \"BOOLEAN_TYPE\", \"\")",
+   "value": "rt3|true"
+  },
+  {
+   "expr": "count(//li)",
+   "type": "STRING_TYPE",
+   "ctx": "",
+   "src": "X(\"count(//li)\", \"STRING_TYPE\", \"\")",
+   "value": "rt2|\"4\""
+  },
+  {
+   "expr": "1",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"1\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "THREW TypeError"
+  },
+  {
+   "expr": "'a'",
+   "type": "ANY_UNORDERED_NODE_TYPE",
+   "ctx": "",
+   "src": "X(\"'a'\", \"ANY_UNORDERED_NODE_TYPE\", \"\")",
+   "value": "THREW TypeError"
+  },
+  {
+   "expr": "1",
+   "type": "ORDERED_NODE_ITERATOR_TYPE",
+   "ctx": "",
+   "src": "X(\"1\", \"ORDERED_NODE_ITERATOR_TYPE\", \"\")",
+   "value": "THREW TypeError"
+  },
+  {
+   "expr": "//comment()",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//comment()\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:comment"
+  },
+  {
+   "expr": "//text()[normalize-space()='4']",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//text()[normalize-space()='4']\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:text(\"4\")"
+  },
+  {
+   "expr": "//li/text()",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li/text()\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|5:text(\"one\"),text(\"two \"),text(\" end\"),text(\"three\"),text(\"4\")"
+  },
+  {
+   "expr": "//processing-instruction()",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//processing-instruction()\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|0:"
+  },
+  {
+   "expr": "//*[local-name()='li']",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//*[local-name()='li']\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|4:li#l1,li#l2,li#l3,li#l4"
+  },
+  {
+   "expr": "//LI",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//LI\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|4:li#l1,li#l2,li#l3,li#l4"
+  },
+  {
+   "expr": "//li[not(@class)]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[not(@class)]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l4"
+  },
+  {
+   "expr": "//li[@class and @id='l2']",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[@class and @id='l2']\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l2"
+  },
+  {
+   "expr": "//li[@id='l1' or @id='l4']",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[@id='l1' or @id='l4']\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|2:li#l1,li#l4"
+  },
+  {
+   "expr": "//li[. = 'one']",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[. = 'one']\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l1"
+  },
+  {
+   "expr": "//li[.='4']",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[.='4']\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l4"
+  },
+  {
+   "expr": "//li[. > 3]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[. > 3]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l4"
+  },
+  {
+   "expr": "//span[. = 20]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//span[. = 20]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:span#s2"
+  },
+  {
+   "expr": "//li[position() mod 2 = 1]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[position() mod 2 = 1]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|2:li#l1,li#l3"
+  },
+  {
+   "expr": "(//li)[2]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"(//li)[2]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l2"
+  },
+  {
+   "expr": "(//li)[last()]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"(//li)[last()]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l4"
+  },
+  {
+   "expr": "//li[@class='a'][2]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[@class='a'][2]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|0:"
+  },
+  {
+   "expr": "//ul/li[@class='a'][last()]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//ul/li[@class='a'][last()]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l3"
+  },
+  {
+   "expr": "//div//li",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//div//li\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|4:li#l1,li#l2,li#l3,li#l4"
+  },
+  {
+   "expr": "//div/ul//b",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//div/ul//b\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:b#bold"
+  },
+  {
+   "expr": "//",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "THREW SyntaxError"
+  },
+  {
+   "expr": "//li[",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"//li[\", \"\", \"\")",
+   "value": "THREW SyntaxError"
+  },
+  {
+   "expr": "foo(",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"foo(\", \"\", \"\")",
+   "value": "THREW SyntaxError"
+  },
+  {
+   "expr": "unknownfn()",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"unknownfn()\", \"\", \"\")",
+   "value": "THREW SyntaxError"
+  },
+  {
+   "expr": "//li[@]",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"//li[@]\", \"\", \"\")",
+   "value": "THREW SyntaxError"
+  },
+  {
+   "expr": "1 +",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"1 +\", \"\", \"\")",
+   "value": "THREW SyntaxError"
+  },
+  {
+   "expr": "child::",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"child::\", \"\", \"\")",
+   "value": "THREW SyntaxError"
+  },
+  {
+   "expr": "bogus::li",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"bogus::li\", \"\", \"\")",
+   "value": "THREW SyntaxError"
+  },
+  {
+   "expr": "string(//a/@href)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(//a/@href)\", \"\", \"\")",
+   "value": "rt2|\"/z\""
+  },
+  {
+   "expr": "string(//div/@title)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(//div/@title)\", \"\", \"\")",
+   "value": "rt2|\"t\""
+  },
+  {
+   "expr": "name(//@data-x)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"name(//@data-x)\", \"\", \"\")",
+   "value": "rt2|\"data-x\""
+  },
+  {
+   "expr": "name(//div/@*[1])",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"name(//div/@*[1])\", \"\", \"\")",
+   "value": "rt2|\"id\""
+  },
+  {
+   "expr": "count(//div/@*)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"count(//div/@*)\", \"\", \"\")",
+   "value": "rt1|4"
+  },
+  {
+   "expr": "count(//@*)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"count(//@*)\", \"\", \"\")",
+   "value": "rt1|26"
+  },
+  {
+   "expr": "//a/@href/..",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//a/@href/..\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:a#link"
+  },
+  {
+   "expr": "string(1 div 3)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(1 div 3)\", \"\", \"\")",
+   "value": "rt2|\"0.333333\""
+  },
+  {
+   "expr": "string(1000000)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(1000000)\", \"\", \"\")",
+   "value": "rt2|\"1.00000e+6\""
+  },
+  {
+   "expr": "string(1234567)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(1234567)\", \"\", \"\")",
+   "value": "rt2|\"1.23457e+6\""
+  },
+  {
+   "expr": "string(123456789)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(123456789)\", \"\", \"\")",
+   "value": "rt2|\"1.23457e+8\""
+  },
+  {
+   "expr": "string(1234567.5)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(1234567.5)\", \"\", \"\")",
+   "value": "rt2|\"1.23457e+6\""
+  },
+  {
+   "expr": "string(0.1 + 0.2)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(0.1 + 0.2)\", \"\", \"\")",
+   "value": "rt2|\"0.3\""
+  },
+  {
+   "expr": "string(100000 * 100000)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(100000 * 100000)\", \"\", \"\")",
+   "value": "rt2|\"1.00000e+10\""
+  },
+  {
+   "expr": "string(100000)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(100000)\", \"\", \"\")",
+   "value": "rt2|\"100000\""
+  },
+  {
+   "expr": "string(2.50)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(2.50)\", \"\", \"\")",
+   "value": "rt2|\"2.5\""
+  },
+  {
+   "expr": "string(-1234567)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(-1234567)\", \"\", \"\")",
+   "value": "rt2|\"-1.23457e+6\""
+  },
+  {
+   "expr": "string(0.0001)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(0.0001)\", \"\", \"\")",
+   "value": "rt2|\"0.0001\""
+  },
+  {
+   "expr": "string(0.00001)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(0.00001)\", \"\", \"\")",
+   "value": "rt2|\"0.00001\""
+  },
+  {
+   "expr": "string(0.000123456789)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(0.000123456789)\", \"\", \"\")",
+   "value": "rt2|\"0.000123457\""
+  },
+  {
+   "expr": "string(123.456789)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(123.456789)\", \"\", \"\")",
+   "value": "rt2|\"123.457\""
+  },
+  {
+   "expr": "string(1000000000000000000000)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(1000000000000000000000)\", \"\", \"\")",
+   "value": "rt2|\"1.00000e+21\""
+  },
+  {
+   "expr": "string(-0.0000001)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(-0.0000001)\", \"\", \"\")",
+   "value": "rt2|\"-1.00000e-7\""
+  },
+  {
+   "expr": "string(12345.6789)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(12345.6789)\", \"\", \"\")",
+   "value": "rt2|\"12345.7\""
+  },
+  {
+   "expr": "string(999999.5)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(999999.5)\", \"\", \"\")",
+   "value": "rt2|\"1.00000e+6\""
+  },
+  {
+   "expr": "string(99999.95)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(99999.95)\", \"\", \"\")",
+   "value": "rt2|\"99999.9\""
+  },
+  {
+   "expr": "string(1 div 10000000000000000000000000)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(1 div 10000000000000000000000000)\", \"\", \"\")",
+   "value": "rt2|\"1.00000e-25\""
+  },
+  {
+   "expr": "string(-0)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(-0)\", \"\", \"\")",
+   "value": "rt2|\"0\""
+  },
+  {
+   "expr": "string(0 div 0)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(0 div 0)\", \"\", \"\")",
+   "value": "rt2|\"NaN\""
+  },
+  {
+   "expr": "string(-1 div 0)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(-1 div 0)\", \"\", \"\")",
+   "value": "rt2|\"-Infinity\""
+  },
+  {
+   "expr": "string(/)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(/)\", \"\", \"\")",
+   "value": "rt2|\"XP\\n\\n  onetwo bold endthree4\\n  Hello world\\n  \\n    spaced   text  \\n  1020x\\n  link\\n\\n\\nvar T = {ANY_TYPE:0,NUMBER_TYPE:1,STRING_TYPE:2,BOOLEAN_TYPE:3,UNORDERED_NODE_ITERATOR_TYPE:4,ORDERED_NODE_ITERATOR_TYPE:5,UNORDERED_NODE_SNAPSHOT_TYPE:6,ORDERED_NODE_SNAPSHOT_TYPE:7,ANY_UNORDERED_NODE_TYPE:8,FIRST_ORDERED_NODE_TYPE:9};\\nfunction label(n) { if (!n) return 'null'; if (n.nodeType === 1) return n.localName + (n.id ? '#' + n.id : ''); if (n.nodeType === 2) return '@' + n.name + '=' + n.value; if (n.nodeType === 3) return 'text(' + JSON.stringify(n.data.slice(0, 12)) + ')'; if (n.nodeType === 8) return 'comment'; if (n.nodeType === 9) return 'document'; return 'node' + n.nodeType; }\\nfunction X(expr, type, ctx) {\\n  try {\\n    var c = ctx ? document.querySelector(ctx) : document;\\n    var r = document.evaluate(expr, c, null, T[type || 'ANY_TYPE'], null);\\n    var out = ['rt' + r.resultType];\\n    switch (r.resultType) {\\n      case 1: out.push(String(r.numberValue)); break;\\n      case 2: out.push(JSON.stringify(r.stringValue)); break;\\n      case 3: out.push(String(r.booleanValue)); break;\\n      case 4: case 5: var n, l = []; while ((n = r.iterateNext())) l.push(label(n)); out.push(l.join(',')); break;\\n      case 6: case 7: var l2 = []; for (var i = 0; i < r.snapshotLength; i++) l2.push(label(r.snapshotItem(i))); out.push(r.snapshotLength + ':' + l2.join(',')); break;\\n      case 8: case 9: out.push(label(r.singleNodeValue)); break;\\n    }\\n    return out.join('|');\\n  } catch (e) { return 'THREW ' + e.name; }\\n}\\n\""
+  },
+  {
+   "expr": "name(/)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"name(/)\", \"\", \"\")",
+   "value": "rt2|\"\""
+  },
+  {
+   "expr": "count(/*)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"count(/*)\", \"\", \"\")",
+   "value": "rt1|1"
+  },
+  {
+   "expr": "name(/*)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"name(/*)\", \"\", \"\")",
+   "value": "rt2|\"html\""
+  },
+  {
+   "expr": "string(/html/head/title)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(/html/head/title)\", \"\", \"\")",
+   "value": "rt2|\"XP\""
+  },
+  {
+   "expr": "//title/text()",
+   "type": "FIRST_ORDERED_NODE_TYPE",
+   "ctx": "",
+   "src": "X(\"//title/text()\", \"FIRST_ORDERED_NODE_TYPE\", \"\")",
+   "value": "rt9|text(\"XP\")"
+  },
+  {
+   "expr": "concat(//li[1], '-', //li[2])",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"concat(//li[1], '-', //li[2])\", \"\", \"\")",
+   "value": "rt2|\"one-two bold end\""
+  },
+  {
+   "expr": "string(//li[@id='l2']/b)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"string(//li[@id='l2']/b)\", \"\", \"\")",
+   "value": "rt2|\"bold\""
+  },
+  {
+   "expr": "//li[b]",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[b]\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l2"
+  },
+  {
+   "expr": "//li[b/text()='bold']",
+   "type": "ORDERED_NODE_SNAPSHOT_TYPE",
+   "ctx": "",
+   "src": "X(\"//li[b/text()='bold']\", \"ORDERED_NODE_SNAPSHOT_TYPE\", \"\")",
+   "value": "rt7|1:li#l2"
+  },
+  {
+   "expr": "string-length()",
+   "type": "",
+   "ctx": "#p2",
+   "src": "X(\"string-length()\", \"\", \"#p2\")",
+   "value": "rt1|17"
+  },
+  {
+   "expr": "normalize-space()",
+   "type": "",
+   "ctx": "#p2",
+   "src": "X(\"normalize-space()\", \"\", \"#p2\")",
+   "value": "rt2|\"spaced text\""
+  },
+  {
+   "expr": "string()",
+   "type": "",
+   "ctx": "#l1",
+   "src": "X(\"string()\", \"\", \"#l1\")",
+   "value": "rt2|\"one\""
+  },
+  {
+   "expr": "number()",
+   "type": "",
+   "ctx": "#s1",
+   "src": "X(\"number()\", \"\", \"#s1\")",
+   "value": "rt1|10"
+  },
+  {
+   "expr": "name()",
+   "type": "",
+   "ctx": "#l1",
+   "src": "X(\"name()\", \"\", \"#l1\")",
+   "value": "rt2|\"li\""
+  },
+  {
+   "expr": "local-name()",
+   "type": "",
+   "ctx": "#l1",
+   "src": "X(\"local-name()\", \"\", \"#l1\")",
+   "value": "rt2|\"li\""
+  },
+  {
+   "expr": "translate('--aaa--','abc-','ABC')",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"translate('--aaa--','abc-','ABC')\", \"\", \"\")",
+   "value": "rt2|\"AAA\""
+  },
+  {
+   "expr": "floor('3.7')",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"floor('3.7')\", \"\", \"\")",
+   "value": "rt1|3"
+  },
+  {
+   "expr": "sum(//li)",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"sum(//li)\", \"\", \"\")",
+   "value": "rt1|NaN"
+  },
+  {
+   "expr": "1 div 3",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"1 div 3\", \"\", \"\")",
+   "value": "rt1|0.3333333333333333"
+  },
+  {
+   "expr": "1e3",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"1e3\", \"\", \"\")",
+   "value": "THREW SyntaxError"
+  },
+  {
+   "expr": "0.5 + .5",
+   "type": "",
+   "ctx": "",
+   "src": "X(\"0.5 + .5\", \"\", \"\")",
+   "value": "rt1|1"
+  },
+  {
+   "expr": "",
+   "type": "api:ctor",
+   "ctx": "",
+   "src": "typeof XPathEvaluator+'|'+typeof XPathExpression+'|'+typeof XPathResult+'|'+typeof document.evaluate+'|'+typeof document.createExpression+'|'+typeof document.createNSResolver",
+   "value": "function|function|function|function|function|function"
+  },
+  {
+   "expr": "",
+   "type": "api:evalProto",
+   "ctx": "",
+   "src": "Object.getOwnPropertyNames(XPathEvaluator.prototype).sort().join()",
+   "value": "constructor,createExpression,createNSResolver,evaluate"
+  },
+  {
+   "expr": "",
+   "type": "api:exprProto",
+   "ctx": "",
+   "src": "Object.getOwnPropertyNames(XPathExpression.prototype).sort().join()",
+   "value": "constructor,evaluate"
+  },
+  {
+   "expr": "",
+   "type": "api:resultProto",
+   "ctx": "",
+   "src": "Object.getOwnPropertyNames(XPathResult.prototype).sort().join()",
+   "value": "ANY_TYPE,ANY_UNORDERED_NODE_TYPE,BOOLEAN_TYPE,FIRST_ORDERED_NODE_TYPE,NUMBER_TYPE,ORDERED_NODE_ITERATOR_TYPE,ORDERED_NODE_SNAPSHOT_TYPE,STRING_TYPE,UNORDERED_NODE_ITERATOR_TYPE,UNORDERED_NODE_SNAPSHOT_TYPE,booleanValue,constructor,invalidIteratorState,iterateNext,numberValue,resultType,singleNodeValue,snapshotItem,snapshotLength,stringValue"
+  },
+  {
+   "expr": "",
+   "type": "api:resultConsts",
+   "ctx": "",
+   "src": "Object.keys(XPathResult).map(function(k){return k+'='+XPathResult[k]}).join()",
+   "value": "ANY_TYPE=0,NUMBER_TYPE=1,STRING_TYPE=2,BOOLEAN_TYPE=3,UNORDERED_NODE_ITERATOR_TYPE=4,ORDERED_NODE_ITERATOR_TYPE=5,UNORDERED_NODE_SNAPSHOT_TYPE=6,ORDERED_NODE_SNAPSHOT_TYPE=7,ANY_UNORDERED_NODE_TYPE=8,FIRST_ORDERED_NODE_TYPE=9"
+  },
+  {
+   "expr": "",
+   "type": "api:tag",
+   "ctx": "",
+   "src": "[Object.prototype.toString.call(new XPathEvaluator()),Object.prototype.toString.call(document.createExpression('1')),Object.prototype.toString.call(document.evaluate('1',document,null,0,null))].join()",
+   "value": "[object XPathEvaluator],[object XPathExpression],[object XPathResult]"
+  },
+  {
+   "expr": "",
+   "type": "api:createExpr",
+   "ctx": "",
+   "src": "(function(){var e=new XPathEvaluator().createExpression('//li');var r=e.evaluate(document);return [r.resultType,r.invalid===undefined?'u':r.invalid,typeof r.iterateNext].join('|')})()",
+   "value": "4|u|function"
+  },
+  {
+   "expr": "",
+   "type": "api:iterate",
+   "ctx": "",
+   "src": "(function(){var r=document.evaluate('//li',document,null,XPathResult.ORDERED_NODE_ITERATOR_TYPE,null);var a=[],n;while((n=r.iterateNext()))a.push(n.id);return a.join()+'|'+(r.iterateNext()===null)})()",
+   "value": "l1,l2,l3,l4|true"
+  },
+  {
+   "expr": "",
+   "type": "api:snapshotOOR",
+   "ctx": "",
+   "src": "(function(){var r=document.evaluate('//li',document,null,7,null);return [r.snapshotItem(-1),r.snapshotItem(99),r.snapshotLength].join('|')})()",
+   "value": "||4"
+  },
+  {
+   "expr": "",
+   "type": "api:wrongAccessor",
+   "ctx": "",
+   "src": "(function(){var r=document.evaluate('count(//li)',document,null,1,null);var o=[];['stringValue','booleanValue','singleNodeValue','snapshotLength'].forEach(function(k){try{r[k];o.push(k+':ok')}catch(e){o.push(k+':'+e.name)}});try{r.iterateNext()}catch(e){o.push('it:'+e.name)}try{r.snapshotItem(0)}catch(e){o.push('si:'+e.name)}return o.join()})()",
+   "value": "stringValue:TypeError,booleanValue:TypeError,singleNodeValue:TypeError,snapshotLength:TypeError,it:TypeError,si:TypeError"
+  },
+  {
+   "expr": "",
+   "type": "api:invalidIter",
+   "ctx": "",
+   "src": "(function(){var r=document.evaluate('//li',document,null,5,null);var ul=document.getElementById('list');var n=r.iterateNext();ul.appendChild(document.createElement('li'));try{r.iterateNext();return 'no throw'}catch(e){return e.name+'|'+r.invalidIteratorState}})()",
+   "value": "InvalidStateError|true"
+  },
+  {
+   "expr": "",
+   "type": "api:nsResolver",
+   "ctx": "",
+   "src": "(function(){var r=document.createNSResolver(document.documentElement);return typeof r+'|'+(r===document.documentElement)})()",
+   "value": "object|true"
+  },
+  {
+   "expr": "",
+   "type": "api:badCtxNull",
+   "ctx": "",
+   "src": "(function(){try{document.evaluate('1',null,null,0,null)}catch(e){return e.name}return 'ok'})()",
+   "value": "TypeError"
+  },
+  {
+   "expr": "",
+   "type": "api:badTypeNum",
+   "ctx": "",
+   "src": "(function(){try{document.evaluate('1',document,null,99,null)}catch(e){return e.name}return 'ok'})()",
+   "value": "ok"
+  },
+  {
+   "expr": "",
+   "type": "api:reuseResult",
+   "ctx": "",
+   "src": "(function(){var r=document.evaluate('1',document,null,1,null);var r2=document.evaluate('2',document,null,1,r);return (r===r2)+'|'+r2.numberValue})()",
+   "value": "false|2"
+  },
+  {
+   "expr": "",
+   "type": "api:syntaxName",
+   "ctx": "",
+   "src": "(function(){try{document.evaluate('//li[',document,null,0,null)}catch(e){return e.name+'|'+(e instanceof DOMException)+'|'+e.code}})()",
+   "value": "SyntaxError|true|12"
+  },
+  {
+   "expr": "",
+   "type": "api:prefix",
+   "ctx": "",
+   "src": "(function(){try{document.evaluate('//svg:rect',document,null,0,null)}catch(e){return e.name+'|'+e.code}})()",
+   "value": "NamespaceError|14"
+  },
+  {
+   "expr": "",
+   "type": "api:prefixResolver",
+   "ctx": "",
+   "src": "(function(){var r=document.evaluate('count(//x:li)',document,function(p){return p==='x'?document.documentElement.namespaceURI:null},1,null);return r.numberValue})()",
+   "value": "5"
+  },
+  {
+   "expr": "",
+   "type": "api:exprEval2",
+   "ctx": "",
+   "src": "(function(){var e=document.createExpression('count(//li)');return [e.evaluate(document,1).numberValue,e.evaluate(document.getElementById('list'),1).numberValue].join()})()",
+   "value": "5,5"
+  },
+  {
+   "expr": "",
+   "type": "api:exprBadCtx",
+   "ctx": "",
+   "src": "(function(){try{document.createExpression('1').evaluate({})}catch(e){return e.name}})()",
+   "value": "TypeError"
+  },
+  {
+   "expr": "",
+   "type": "api:evaluatorEval",
+   "ctx": "",
+   "src": "(function(){var r=new XPathEvaluator().evaluate('count(//li)',document,null,1,null);return r.numberValue})()",
+   "value": "5"
+  },
+  {
+   "expr": "",
+   "type": "api:invAttr",
+   "ctx": "",
+   "src": "(function(){var r=document.evaluate('//li',document,null,5,null);document.body.setAttribute('zz','1');try{r.iterateNext();return 'no throw'}catch(e){return e.name+'|'+r.invalidIteratorState}})()",
+   "value": "InvalidStateError|true"
+  },
+  {
+   "expr": "",
+   "type": "api:invText",
+   "ctx": "",
+   "src": "(function(){var r=document.evaluate('//li',document,null,5,null);document.getElementById('l1').firstChild.data='changed';try{r.iterateNext();return 'no throw'}catch(e){return e.name}})()",
+   "value": "InvalidStateError"
+  },
+  {
+   "expr": "",
+   "type": "api:invDetached",
+   "ctx": "",
+   "src": "(function(){var d=document.createElement('div');d.innerHTML='<p>q</p>';var r=document.evaluate('.//p',d,null,5,null);document.body.setAttribute('yy','1');try{r.iterateNext();return 'no throw'}catch(e){return e.name}})()",
+   "value": "InvalidStateError"
+  },
+  {
+   "expr": "",
+   "type": "api:invNone",
+   "ctx": "",
+   "src": "(function(){var r=document.evaluate('//li',document,null,5,null);var n=r.iterateNext();return n&&n.id+'|'+r.invalidIteratorState})()",
+   "value": "l1|false"
+  },
+  {
+   "expr": "",
+   "type": "api:invAwaitStart",
+   "ctx": "",
+   "src": "(function(){window.__ia='pending';var r=document.evaluate('//li',document,null,5,null);document.body.setAttribute('ww','1');Promise.resolve().then(function(){try{r.iterateNext();window.__ia='no throw'}catch(e){window.__ia=e.name+'|'+r.invalidIteratorState}});return 'started'})()",
+   "value": "started"
+  },
+  {
+   "expr": "",
+   "type": "api:invAwaitRead",
+   "ctx": "",
+   "src": "String(window.__ia)",
+   "value": "InvalidStateError|true"
+  },
+  {
+   "expr": "",
+   "type": "api:snapNoArg",
+   "ctx": "",
+   "src": "(function(){var s=document.evaluate('//li',document,null,7,null);try{return String(s.snapshotItem())}catch(e){return e.name}})()",
+   "value": "TypeError"
+  },
+  {
+   "expr": "",
+   "type": "api:snapNaN",
+   "ctx": "",
+   "src": "(function(){var s=document.evaluate('//li',document,null,7,null);var n=s.snapshotItem(NaN);return n&&n.id})()",
+   "value": "l1"
+  }
+ ]
+}

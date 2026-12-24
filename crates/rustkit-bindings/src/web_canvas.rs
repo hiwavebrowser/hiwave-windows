@@ -855,6 +855,10 @@ pub(crate) fn install(
                     ctx.set_global_alpha(num(args, 3));
                     drew = false;
                 }
+                "imageSmoothingEnabled" => {
+                    ctx.set_image_smoothing_enabled(flag(args, 3));
+                    drew = false;
+                }
                 "fillRect" | "strokeRect" | "clearRect" => {
                     if let Some([x, y, w, hh]) = nums::<4>(args, 3) {
                         match op {

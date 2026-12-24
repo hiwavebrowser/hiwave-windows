@@ -2,7 +2,7 @@
 //! top-left coordinates, at any view size and position (Z lane I0,
 //! 2026-10-03).
 //!
-//! Pete's live testing: plain link clicks failed. The app hit-tests the
+//! The owner's live testing: plain link clicks failed. The app hit-tests the
 //! page at the point the view reports, so that point has to be the page's
 //! viewport point: unscaled, and measured from the view's top-left corner
 //! wherever the sidebar, the shelf or a window resize has put the view.

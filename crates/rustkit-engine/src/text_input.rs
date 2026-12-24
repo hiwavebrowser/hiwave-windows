@@ -337,16 +337,123 @@ fn control_caret(
 }
 
 /// The system clipboard as the engine's [`rustkit_dom::clipboard::Clipboard`]:
-/// macOS `NSPasteboard`'s general pasteboard, plain text (CH2.E3). On
-/// another OS, an in-memory clipboard.
+/// macOS `NSPasteboard`'s general pasteboard, plain text (CH2.E3), and on
+/// Windows the Windows clipboard's text. On another OS, an in-memory
+/// clipboard.
 pub(crate) fn system_clipboard() -> rustkit_dom::clipboard::SharedClipboard {
     #[cfg(target_os = "macos")]
     {
         std::rc::Rc::new(Pasteboard)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        std::rc::Rc::new(WindowsClipboard)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         rustkit_dom::clipboard::MemoryClipboard::shared()
+    }
+}
+
+/// The Windows clipboard's text (`CF_UNICODETEXT`). The clipboard is the whole machine's and one
+/// thread at a time has it open, so each call opens it, does one thing and closes it; any thread
+/// may call, and every engine in the process (one a tab, on the content thread) shares it. Lines
+/// end with CR LF there ("Standard Clipboard Formats": "Each line ends with a carriage
+/// return/linefeed (CR-LF) combination") and with LF in the engine.
+#[cfg(target_os = "windows")]
+struct WindowsClipboard;
+
+/// The clipboard, open on this thread until dropped.
+#[cfg(target_os = "windows")]
+struct OpenWindowsClipboard;
+
+#[cfg(target_os = "windows")]
+impl OpenWindowsClipboard {
+    /// Another program may have the clipboard open for a moment: try for about a quarter of a
+    /// second, then give up (the copy or paste does nothing).
+    fn open() -> Option<Self> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::DataExchange::OpenClipboard;
+        for _ in 0..50 {
+            // SAFETY: the clipboard may be opened with no owner window; `Drop` closes it on this thread.
+            if unsafe { OpenClipboard(HWND::default()) }.is_ok() {
+                return Some(Self);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for OpenWindowsClipboard {
+    fn drop(&mut self) {
+        // SAFETY: this thread opened the clipboard in `open`.
+        unsafe {
+            let _ = windows::Win32::System::DataExchange::CloseClipboard();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsClipboard {
+    /// `CF_UNICODETEXT`: UTF-16 text ending in a zero unit.
+    const TEXT: u32 = 13;
+}
+
+#[cfg(target_os = "windows")]
+impl rustkit_dom::clipboard::Clipboard for WindowsClipboard {
+    fn read_text(&self) -> Option<String> {
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::GetClipboardData;
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+        let _open = OpenWindowsClipboard::open()?;
+        // SAFETY: the clipboard is open on this thread, so the handle it gives stays valid until it
+        // is closed. The memory is locked while it is read, and `GlobalSize` bounds the read.
+        unsafe {
+            let memory = HGLOBAL(GetClipboardData(Self::TEXT).ok()?.0);
+            let start = GlobalLock(memory) as *const u16;
+            if start.is_null() {
+                return None;
+            }
+            let units = std::slice::from_raw_parts(start, GlobalSize(memory) / 2);
+            let len = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..len]);
+            let _ = GlobalUnlock(memory);
+            Some(text.replace("\r\n", "\n"))
+        }
+    }
+
+    fn write_text(&self, text: &str) {
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
+        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+        // CR LF line ends: an LF with no CR before it gains one.
+        let mut units: Vec<u16> = Vec::with_capacity(text.len() + 1);
+        for unit in text.encode_utf16() {
+            if unit == 0x0A && units.last() != Some(&0x0D) {
+                units.push(0x0D);
+            }
+            units.push(unit);
+        }
+        units.push(0);
+        let Some(_open) = OpenWindowsClipboard::open() else { return };
+        // SAFETY: the clipboard is open on this thread. The memory is this function's until
+        // `SetClipboardData` takes it (it is freed here if that fails), and it is as long as `units`.
+        unsafe {
+            let _ = EmptyClipboard();
+            let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2) else { return };
+            let start = GlobalLock(memory) as *mut u16;
+            if start.is_null() {
+                let _ = GlobalFree(memory);
+                return;
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), start, units.len());
+            let _ = GlobalUnlock(memory);
+            if SetClipboardData(Self::TEXT, HANDLE(memory.0)).is_err() {
+                let _ = GlobalFree(memory);
+            }
+        }
     }
 }
 

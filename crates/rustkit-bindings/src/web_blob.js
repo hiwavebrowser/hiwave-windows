@@ -113,20 +113,163 @@
         }
         return String(value);
     }
-    function FormData(form) {
+    // The entry list of a form (HTML "constructing the entry list" with no submitter), in tree order, as one group
+    // per control: `new FormData(form)` and, through `__rk.formEntries`, the form-associated custom elements
+    // (web_components.js) merge theirs into it. Stated limits: no submitter argument; `dir=auto` reads as ltr; a file
+    // input with files gives what `files` lists.
+    function inDisabledFieldset(el) {
+        for (var p = el.parentNode, child = el; p && p.nodeType === 1; child = p, p = p.parentNode) {
+            if (p.localName !== 'fieldset' || !p.hasAttribute('disabled')) continue;
+            var legend = null;
+            for (var k = p.firstElementChild; k; k = k.nextElementSibling) { if (k.localName === 'legend') { legend = k; break; } }
+            if (!legend || !legend.contains(el)) return true;
+        }
+        return false;
+    }
+    function optionDisabled(o) {
+        return o.hasAttribute('disabled') || (o.parentNode && o.parentNode.localName === 'optgroup' && o.parentNode.hasAttribute('disabled'));
+    }
+    var RTL_CHAR = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/, LTR_CHAR = /[A-Za-z\u00C0-\u058F\u0900-\uFB1C]/;
+    // The directionality of a control's value: its own or nearest `dir` of ltr/rtl; `dir=auto` on the control itself
+    // reads the first strong character of the value; on an ancestor, of that element's text.
+    function textDir(el, value) {
+        for (var p = el; p && p.nodeType === 1; p = p.parentNode) {
+            var d = p.getAttribute('dir');
+            if (d === null) continue;
+            d = d.toLowerCase();
+            if (d === 'ltr' || d === 'rtl') return d;
+            if (d === 'auto') {
+                // On the control: its value; on an ancestor: that element's text.
+                var text = p === el ? value : String(p.textContent);
+                for (var i = 0; i < text.length; i++) {
+                    if (RTL_CHAR.test(text[i])) return 'rtl';
+                    if (LTR_CHAR.test(text[i])) return 'ltr';
+                }
+                return 'ltr';
+            }
+        }
+        return 'ltr';
+    }
+    var DIRNAME_TYPES = /^(text|search|tel|url|email|password|hidden)$/;
+    var KNOWN_TYPES = /^(hidden|text|search|tel|url|email|password|date|month|week|time|datetime-local|number|range|color|checkbox|radio|file|submit|image|reset|button)$/;
+    function isSubmitButton(el) {
+        if (!el || el.nodeType !== 1) return false;
+        var t = String(el.getAttribute('type') || '').trim().toLowerCase();
+        if (el.localName === 'button') return t !== 'button' && t !== 'reset';
+        return el.localName === 'input' && (t === 'submit' || t === 'image');
+    }
+    // The entries of the submitter: a button's value, an input's value or "Submit", an image button's click point.
+    function submitterEntries(el) {
+        if (el.hasAttribute('disabled') || inDisabledFieldset(el)) return [];
+        var name = el.getAttribute('name');
+        if (el.localName === 'input' && String(el.getAttribute('type')).trim().toLowerCase() === 'image') {
+            return name ? [[name + '.x', '0'], [name + '.y', '0']] : [['x', '0'], ['y', '0']];
+        }
+        if (!name) return [];
+        if (el.localName === 'input') return [[name, el.hasAttribute('value') ? el.getAttribute('value') : 'Submit']];
+        return [[name, el.hasAttribute('value') ? el.getAttribute('value') : '']];
+    }
+    function controlEntries(el) {
+        var tag = el.localName, name = el.getAttribute('name');
+        if (!name || el.hasAttribute('disabled') || inDisabledFieldset(el)) return [];
+        var out = [], v;
+        if (tag === 'select') {
+            var opts = Array.prototype.slice.call(el.options), picked = opts.filter(function (o) { return o.selected; });
+            if (!picked.length && !el.hasAttribute('multiple')) {
+                var size = parseInt(el.getAttribute('size'), 10);
+                if (!(size > 1)) picked = opts.filter(function (o) { return !optionDisabled(o); }).slice(0, 1);
+            }
+            picked.forEach(function (o) { if (!optionDisabled(o)) out.push([name, o.value]); });
+            return out;
+        }
+        if (tag === 'textarea') {
+            var tv = String(el.value).replace(/\r\n?/g, '\n');
+            out.push([name, tv]);
+            if (el.hasAttribute('dirname')) out.push([el.getAttribute('dirname'), textDir(el, tv)]);
+            return out;
+        }
+        if (tag !== 'input') return out;
+        var type = String(el.getAttribute('type') || 'text').trim().toLowerCase();
+        if (!KNOWN_TYPES.test(type)) type = 'text';
+        if (type === 'submit' || type === 'image' || type === 'reset' || type === 'button') return out;
+        if (type === 'checkbox' || type === 'radio') {
+            if (el.checked) out.push([name, el.hasAttribute('value') ? el.getAttribute('value') : 'on']);
+            return out;
+        }
+        if (type === 'file') {
+            var files = el.files && el.files.length ? Array.prototype.slice.call(el.files) : [new File([], '', { type: 'application/octet-stream' })];
+            files.forEach(function (f) { out.push([name, f]); });
+            return out;
+        }
+        if (type === 'hidden' && name.toLowerCase() === '_charset_') { out.push([name, 'UTF-8']); return out; }
+        v = el.value === undefined || el.value === null ? '' : String(el.value);
+        if (type === 'color') v = sanitizeColor(v);
+        if (type === 'range') v = sanitizeRange(el, v);
+        out.push([name, v]);
+        if (DIRNAME_TYPES.test(type) && el.hasAttribute('dirname')) out.push([el.getAttribute('dirname'), textDir(el, v)]);
+        return out;
+    }
+    // A colour input's value as submitted: the colour (any CSS colour Chrome 148 takes, through the engine's own
+    // parser) as lowercase #rrggbb; anything else, or a translucent colour, is black.
+    function sanitizeColor(v) {
+        var c = typeof __rk.parseColor === 'function' ? __rk.parseColor(v) : null;
+        return typeof c === 'string' ? c : '#000000';
+    }
+    // A range input's value as submitted: clamped to [min, max] and stepped from min (ties up, never past max); the
+    // midpoint when it is not a number; step=any does not round; a value on the grid goes out as it came.
+    function sanitizeRange(el, v) {
+        var num = function (n) { var x = parseFloat(el.getAttribute(n)); return x === x && isFinite(x) ? x : null; };
+        var min = num('min'), max = num('max'), step = num('step');
+        min = min === null ? 0 : min; max = max === null ? 100 : max; if (max < min) max = min;
+        var any = /^\s*any\s*$/i.test(el.getAttribute('step') || '');
+        if (step === null || step <= 0) step = 1;
+        var x = parseFloat(v);
+        if (!(x === x && isFinite(x))) x = min + (max - min) / 2;
+        x = Math.min(max, Math.max(min, x));
+        if (!any) {
+            var k = (x - min) / step;
+            if (Math.abs(k - Math.round(k)) > 1e-9) {
+                var snapped = min + Math.floor(k + 0.5) * step;
+                if (snapped > max) snapped -= step;
+                var dec = function (n) { var f = String(n).split('.')[1]; return f ? Math.min(f.length, 12) : 0; };
+                var scale = Math.pow(10, Math.max(dec(step), dec(min)));
+                x = Math.round(snapped * scale) / scale;
+            }
+        }
+        return String(x);
+    }
+    function entryGroups(form, submitter) {
+        var els = form.elements || (form.querySelectorAll ? form.querySelectorAll('input, select, textarea') : []);
+        var groups = [];
+        for (var i = 0; i < els.length; i++) {
+            if (submitter && els[i] === submitter) continue;
+            var tag = els[i].localName;
+            if (tag !== 'input' && tag !== 'select' && tag !== 'textarea') continue;
+            var e = controlEntries(els[i]);
+            if (e.length) groups.push({ el: els[i], entries: e });
+        }
+        if (submitter) {
+            var se = submitterEntries(submitter), at = groups.length;
+            if (se.length) {
+                for (var k = 0; k < groups.length; k++) {
+                    if (submitter.compareDocumentPosition(groups[k].el) & 4) { at = k; break; }
+                }
+                groups.splice(at, 0, { el: submitter, entries: se });
+            }
+        }
+        return groups;
+    }
+    if (typeof __rk !== 'undefined') __rk.formEntries = entryGroups;
+    function FormData(form, submitter) {
         if (!(this instanceof FormData)) throw new TypeError("Failed to construct 'FormData': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
         Object.defineProperty(this, ENTRIES, { value: [], writable: true });
         if (form !== undefined && form !== null) {
-            // A <form>: its named, enabled controls (text-like values only).
-            var els = form.elements || (form.querySelectorAll ? form.querySelectorAll('input, select, textarea') : []);
-            for (var i = 0; i < els.length; i++) {
-                var el = els[i], n = el.getAttribute && el.getAttribute('name');
-                if (!n || (el.hasAttribute && el.hasAttribute('disabled'))) continue;
-                var t = String(el.type || '').toLowerCase();
-                if (t === 'checkbox' || t === 'radio') { if (!el.checked) continue; }
-                else if (t === 'file' || t === 'submit' || t === 'button' || t === 'reset' || t === 'image') continue;
-                this[ENTRIES].push([n, String(el.value === undefined ? '' : el.value)]);
-            }
+            if (submitter !== undefined && submitter !== null) {
+                if (!isSubmitButton(submitter)) throw new TypeError("Failed to construct 'FormData': The specified element is not a submit button.");
+                if (submitter.form !== form) throw domError("Failed to construct 'FormData': The specified element is not owned by this form element.", 'NotFoundError');
+            } else submitter = null;
+            var groups = entryGroups(form, submitter), self = this;
+            groups.forEach(function (gr) { gr.entries.forEach(function (e) { self[ENTRIES].push([e[0], e[1]]); }); });
         }
     }
     var FP = FormData.prototype;

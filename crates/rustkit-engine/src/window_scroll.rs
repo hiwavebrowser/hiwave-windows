@@ -143,13 +143,6 @@ pub struct WindowScroll {
 }
 
 impl WindowScroll {
-    /// The same binary can be compared on a real window with the page-only
-    /// route by launching it with HIWAVE_WINDOW_SCROLL=0.
-    pub fn enabled() -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| !std::env::var("HIWAVE_WINDOW_SCROLL").is_ok_and(|v| v == "0"))
-    }
-
     /// Apply a newer page list at the window's most recent position until
     /// the page catches up. Never carry a position across navigations.
     pub fn reconcile(&mut self, frame: &mut FrameCommit) {

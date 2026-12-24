@@ -15,6 +15,9 @@ impl ByteCompiler<'_> {
     fn break_jump_record_actions(&self, node: Break) -> Vec<JumpRecordAction> {
         let mut actions = Vec::default();
         for (i, info) in self.jump_info.iter().enumerate().rev() {
+            // HIWAVE PATCH (using-runtime)
+            let dispose = self.jump_info_open_dispose_count(i);
+            actions.push(JumpRecordAction::DisposeScopes { count: dispose });
             let count = self.jump_info_open_environment_count(i);
             actions.push(JumpRecordAction::PopEnvironments { count });
 

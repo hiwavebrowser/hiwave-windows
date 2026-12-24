@@ -1,0 +1,515 @@
+{
+ "chrome": "Chrome/148.0.7778.216",
+ "cases": [
+  {
+   "name": "fieldset",
+   "html": "<fieldset disabled><input name=a value=1><legend><input name=inleg value=L></legend></fieldset><fieldset disabled><legend>x<input name=inleg2 value=M></legend><input name=b value=2></fieldset><input name=c value=3>",
+   "value": "out=\"O\";inleg=\"L\";inleg2=\"M\";c=\"3\""
+  },
+  {
+   "name": "fieldsetNested",
+   "html": "<fieldset disabled><fieldset><input name=n value=1></fieldset></fieldset><fieldset><input name=ok value=2></fieldset>",
+   "value": "out=\"O\";ok=\"2\""
+  },
+  {
+   "name": "dirname",
+   "html": "<input name=a value=x dirname=a.dir><input name=b value=y dirname=b.dir dir=rtl><textarea name=t dirname=t.dir>tx</textarea><input type=checkbox name=ck dirname=ck.dir checked><input name=nn dirname=>",
+   "value": "out=\"O\";a=\"x\";a.dir=\"ltr\";b=\"y\";b.dir=\"rtl\";t=\"tx\";t.dir=\"ltr\";ck=\"on\";nn=\"\";=\"ltr\""
+  },
+  {
+   "name": "selects",
+   "html": "<select name=m multiple><option value=m1 selected>1<option value=m2>2<option value=m3 selected>3</select><select name=s><option value=o1 selected disabled>1<option value=o2>2</select><select name=d><option value=d1>1<option value=d2>2</select><select name=l size=3><option value=l1>1<option value=l2>2</select><select name=e></select><select name=od><optgroup disabled><option selected value=g1>g</optgroup><option value=g2>h</option></select>",
+   "value": "out=\"O\";m=\"m1\";m=\"m3\";d=\"d1\""
+  },
+  {
+   "name": "optionText",
+   "html": "<select name=t><option selected>  a   b\n c </option></select><select name=u multiple><option selected>x</option><option selected value=''>y</option></select>",
+   "value": "out=\"O\";t=\"a b c\";u=\"x\";u=\"\""
+  },
+  {
+   "name": "checks",
+   "html": "<input type=checkbox name=c1><input type=checkbox name=c2 checked><input type=checkbox name=c3 checked value=v><input type=radio name=r checked><input type=radio name=r2 value=q checked><input type=radio name=r3>",
+   "value": "out=\"O\";c2=\"on\";c3=\"v\";r=\"on\";r2=\"q\""
+  },
+  {
+   "name": "files",
+   "html": "<input type=file name=f1><input type=file name=f2 multiple>",
+   "value": "out=\"O\";f1=File(\"\",0,application/octet-stream);f2=File(\"\",0,application/octet-stream)"
+  },
+  {
+   "name": "textarea",
+   "html": "<textarea name=t>a\nb\r\nc</textarea><textarea name=u></textarea>",
+   "value": "out=\"O\";t=\"a\\nb\\nc\";u=\"\""
+  },
+  {
+   "name": "skipped",
+   "html": "<input type=submit name=s value=S><input type=button name=b value=B><input type=reset name=r><input type=image name=i><button name=bt value=V>x</button><button name=bt2 type=button>y</button><object name=o></object><output name=ou>z</output><input name=''  value=noname><input value=nn><input name=ok value=ok>",
+   "value": "out=\"O\";ok=\"ok\""
+  },
+  {
+   "name": "types",
+   "html": "<input name=a type=hidden value=h><input name=b type=password value=p><input name=c type=number value=3><input name=d type=color><input name=e type=range><input name=f type=date value=2020-01-02><input name=g type=email value=e@x><input name=h type=BoGuS value=z><input name=i>",
+   "value": "out=\"O\";a=\"h\";b=\"p\";c=\"3\";d=\"#000000\";e=\"50\";f=\"2020-01-02\";g=\"e@x\";h=\"z\";i=\"\""
+  },
+  {
+   "name": "charset",
+   "html": "<input type=hidden name=_charset_ value=zzz><input type=text name=_charset_ value=t>",
+   "value": "out=\"O\";_charset_=\"UTF-8\";_charset_=\"t\""
+  },
+  {
+   "name": "disabledOwn",
+   "html": "<input name=a value=1 disabled><select name=s disabled><option selected value=x></select><textarea name=t disabled>q</textarea><input name=ok value=2>",
+   "value": "out=\"O\";ok=\"2\""
+  },
+  {
+   "name": "order",
+   "html": "<div><input name=z value=1></div><input form=f12 name=skipme value=no><input name=a value=2><span><select name=m><option value=3></select></span>",
+   "value": "out=\"O\";z=\"1\";skipme=\"no\";a=\"2\";m=\"3\""
+  },
+  {
+   "name": "formAttr",
+   "html": "<input name=in value=I><input name=moved value=M form=other><input name=in2 value=J>",
+   "value": "out=\"O\";in=\"I\";in2=\"J\""
+  },
+  {
+   "name": "subSubmitInput",
+   "html": "<input name=a value=1><input type=submit id=s name=sn><input name=z value=2>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1><input type=submit id=s name=sn><input name=z value=2>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";a=\"1\";sn=\"Submit\";z=\"2\""
+  },
+  {
+   "name": "subSubmitInputValue",
+   "html": "<input name=a value=1><input type=submit id=s name=sn value=Go>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1><input type=submit id=s name=sn value=Go>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";a=\"1\";sn=\"Go\""
+  },
+  {
+   "name": "subButton",
+   "html": "<input name=a value=1><button id=s name=bn value=B>x</button><input name=z value=2>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1><button id=s name=bn value=B>x</button><input name=z value=2>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";a=\"1\";bn=\"B\";z=\"2\""
+  },
+  {
+   "name": "subButtonNoValue",
+   "html": "<button id=s name=bn>x</button>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<button id=s name=bn>x</button>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";bn=\"\""
+  },
+  {
+   "name": "subNoName",
+   "html": "<input name=a value=1><button id=s>x</button>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1><button id=s>x</button>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";a=\"1\""
+  },
+  {
+   "name": "subImage",
+   "html": "<input name=a value=1><input type=image id=s name=im><input name=z value=2>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1><input type=image id=s name=im><input name=z value=2>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";a=\"1\";im.x=\"0\";im.y=\"0\";z=\"2\""
+  },
+  {
+   "name": "subImageNoName",
+   "html": "<input type=image id=s>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=image id=s>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";x=\"0\";y=\"0\""
+  },
+  {
+   "name": "subDisabled",
+   "html": "<input name=a value=1><button id=s name=bn disabled>x</button>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1><button id=s name=bn disabled>x</button>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";a=\"1\""
+  },
+  {
+   "name": "subInFieldsetDisabled",
+   "html": "<fieldset disabled><button id=s name=bn>x</button></fieldset>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<fieldset disabled><button id=s name=bn>x</button></fieldset>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\""
+  },
+  {
+   "name": "subNotSubmit",
+   "html": "<input name=a value=1><button id=s type=button name=bn>x</button>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1><button id=s type=button name=bn>x</button>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "THREW TypeError"
+  },
+  {
+   "name": "subTextInput",
+   "html": "<input id=s name=t value=1>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input id=s name=t value=1>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "THREW TypeError"
+  },
+  {
+   "name": "subOtherForm",
+   "html": "<input name=a value=1>",
+   "sub": "document.getElementById('ob')",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=document.getElementById('ob');try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "THREW NotFoundError"
+  },
+  {
+   "name": "subFormAttr",
+   "html": "<input name=a value=1>",
+   "sub": "(function(){var x=document.createElement('button');x.setAttribute('form','f12');x.name='fx';x.value='V';document.body.appendChild(x);return x})()",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=(function(){var x=document.createElement('button');x.setAttribute('form','f12');x.name='fx';x.value='V';document.body.appendChild(x);return x})();try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";a=\"1\";fx=\"V\""
+  },
+  {
+   "name": "subNull",
+   "html": "<input name=a value=1>",
+   "sub": "null",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=null;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";a=\"1\""
+  },
+  {
+   "name": "subUndefined",
+   "html": "<input name=a value=1>",
+   "sub": "undefined",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=undefined;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";a=\"1\""
+  },
+  {
+   "name": "subDiv",
+   "html": "<input name=a value=1>",
+   "sub": "document.createElement('div')",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=1>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=document.createElement('div');try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "THREW TypeError"
+  },
+  {
+   "name": "subResetButton",
+   "html": "<button id=s type=reset name=r>x</button>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<button id=s type=reset name=r>x</button>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "THREW TypeError"
+  },
+  {
+   "name": "subTwiceNamed",
+   "html": "<button id=s name=n value=1>x</button><button name=n value=2>y</button>",
+   "sub": "s",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<button id=s name=n value=1>x</button><button name=n value=2>y</button>\";document.body.appendChild(f);var s=document.getElementById('s');var sub=s;try{var fd=new FormData(f,sub);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';')}catch(e){r='THREW '+e.name}f.remove();return r})()",
+   "value": "out=\"O\";n=\"1\""
+  },
+  {
+   "name": "dirPassword",
+   "html": "<input type=password name=a value=x dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=password name=a value=x dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"x\";a.dir=\"ltr\""
+  },
+  {
+   "name": "dirHidden",
+   "html": "<input type=hidden name=a value=x dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=hidden name=a value=x dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"x\";a.dir=\"ltr\""
+  },
+  {
+   "name": "dirButton",
+   "html": "<input type=button name=a value=x dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=button name=a value=x dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\""
+  },
+  {
+   "name": "dirNumber",
+   "html": "<input type=number name=a value=3 dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=number name=a value=3 dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"3\""
+  },
+  {
+   "name": "dirDate",
+   "html": "<input type=date name=a value=2020-01-02 dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=date name=a value=2020-01-02 dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"2020-01-02\""
+  },
+  {
+   "name": "dirCheckbox",
+   "html": "<input type=checkbox name=a checked dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=checkbox name=a checked dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"on\""
+  },
+  {
+   "name": "dirRadio",
+   "html": "<input type=radio name=a checked dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=radio name=a checked dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"on\""
+  },
+  {
+   "name": "dirColor",
+   "html": "<input type=color name=a dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=color name=a dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"#000000\""
+  },
+  {
+   "name": "dirRange",
+   "html": "<input type=range name=a dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=range name=a dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"50\""
+  },
+  {
+   "name": "dirSearch",
+   "html": "<input type=search name=a value=x dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=search name=a value=x dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"x\";a.dir=\"ltr\""
+  },
+  {
+   "name": "dirTel",
+   "html": "<input type=tel name=a value=x dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=tel name=a value=x dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"x\";a.dir=\"ltr\""
+  },
+  {
+   "name": "dirUrl",
+   "html": "<input type=url name=a value=x dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=url name=a value=x dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"x\";a.dir=\"ltr\""
+  },
+  {
+   "name": "dirEmail",
+   "html": "<input type=email name=a value=x dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=email name=a value=x dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"x\";a.dir=\"ltr\""
+  },
+  {
+   "name": "dirFile",
+   "html": "<input type=file name=a dirname=a.dir>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input type=file name=a dirname=a.dir>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=File"
+  },
+  {
+   "name": "dirDirAuto",
+   "html": "<input name=a value=x dirname=a.dir dir=auto>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value=x dirname=a.dir dir=auto>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"x\";a.dir=\"ltr\""
+  },
+  {
+   "name": "dirDirAutoRtl",
+   "html": "<input name=a value='א' dirname=a.dir dir=auto>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<input name=a value='א' dirname=a.dir dir=auto>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"א\";a.dir=\"rtl\""
+  },
+  {
+   "name": "dirInherited",
+   "html": "<div dir=rtl><input name=a value=x dirname=a.dir></div>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<div dir=rtl><input name=a value=x dirname=a.dir></div>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"x\";a.dir=\"rtl\""
+  },
+  {
+   "name": "dirInheritedBad",
+   "html": "<div dir=bogus><input name=a value=x dirname=a.dir></div>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<div dir=bogus><input name=a value=x dirname=a.dir></div>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";a=\"x\";a.dir=\"ltr\""
+  },
+  {
+   "name": "dirTextareaAuto",
+   "html": "<textarea name=t dirname=t.dir dir=auto>א</textarea>",
+   "src": "(function(){var f=document.createElement('form');f.id='f12';f.innerHTML=\"<textarea name=t dirname=t.dir dir=auto>א</textarea>\";document.body.appendChild(f);var fd=new FormData(f);var r=Array.from(fd).map(function(e){var v=e[1];return e[0]+'='+(typeof v==='string'?JSON.stringify(v):'File')}).join(';');f.remove();return r})()",
+   "value": "out=\"O\";t=\"א\";t.dir=\"rtl\""
+  },
+  {
+   "name": "range05",
+   "html": "<input type=range name=r min=0 max=5>",
+   "value": "out=\"O\";r=\"3\""
+  },
+  {
+   "name": "range110",
+   "html": "<input type=range name=r min=1 max=10>",
+   "value": "out=\"O\";r=\"6\""
+  },
+  {
+   "name": "range01any",
+   "html": "<input type=range name=r min=0 max=1 step=any>",
+   "value": "out=\"O\";r=\"0.5\""
+  },
+  {
+   "name": "range01s03",
+   "html": "<input type=range name=r min=0 max=1 step=0.3>",
+   "value": "out=\"O\";r=\"0.6\""
+  },
+  {
+   "name": "rangeOver",
+   "html": "<input type=range name=r min=0 max=5 value=9>",
+   "value": "out=\"O\";r=\"5\""
+  },
+  {
+   "name": "rangeUnder",
+   "html": "<input type=range name=r min=2 max=5 value=-4>",
+   "value": "out=\"O\";r=\"2\""
+  },
+  {
+   "name": "rangeBad",
+   "html": "<input type=range name=r min=0 max=10 value=abc>",
+   "value": "out=\"O\";r=\"5\""
+  },
+  {
+   "name": "rangeFrac",
+   "html": "<input type=range name=r min=0 max=10 value=2.5>",
+   "value": "out=\"O\";r=\"3\""
+  },
+  {
+   "name": "rangeStep3",
+   "html": "<input type=range name=r min=0 max=10 step=3 value=5>",
+   "value": "out=\"O\";r=\"6\""
+  },
+  {
+   "name": "rangeStep3Def",
+   "html": "<input type=range name=r min=0 max=10 step=3>",
+   "value": "out=\"O\";r=\"6\""
+  },
+  {
+   "name": "rangeInverted",
+   "html": "<input type=range name=r min=10 max=0>",
+   "value": "out=\"O\";r=\"10\""
+  },
+  {
+   "name": "rangeNegative",
+   "html": "<input type=range name=r min=-5 max=4>",
+   "value": "out=\"O\";r=\"0\""
+  },
+  {
+   "name": "rangeAnyVal",
+   "html": "<input type=range name=r min=0 max=10 step=any value=2.345>",
+   "value": "out=\"O\";r=\"2.345\""
+  },
+  {
+   "name": "rangeHalf",
+   "html": "<input type=range name=r min=0 max=1 step=0.5>",
+   "value": "out=\"O\";r=\"0.5\""
+  },
+  {
+   "name": "rangeOdd",
+   "html": "<input type=range name=r min=0 max=7>",
+   "value": "out=\"O\";r=\"4\""
+  },
+  {
+   "name": "rangeBigStep",
+   "html": "<input type=range name=r min=0 max=100 step=30>",
+   "value": "out=\"O\";r=\"60\""
+  },
+  {
+   "name": "colorUpper",
+   "html": "<input type=color name=c value=#ABCDEF>",
+   "value": "out=\"O\";c=\"#abcdef\""
+  },
+  {
+   "name": "colorShort",
+   "html": "<input type=color name=c value=#abc>",
+   "value": "out=\"O\";c=\"#aabbcc\""
+  },
+  {
+   "name": "colorMixed",
+   "html": "<input type=color name=c value=#AbC123>",
+   "value": "out=\"O\";c=\"#abc123\""
+  },
+  {
+   "name": "dirAutoAncestor",
+   "html": "<div dir=auto><input name=a value=x dirname=a.dir></div>",
+   "value": "out=\"O\";a=\"x\";a.dir=\"ltr\""
+  },
+  {
+   "name": "dirAutoAncestorRtl",
+   "html": "<div dir=auto>א<input name=a value=x dirname=a.dir></div>",
+   "value": "out=\"O\";a=\"x\";a.dir=\"rtl\""
+  },
+  {
+   "name": "dirAutoAncestorValue",
+   "html": "<div dir=auto><input name=a value=א dirname=a.dir></div>",
+   "value": "out=\"O\";a=\"א\";a.dir=\"ltr\""
+  },
+  {
+   "name": "dirAutoTextareaEmpty",
+   "html": "<textarea name=t dirname=t.dir dir=auto></textarea>",
+   "value": "out=\"O\";t=\"\";t.dir=\"ltr\""
+  },
+  {
+   "name": "dirAutoNeutral",
+   "html": "<input name=a value=123 dirname=a.dir dir=auto>",
+   "value": "out=\"O\";a=\"123\";a.dir=\"ltr\""
+  },
+  {
+   "name": "rangeDec01",
+   "html": "<input type=range name=r min=0 max=1 step=0.1 value=0.7>",
+   "value": "out=\"O\";r=\"0.7\""
+  },
+  {
+   "name": "rangeDec001",
+   "html": "<input type=range name=r min=0 max=1 step=0.01 value=0.29>",
+   "value": "out=\"O\";r=\"0.29\""
+  },
+  {
+   "name": "rangeDecRound",
+   "html": "<input type=range name=r min=0 max=1 step=0.1 value=0.73>",
+   "value": "out=\"O\";r=\"0.7\""
+  },
+  {
+   "name": "rangeDecMin",
+   "html": "<input type=range name=r min=0.05 max=1 step=0.1 value=0.35>",
+   "value": "out=\"O\";r=\"0.35\""
+  },
+  {
+   "name": "rangeDecDef",
+   "html": "<input type=range name=r min=0 max=1 step=0.1>",
+   "value": "out=\"O\";r=\"0.5\""
+  },
+  {
+   "name": "rangeDec3",
+   "html": "<input type=range name=r min=0 max=1 step=0.001 value=0.123>",
+   "value": "out=\"O\";r=\"0.123\""
+  },
+  {
+   "name": "rangeDecHi",
+   "html": "<input type=range name=r min=0 max=100 step=0.1 value=33.3>",
+   "value": "out=\"O\";r=\"33.3\""
+  },
+  {
+   "name": "rangeDecNeg",
+   "html": "<input type=range name=r min=-1 max=1 step=0.1 value=-0.7>",
+   "value": "out=\"O\";r=\"-0.7\""
+  },
+  {
+   "name": "colorNamed",
+   "html": "<input type=color name=c value=red>",
+   "value": "out=\"O\";c=\"#ff0000\""
+  },
+  {
+   "name": "colorRgb",
+   "html": "<input type=color name=c value='rgb(1,2,3)'>",
+   "value": "out=\"O\";c=\"#010203\""
+  },
+  {
+   "name": "colorTransparent",
+   "html": "<input type=color name=c value=transparent>",
+   "value": "out=\"O\";c=\"#000000\""
+  },
+  {
+   "name": "colorBad",
+   "html": "<input type=color name=c value=notacolour>",
+   "value": "out=\"O\";c=\"#000000\""
+  },
+  {
+   "name": "colorHsl",
+   "html": "<input type=color name=c value='hsl(120,100%,25%)'>",
+   "value": "out=\"O\";c=\"#008000\""
+  },
+  {
+   "name": "charsetUpper",
+   "html": "<input type=hidden name=_CHARSET_ value=zzz><input name=t value=t>",
+   "value": "out=\"O\";_CHARSET_=\"UTF-8\";t=\"t\""
+  },
+  {
+   "name": "charsetMixed",
+   "html": "<input type=hidden name=_Charset_ value=zzz>",
+   "value": "out=\"O\";_Charset_=\"UTF-8\""
+  },
+  {
+   "name": "charsetText",
+   "html": "<input name=_charset_ value=zzz>",
+   "value": "out=\"O\";_charset_=\"zzz\""
+  }
+ ]
+}

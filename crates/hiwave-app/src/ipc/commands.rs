@@ -1322,10 +1322,19 @@ fn handle_log(level: &str, message: &str) -> IpcResponse {
     IpcResponse::success(serde_json::json!({ "logged": true }))
 }
 
+/// A web or mail address, as the URL parser writes it. Nothing else goes to the system's opener,
+/// which would launch files and other apps' links too.
+fn external_address(url: &str) -> Option<String> {
+    Url::parse(url).ok().filter(|u| matches!(u.scheme(), "http" | "https" | "mailto")).map(String::from)
+}
+
 fn handle_open_external(url: &str) -> IpcResponse {
     info!("Opening in external browser: {}", crate::content_ipc_guard::url_for_log(&url));
+    let Some(address) = external_address(url) else {
+        return IpcResponse::error("Only web and mail addresses open in another app");
+    };
 
-    match platform().open_external(url) {
+    match platform().open_external(&address) {
         Ok(()) => IpcResponse::success(serde_json::json!({ "opened": true, "url": url })),
         Err(e) => IpcResponse::error(format!("Failed to open external browser: {}", e)),
     }
@@ -1960,5 +1969,32 @@ fn handle_reset_analytics_data(state: &Arc<Mutex<AppState>>) -> IpcResponse {
             }))
         }
         Err(e) => IpcResponse::error(format!("Failed to archive analytics data: {}", e)),
+    }
+}
+
+#[cfg(test)]
+mod open_external_tests {
+    use super::*;
+
+    #[test]
+    fn only_web_and_mail_addresses_go_to_the_systems_opener() {
+        assert_eq!(external_address("https://example.com/a b").as_deref(), Some("https://example.com/a%20b"));
+        assert_eq!(external_address("mailto:a@example.com").as_deref(), Some("mailto:a@example.com"));
+        for refused in [
+            "file:///C:/Windows/System32/calc.exe",
+            "C:\\Windows\\System32\\calc.exe",
+            "\\\\server\\share\\run.bat",
+            "calc.exe",
+            "-a",
+            "ms-settings:display",
+            "ssh://host",
+            "javascript:1",
+            "hiwave://about",
+            "",
+        ] {
+            assert_eq!(external_address(refused), None, "{refused}");
+        }
+        let refused = handle_open_external("file:///C:/Windows");
+        assert!(matches!(refused, IpcResponse::Error { .. }), "and the opener is not called");
     }
 }

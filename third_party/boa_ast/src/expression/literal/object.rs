@@ -38,10 +38,22 @@ use core::{fmt::Write as _, ops::ControlFlow};
 /// [primitive]: https://developer.mozilla.org/en-US/docs/Glossary/primitive
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ObjectLiteral {
     properties: Box<[PropertyDefinition]>,
     span: Span,
+    // HIWAVE PATCH (object-rest-comma): a trailing comma is kept so a rest
+    // pattern can reject `{...rest,}`. Object literals still allow that comma.
+    #[cfg_attr(feature = "serde", serde(default))]
+    trailing_comma: bool,
+}
+
+impl PartialEq for ObjectLiteral {
+    fn eq(&self, other: &Self) -> bool {
+        // Trailing commas do not change the literal's properties, so parser
+        // tests that build the expected tree with `ObjectLiteral::new` still match.
+        self.properties == other.properties && self.span == other.span
+    }
 }
 
 impl ObjectLiteral {
@@ -55,7 +67,18 @@ impl ObjectLiteral {
         Self {
             properties: properties.into(),
             span,
+            trailing_comma: false,
         }
+    }
+
+    /// Marks that the literal ended with a comma after the last property.
+    ///
+    /// HIWAVE PATCH (object-rest-comma).
+    #[inline]
+    #[must_use]
+    pub const fn with_trailing_comma(mut self, trailing_comma: bool) -> Self {
+        self.trailing_comma = trailing_comma;
+        self
     }
 
     /// Gets the object literal properties
@@ -192,7 +215,10 @@ impl ObjectLiteral {
                         }
                         _ => return None,
                     }
-                    if i + 1 != self.properties.len() {
+                    // HIWAVE PATCH (object-rest-comma): a rest element must be
+                    // last. A trailing comma after it is allowed in an object
+                    // literal and forbidden in a pattern.
+                    if i + 1 != self.properties.len() || self.trailing_comma {
                         return None;
                     }
                 }
